@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.9.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.10.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -40,7 +40,8 @@ contain Alma; it only talks to it.
 | Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
-| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma. |
+| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
+| Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -316,6 +317,31 @@ Every action is disabled while a turn runs or another message action is in fligh
 writes cannot race. Alma's own window and this panel stay in step through the usual
 `thread_updated` broadcast and the panel's refresh.
 
+### Project card and run configuration
+
+The header's `▤` button (and **项目卡片与设置** in the thread menu) opens the active project's
+Alma-native settings in three tabs. Everything it shows is what Alma itself stores; the
+plugin writes it back through the same endpoints Alma's own window uses.
+
+- **项目卡片** — the brief, the focus, and the resume links Alma keeps for a project. Each
+  resume entry is an `alma://kind/id` deep link (a thread, a skill, an agent…) with a label
+  and a note. The panel refuses any other URI before it is sent, and the worker refuses it
+  again at the trust boundary, because Alma silently drops entries it cannot open. Saving
+  posts `PUT /api/workspaces/:id/project-card` with `{brief, focus, resume}`.
+- **运行配置** — the preferred agents and skills, the default model and reasoning effort
+  (`minimal`, `low`, `medium`, `high`), and the restriction boundary: tools, models, agents
+  and MCP servers that a run in this project may not use. Lists are typed as comma- or
+  newline-separated text and trimmed. Alma replaces this configuration wholesale, so the
+  worker reads the current one first and merges the edited fields over it — fields the panel
+  does not show (completion templates, for instance) survive a save. An emptied list deletes
+  that field rather than storing an empty array.
+- **Agent** — Alma's discovered coding CLIs (`GET /api/agents`: name, binary, version,
+  installed or not) and the managed profiles from Alma's settings (`name`, summary, focus,
+  model, execution mode, built-in or not, enabled or not), beside the runtime's running,
+  completed and failed counts. Profiles are **read-only here on purpose**: Alma writes them
+  only by replacing its whole settings object, which also holds relay tokens, so the panel
+  points to Alma's own settings instead of carrying that write.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -370,6 +396,7 @@ src/chat.html + src/chat.mjs        (sandboxed frame: panel or editor; no networ
 src/worker.ts                       (trusted-worker: separate Node process on the Orca host)
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
+        │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -523,6 +550,36 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.10.0 — project card, run configuration and Alma agents
+
+- The Workbench now shows and edits the two JSON settings Alma keeps on every project row:
+  the **project card** (brief, focus, resume deep links) and the **run configuration**
+  (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/
+  MCP boundary). It also lists Alma's own **agents**: discovered coding CLIs with their
+  version and installed state, and managed profiles with their model, focus and enabled
+  state, plus the runtime's running/completed/failed counts.
+- Reads go through `GET /api/workspaces/:id` (the row carries both settings as JSON strings;
+  a broken one is reported as absent, not as a failure). Saves go through
+  `PUT …/project-card` and `PUT …/project-config`, then re-read the row so the dialog shows
+  what Alma actually stored. Because Alma replaces the configuration wholesale, the worker
+  merges the edited fields over the current configuration; because it silently drops resume
+  links it cannot open, both the frame and the worker accept only `alma://kind/id`.
+  Managed agent profiles are read-only: Alma has no profile endpoint, only a full settings
+  `PUT` that also carries relay tokens.
+- Verified 2026-12-02: 50 plugin tests passed (five new: reading the card and configuration
+  off the workspace row with foreign links dropped and a broken row reported as absent; a
+  card save that trims, defaults a label to its URI, clears an empty card and refuses a
+  foreign link before any request; a configuration save that merges over the current one,
+  dedupes and trims lists, clears an emptied field, and rejects a bad effort or a non-list;
+  and the agent map dropping a nameless CLI and an id-less profile while keeping counts
+  non-negative). TypeScript reported zero errors; `orca plugin check` was clean; all
+  thirteen startup checks passed (the new one opens the dialog, refuses a foreign resume
+  link, saves the card and the configuration, and shows both agents lists); and the live
+  browser smoke run passed all 16 checks, including a new one that writes a real card and a
+  real configuration into the disposable project, reads them back from Alma's own endpoint,
+  and lists this machine's coding CLIs (`05a-project-card.png`, `05b-project-agents.png` in
+  the ignored shots directory).
 
 ### 0.9.0 — attachments and images
 
@@ -784,8 +841,6 @@ and is not migrated into 0.3.
 ### Later
 
 - Rich attachments in messages (images and files beyond today's name-only chips).
-- Alma-native agents and project settings (managed agent profiles, project card and run
-  configuration) from the plugin.
 - Orca bot delegation. Driving Alma *through* an Orca bot as the plugin's backend is **not
   supported by any Orca surface verified for this build series**: the manifest format
   reserves `agentHarnesses` (it must stay empty), so a plugin cannot contribute an agent
@@ -830,7 +885,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0` and `v0.9.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0` and `v0.10.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

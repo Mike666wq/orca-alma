@@ -109,6 +109,45 @@ const shim = mode => `(() => {
           return { attachments: [{ path, name: path.split('/').pop(), mediaType: image ? 'image/png' : 'application/pdf', kind: image ? 'image' : 'file', size: 2048 }], problems: [] }
         }
         ` : ''}
+        ${mode === 'project' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.project.info') return {
+          id: input?.workspaceId, name: 'Smoke project', path: '/tmp/smoke-project',
+          card: { brief: '一个烟雾测试项目', focus: '验证项目卡片', resume: [{ uri: 'alma://skill/dev', label: 'dev', note: '先读文档' }], updatedAt: 1700000000000 },
+          config: {
+            preferredAgents: ['Claude Code'], preferredSkills: ['dev'], defaultModel: 'p:m1', defaultReasoningEffort: 'high',
+            restricted: { tools: ['Bash'], models: [], agents: [], mcpServers: [] }, completionTemplates: [], updatedAt: 1700000000000
+          }
+        }
+        if (name === 'alma.project.card.save') return {
+          id: input?.workspaceId, name: 'Smoke project', path: '/tmp/smoke-project',
+          card: { brief: input?.brief || '', focus: input?.focus || '', resume: input?.resume || [], updatedAt: 1700000100000 },
+          // The worker answers with the whole project, so the run configuration stays filled in.
+          config: {
+            preferredAgents: ['Claude Code'], preferredSkills: ['dev'], defaultModel: 'p:m1', defaultReasoningEffort: 'high',
+            restricted: { tools: ['Bash'], models: [], agents: [], mcpServers: [] }, completionTemplates: [], updatedAt: 1700000000000
+          }
+        }
+        if (name === 'alma.project.config.save') return {
+          id: input?.workspaceId, name: 'Smoke project', path: '/tmp/smoke-project',
+          card: null,
+          config: {
+            preferredAgents: input?.preferredAgents || [], preferredSkills: input?.preferredSkills || [],
+            defaultModel: input?.defaultModel || null, defaultReasoningEffort: input?.defaultReasoningEffort || null,
+            restricted: { tools: [], models: [], agents: [], mcpServers: [], ...(input?.restricted || {}) },
+            completionTemplates: [], updatedAt: 1700000200000
+          }
+        }
+        if (name === 'alma.agents') return {
+          clis: [
+            { name: 'Claude Code', bin: 'claude', kind: 'coding', icon: '🤖', installed: true, version: '2.1.311' },
+            { name: 'Pi', bin: 'pi', kind: 'coding', icon: '🥧', installed: false, version: null }
+          ],
+          profiles: [{ id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false }],
+          running: 1, completed: 257, failed: 29
+        }
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -141,7 +180,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -169,7 +208,8 @@ const labels = {
   editor: 'editor document facade that resolves (custom editor)',
   none: 'no document facade (control)',
   messages: 'per-message actions with a history-bearing worker shim',
-  attachments: 'attachments with a history-bearing worker shim'
+  attachments: 'attachments with a history-bearing worker shim',
+  project: 'project card, run configuration and agent list with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -610,6 +650,125 @@ async function checkAttachments() {
   }
 }
 
+// The project dialog: the header button opens Alma's own card, the config tab edits the run
+// configuration, the agent tab lists the runtime, and saving posts the merged shape.
+async function checkProject() {
+  const label = 'project card and settings'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  try {
+    await page.goto(`${origin}/chat.html?mode=project`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    // Choosing the project is what tells the header (and its button) which project it names.
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.click('#hide-explorer')
+    await page.click('#project-info')
+    const opened = await page.waitForFunction(() => {
+      const brief = document.querySelector('#card-brief')
+      return document.querySelector('#project-dialog')?.open && brief?.value === '一个烟雾测试项目'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) {
+      failed = true
+      console.error(`FAIL  ${label}: the card did not load into the dialog`)
+      return
+    }
+    const askedInfo = (await asked('alma.project.info')).at(-1)?.[1]
+    if (askedInfo?.workspaceId !== 'w1') {
+      failed = true
+      console.error(`FAIL  ${label}: alma.project.info asked for ${JSON.stringify(askedInfo)}`)
+      return
+    }
+    const resume = await page.textContent('#card-resume')
+    if (!resume.includes('dev') || !resume.includes('alma://skill/dev')) {
+      failed = true
+      console.error(`FAIL  ${label}: the resume entry was not drawn ${JSON.stringify(resume)}`)
+      return
+    }
+    // A link Alma could not open is refused in the form and adds nothing.
+    await page.fill('#resume-uri', 'https://example.com/x')
+    await page.click('#resume-add')
+    const refused = await page.waitForFunction(() => {
+      const error = document.querySelector('#resume-error')
+      return error && !error.hidden && error.textContent.includes('alma://kind/id')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refused || await page.locator('.resume-row').count() !== 1) {
+      failed = true
+      console.error(`FAIL  ${label}: a foreign resume link was not refused`)
+      return
+    }
+    // Saving the card posts the edited brief and the resume list exactly once.
+    await page.fill('#card-brief', '改过的简介')
+    await page.click('#project-save')
+    const saved = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.project.card.save' && input?.brief === '改过的简介' && input?.resume?.length === 1), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!saved) {
+      failed = true
+      console.error(`FAIL  ${label}: the card save did not reach the worker`)
+      return
+    }
+    // The run configuration tab shows what Alma returned, and saving sends the lists it holds.
+    await page.click('#tab-config')
+    const agents = await page.inputValue('#config-agents')
+    const effort = await page.inputValue('#config-effort')
+    const tools = await page.inputValue('#config-tools')
+    if (agents !== 'Claude Code' || effort !== 'high' || tools !== 'Bash') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected config fields ${JSON.stringify({ agents, effort, tools })}`)
+      return
+    }
+    await page.fill('#config-agents', 'Claude Code, Codex')
+    await page.click('#project-save')
+    const configSaved = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.project.config.save' && Array.isArray(input?.preferredAgents) && input.preferredAgents.length === 2 &&
+      input?.restricted?.tools?.[0] === 'Bash'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!configSaved) {
+      failed = true
+      console.error(`FAIL  ${label}: the config save did not reach the worker`)
+      return
+    }
+    // The agent tab reads Alma's runtime once and draws CLIs, profiles and counts.
+    await page.click('#tab-agents')
+    const drawn = await page.waitForFunction(() => {
+      const clis = document.querySelector('#agent-clis')?.textContent || ''
+      const profiles = document.querySelector('#agent-profiles')?.textContent || ''
+      return clis.includes('Claude Code') && clis.includes('未安装') && profiles.includes('Reviewer')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!drawn) {
+      failed = true
+      console.error(`FAIL  ${label}: the agent list did not render`)
+      return
+    }
+    if ((await asked('alma.agents')).length !== 1) {
+      failed = true
+      console.error(`FAIL  ${label}: the agent list was fetched more than once`)
+      return
+    }
+    await page.click('#close-project')
+    const closed = await page.waitForFunction(() => !document.querySelector('#project-dialog')?.open, null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!closed) {
+      failed = true
+      console.error(`FAIL  ${label}: the dialog did not close`)
+      return
+    }
+    console.log(`ok    ${label}: card, config and agents load, a foreign link is refused, and saves post the edited shapes`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -620,6 +779,7 @@ try {
   await checkFlags()
   await checkMessages()
   await checkAttachments()
+  await checkProject()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

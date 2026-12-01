@@ -4,9 +4,10 @@ import { homedir, platform } from 'node:os'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment, AlmaAttachmentInspection, AlmaCatalog, AlmaMessage,
-  AlmaModel, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit,
-  AlmaThread, AlmaWorkspace
+  AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
+  AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
+  AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun,
+  AlmaSearchHit, AlmaThread, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -96,7 +97,7 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object)
 async function upload<T>(base: string, path: string, bytes: Uint8Array, headers: Record<string, string>): Promise<T> {
   let response: Response
   try {
-    response = await fetch(base + path, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(60000) })
+    response = await fetch(base + path, { method: 'POST', headers, body: bytes as BodyInit, signal: AbortSignal.timeout(60000) })
   } catch (error) {
     const failure = error as { name?: string; cause?: { code?: string } }
     if (failure?.cause?.code === 'ECONNREFUSED') throw new Error(`无法连接 Alma（${base}），请确认 Alma 正在运行`)
@@ -386,6 +387,110 @@ async function getModels(base: string): Promise<AlmaModel[]> {
 async function getStatus(base: string, id: string): Promise<AlmaRun> {
   const run = await api<AlmaRun>(base, threadPath(id) + '/run-status')
   return { busy: !!run.busy, state: String(run.state || ''), ...(run.error && { error: String(run.error) }), ...(run.endedAt && { endedAt: run.endedAt }) }
+}
+
+// Only `alma://kind/id` links are kept: a resume entry is something Alma's window can navigate to, and
+// nothing else may reach the panel (which opens it through the worker, never the frame).
+const resumeUri = /^alma:\/\/[a-z]+[/][A-Za-z0-9._-]{1,160}$/
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && !!item.trim()).map(item => item.trim()) : []
+const stamp = (value: unknown): number | null => Date.parse(text(value)) || null
+
+function mapProjectCard(card: any): AlmaProjectCard | null {
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return null
+  const resume: AlmaProjectResume[] = Array.isArray(card.resume)
+    ? card.resume.flatMap((item: any) => item && typeof item.uri === 'string' && resumeUri.test(item.uri)
+      ? [{ uri: item.uri, label: text(item.label).trim() || item.uri, note: text(item.note).trim() }]
+      : [])
+    : []
+  return {
+    brief: text(card.brief).trim(),
+    focus: text(card.focus).trim(),
+    resume,
+    updatedAt: stamp(card.updatedAt)
+  }
+}
+
+// The run configuration, narrowed to what the panel draws. `restricted` is Alma's boundary: an empty
+// list means no restriction for that kind, so it is always present and always four arrays.
+function mapProjectConfig(config: any): AlmaProjectConfig | null {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return null
+  const restricted = config.restricted && typeof config.restricted === 'object' ? config.restricted : {}
+  return {
+    preferredAgents: stringList(config.preferredAgents),
+    preferredSkills: stringList(config.preferredSkills),
+    defaultModel: text(config.defaultModel).trim() || null,
+    defaultReasoningEffort: text(config.defaultReasoningEffort).trim() || null,
+    restricted: {
+      tools: stringList(restricted.tools),
+      models: stringList(restricted.models),
+      agents: stringList(restricted.agents),
+      mcpServers: stringList(restricted.mcpServers)
+    },
+    completionTemplates: Array.isArray(config.completionTemplates)
+      ? config.completionTemplates.flatMap((item: any) => typeof item?.name === 'string' && item.name.trim() ? [item.name.trim()] : [])
+      : [],
+    updatedAt: stamp(config.updatedAt)
+  }
+}
+
+async function getProjectInfo(base: string, id: string): Promise<AlmaProjectInfo> {
+  // One request serves both halves; the workspace row carries them as JSON strings.
+  const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(id)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('项目不存在或已被删除') : error
+  })
+  const parse = (value: unknown): any => {
+    if (value && typeof value === 'object') return value
+    if (typeof value !== 'string' || !value.trim()) return null
+    try { return JSON.parse(value) } catch { return null }
+  }
+  return {
+    id: workspace?.id || id,
+    name: workspace?.name || workspace?.path || id,
+    path: workspace?.path || '',
+    card: mapProjectCard(parse(workspace?.projectCard)),
+    config: mapProjectConfig(parse(workspace?.projectConfig))
+  }
+}
+
+// Alma's agent runtime as its own Agents view reads it: the coding CLIs discovered on this machine,
+// the managed profiles kept in settings (`agents.profiles`), and the task counters. `recent` entries
+// are not part of the reply: the panel shows profiles, not a task log.
+function mapAgents(discovered: any, profiles: unknown, stats: any): AlmaAgents {
+  const clis: AlmaAgentCli[] = Array.isArray(discovered)
+    ? discovered.flatMap((item: any) => typeof item?.name === 'string' && item.name.trim()
+      ? [{
+          name: item.name.trim(),
+          bin: text(item.bin).trim(),
+          kind: text(item.type).trim(),
+          icon: text(item.icon).trim(),
+          installed: item.installed === true,
+          version: text(item.version).trim() || null
+        }]
+      : [])
+    : []
+  const list: AlmaAgentProfile[] = Array.isArray(profiles)
+    ? profiles.flatMap((item: any) => typeof item?.id === 'string' && item.id.trim() && typeof item?.name === 'string' && item.name.trim()
+      ? [{
+          id: item.id.trim(),
+          name: item.name.trim(),
+          summary: text(item.summary).trim(),
+          focus: stringList(item.focus),
+          model: text(item.model).trim() || null,
+          executionMode: text(item.executionMode).trim() || 'general-purpose',
+          enabled: item.enabled !== false,
+          builtIn: item.builtIn === true
+        }]
+      : [])
+    : []
+  const count = (value: unknown) => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0
+  return {
+    clis,
+    profiles: list,
+    running: count(stats?.totalRunning),
+    completed: count(stats?.totalCompleted),
+    failed: count(stats?.totalFailed)
+  }
 }
 
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
@@ -1106,6 +1211,92 @@ export default function activate(orca: OrcaWorkerApi): void {
     const workspace = mapWorkspace(await created)
     scheduleRefresh()
     return workspace
+  })
+
+  orca.panels.handle('alma.project.info', async ({ workspaceId }) => {
+    return getProjectInfo(await baseUrl(orca), required(workspaceId, '项目 '))
+  })
+  // The card is the user's own note about the project; writing it is the same PUT Alma's card UI makes,
+  // and an empty brief and focus clear it. `resume` links are checked against `alma://kind/id`.
+  orca.panels.handle('alma.project.card.save', async ({ workspaceId, brief, focus, resume }) => {
+    const base = await baseUrl(orca)
+    const id = required(workspaceId, '项目 ')
+    if (typeof brief !== 'string' || typeof focus !== 'string') throw new Error('项目卡片必须是文本')
+    const links: AlmaProjectResume[] = Array.isArray(resume)
+      ? resume.slice(0, 20).flatMap(item => {
+          const uri = typeof item?.uri === 'string' ? item.uri.trim() : ''
+          if (!uri) return []
+          if (!resumeUri.test(uri)) throw new Error(`恢复链接无效：${uri.slice(0, 80)}`)
+          return [{ uri, label: text(item.label).trim() || uri, note: text(item.note).trim() }]
+        })
+      : []
+    const body = { brief: brief.trim(), focus: focus.trim(), resume: links }
+    await api(base, `/api/workspaces/${encodeURIComponent(id)}/project-card`, 'PUT', body).catch((error: unknown) => {
+      throw missing(error) ? new Error('项目不存在或已被删除') : error
+    })
+    return getProjectInfo(base, id)
+  })
+  // The run configuration is replaced wholesale by Alma, so this reads the current one and merges the
+  // fields the panel edits: a member it does not know (a completion template, say) survives the write.
+  orca.panels.handle('alma.project.config.save', async ({ workspaceId, preferredAgents, preferredSkills, defaultModel, defaultReasoningEffort, restricted }) => {
+    const base = await baseUrl(orca)
+    const id = required(workspaceId, '项目 ')
+    const list = (value: unknown, name: string): string[] | undefined => {
+      if (value === undefined) return undefined
+      if (!Array.isArray(value)) throw new Error(`${name}必须是列表`)
+      return [...new Set(value.filter(item => typeof item === 'string').map(item => item.trim()).filter(Boolean))].slice(0, 100)
+    }
+    const current = await getProjectInfo(base, id)
+    const next: Record<string, unknown> = {
+      ...(current.config?.preferredAgents.length && { preferredAgents: current.config.preferredAgents }),
+      ...(current.config?.preferredSkills.length && { preferredSkills: current.config.preferredSkills }),
+      ...(current.config?.defaultModel && { defaultModel: current.config.defaultModel }),
+      ...(current.config?.defaultReasoningEffort && { defaultReasoningEffort: current.config.defaultReasoningEffort }),
+      ...(current.config?.restricted && { restricted: current.config.restricted })
+    }
+    const agents = list(preferredAgents, '常驻协作者')
+    const skills = list(preferredSkills, '偏好技能')
+    if (agents !== undefined) { if (agents.length) next.preferredAgents = agents; else delete next.preferredAgents }
+    if (skills !== undefined) { if (skills.length) next.preferredSkills = skills; else delete next.preferredSkills }
+    if (defaultModel !== undefined) {
+      if (typeof defaultModel !== 'string') throw new Error('默认模型必须是文本')
+      if (defaultModel.trim()) next.defaultModel = defaultModel.trim()
+      else delete next.defaultModel
+    }
+    if (defaultReasoningEffort !== undefined) {
+      const effort = typeof defaultReasoningEffort === 'string' ? defaultReasoningEffort.trim() : ''
+      if (effort && !['minimal', 'low', 'medium', 'high'].includes(effort)) throw new Error('思考强度无效')
+      if (effort) next.defaultReasoningEffort = effort
+      else delete next.defaultReasoningEffort
+    }
+    if (restricted !== undefined) {
+      if (!restricted || typeof restricted !== 'object') throw new Error('权限边界必须是对象')
+      const tools = list(restricted.tools, '允许的工具')
+      const models = list(restricted.models, '允许的模型')
+      const agentIds = list(restricted.agents, '允许的 agent')
+      const servers = list(restricted.mcpServers, '允许的 MCP 服务器')
+      const boundary = {
+        ...(current.config?.restricted || {}),
+        ...(tools !== undefined && { tools }),
+        ...(models !== undefined && { models }),
+        ...(agentIds !== undefined && { agents: agentIds }),
+        ...(servers !== undefined && { mcpServers: servers })
+      }
+      next.restricted = boundary
+    }
+    await api(base, `/api/workspaces/${encodeURIComponent(id)}/project-config`, 'PUT', next).catch((error: unknown) => {
+      throw missing(error) ? new Error('项目不存在或已被删除') : error
+    })
+    return getProjectInfo(base, id)
+  })
+  // The agent runtime as Alma's Agents view reads it: discovered CLIs, managed profiles, task counts.
+  orca.panels.handle('alma.agents', async () => {
+    const base = await baseUrl(orca)
+    const [agents, settings] = await Promise.all([
+      api<{ discovered?: unknown; stats?: unknown }>(base, '/api/agents'),
+      api<{ agents?: { profiles?: unknown } }>(base, '/api/settings').catch(() => null)
+    ])
+    return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats)
   })
 
   orca.panels.handle('alma.approvals', async () => {

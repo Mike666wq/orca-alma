@@ -61,6 +61,54 @@ export type AlmaMessage = {
   versionIndex?: number
   versionCount?: number
 }
+// A project's card: what the project is, what it is focused on right now, and the objects Alma's own
+// window offers to resume from (`alma://kind/id` links with a label and an optional note).
+export type AlmaProjectResume = { uri: string; label: string; note: string }
+export type AlmaProjectCard = {
+  brief: string
+  focus: string
+  resume: AlmaProjectResume[]
+  updatedAt: number | null
+}
+// A project's run configuration: the resident collaborators and skills, the default model, and the
+// boundary Alma enforces (only the listed tools, models, agents and MCP servers are allowed).
+export type AlmaProjectConfig = {
+  preferredAgents: string[]
+  preferredSkills: string[]
+  defaultModel: string | null
+  defaultReasoningEffort: string | null
+  restricted: { tools: string[]; models: string[]; agents: string[]; mcpServers: string[] }
+  completionTemplates: string[]
+  updatedAt: number | null
+}
+export type AlmaProjectInfo = {
+  id: string
+  name: string
+  path: string
+  card: AlmaProjectCard | null
+  config: AlmaProjectConfig | null
+}
+// An agent Alma's own runtime knows: a coding CLI it discovered on this machine, or a managed agent
+// profile from Alma's settings (a saved prompt plus its model and execution lane).
+export type AlmaAgentCli = { name: string; bin: string; kind: string; icon: string; installed: boolean; version: string | null }
+export type AlmaAgentProfile = {
+  id: string
+  name: string
+  summary: string
+  focus: string[]
+  model: string | null
+  executionMode: string
+  enabled: boolean
+  builtIn: boolean
+}
+export type AlmaAgents = {
+  clis: AlmaAgentCli[]
+  profiles: AlmaAgentProfile[]
+  running: number
+  completed: number
+  failed: number
+}
+
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -169,6 +217,27 @@ export type AlmaRequests = {
     output: AlmaSend
   }
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
+  // The project's card and run configuration, read together as Alma's own sidebar shows them.
+  'alma.project.info': { input: { workspaceId: string }; output: AlmaProjectInfo }
+  // A confirmed card write: the same PUT Alma's own card UI makes, so the next thread reads it.
+  'alma.project.card.save': {
+    input: { workspaceId: string; brief: string; focus: string; resume?: AlmaProjectResume[] }
+    output: AlmaProjectInfo
+  }
+  // A run-configuration write. The whole configuration is replaced, as Alma's own editor does.
+  'alma.project.config.save': {
+    input: {
+      workspaceId: string
+      preferredAgents?: string[]
+      preferredSkills?: string[]
+      defaultModel?: string
+      defaultReasoningEffort?: string
+      restricted?: { tools?: string[]; models?: string[]; agents?: string[]; mcpServers?: string[] }
+    }
+    output: AlmaProjectInfo
+  }
+  // Alma's own agent runtime: the coding CLIs it found, its managed agent profiles, and its task counts.
+  'alma.agents': { input: Record<string, never>; output: AlmaAgents }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

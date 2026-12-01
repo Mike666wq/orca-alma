@@ -92,7 +92,7 @@ async function mount(routes: [RegExp, Handler][], settings: Record<string, unkno
     // A byte body (an image from the gallery) is passed through untouched.
     const payload = typeof result.body === 'string' ? result.body : result.body instanceof Uint8Array ? result.body : JSON.stringify(result.body)
     const contentType = (result as { contentType?: string }).contentType || 'application/json'
-    return new Response(payload, { status: result.status ?? 200, headers: { 'content-type': contentType } })
+    return new Response(payload as BodyInit, { status: result.status ?? 200, headers: { 'content-type': contentType } })
   }) as typeof fetch
   const host = mockHost({ settings: { baseUrl: base, ...settings } })
   const worker = await mountWorker(main, { host })
@@ -941,7 +941,7 @@ test('alma.send with attachments uploads each file and sends one generate_respon
   // A file that vanished between inspect and send is named, and nothing is sent.
   const before = socket.sent.length
   await rm(doc.path)
-  assert.match(await worker.request('alma.send', { threadId: 't1', attachments: [doc.path] }).catch((error: Error) => error.message), /文件不存在或无法读取/)
+  assert.match(String(await worker.request('alma.send', { threadId: 't1', prompt: '', attachments: [doc.path] }).catch((error: Error) => error.message)), /文件不存在或无法读取/)
   assert.equal(socket.sent.length, before)
   assert.equal(await worker.request('alma.send', bad<{ threadId: string; prompt: string; attachments?: string[] }>({ threadId: 't1', prompt: '', attachments: [] })).catch((error: Error) => error.message), '消息不能为空')
   assert.deepEqual(worker.refusals, [])
@@ -970,5 +970,169 @@ test('alma.attachment.image returns a data URL only for a bounded gallery-cache 
   // Too large for the bridge, or not an image: nothing to draw, not an error.
   assert.deepEqual(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/huge.png' }), { dataUrl: null })
   assert.deepEqual(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/page.html' }), { dataUrl: null })
+  assert.deepEqual(worker.refusals, [])
+})
+
+// The project's card and run configuration: Alma keeps both on the workspace row as JSON strings, and
+// its own card/config endpoints take the whole object back.
+const projectRow = (over: Record<string, unknown> = {}) => ({
+  id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', isDefault: true,
+  projectCard: JSON.stringify({
+    brief: '一个测试项目', focus: '把项目卡片搬进 Orca',
+    resume: [{ uri: 'alma://skill/dev', label: 'dev', note: '先读文档' }, { uri: 'https://example.com/x', label: 'bad' }],
+    updatedAt: '2026-04-04T00:00:00.000Z'
+  }),
+  projectConfig: JSON.stringify({
+    preferredAgents: ['Claude Code'], preferredSkills: ['dev'], defaultModel: 'p:m1', defaultReasoningEffort: 'high',
+    restricted: { tools: ['Bash'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
+    completionTemplates: [{ name: '收尾', condition: '测试通过' }],
+    updatedAt: '2026-04-05T00:00:00.000Z'
+  }),
+  ...over
+})
+
+test('alma.project.info reads the card and run configuration from the workspace row', async () => {
+  const { worker, calls } = await mount([...catalogRoutes(), [/^GET \/api\/workspaces\/w1$/, () => ok(projectRow())]])
+  assert.deepEqual(await worker.request('alma.project.info', { workspaceId: 'w1' }), {
+    id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke',
+    card: {
+      brief: '一个测试项目', focus: '把项目卡片搬进 Orca',
+      // Only `alma://kind/id` links survive: a resume entry has to be something Alma can open.
+      resume: [{ uri: 'alma://skill/dev', label: 'dev', note: '先读文档' }],
+      updatedAt: Date.parse('2026-04-04T00:00:00.000Z')
+    },
+    config: {
+      preferredAgents: ['Claude Code'], preferredSkills: ['dev'], defaultModel: 'p:m1', defaultReasoningEffort: 'high',
+      restricted: { tools: ['Bash'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
+      completionTemplates: ['收尾'], updatedAt: Date.parse('2026-04-05T00:00:00.000Z')
+    }
+  })
+  assert.equal(calls.at(-1)!.path, '/api/workspaces/w1')
+  // A project without a card or config is not an error: both halves are null.
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Bare', path: '/tmp/bare', projectCard: null, projectConfig: null })]])
+  assert.deepEqual(await empty.worker.request('alma.project.info', { workspaceId: 'w1' }), { id: 'w1', name: 'Bare', path: '/tmp/bare', card: null, config: null })
+  assert.equal(await worker.request('alma.project.info', { workspaceId: '  ' }).catch((error: Error) => error.message), '项目 不能为空')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.project.info reports a deleted project, and a broken card JSON as absent rather than failing', async () => {
+  const { worker } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/gone$/, () => ({ status: 404, body: { error: 'Workspace not found' } })],
+    [/^GET \/api\/workspaces\/w1$/, () => ok(projectRow({ projectCard: '{not json', projectConfig: '[]' }))]
+  ])
+  assert.equal(await worker.request('alma.project.info', { workspaceId: 'gone' }).catch((error: Error) => error.message), '项目不存在或已被删除')
+  assert.deepEqual(await worker.request('alma.project.info', { workspaceId: 'w1' }), { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', card: null, config: null })
+})
+
+test('alma.project.card.save PUTs the confirmed card, refuses a foreign resume link, and re-reads the project', async () => {
+  let saved: unknown = null
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok(projectRow(saved === null ? {} : { projectCard: JSON.stringify(saved) }))],
+    [/^PUT \/api\/workspaces\/w1\/project-card$/, body => { saved = { ...body, updatedAt: '2026-05-05T00:00:00.000Z' }; return ok({ card: saved }) }]
+  ])
+  const info = await worker.request('alma.project.card.save', {
+    workspaceId: 'w1', brief: '  新的简介 ', focus: '新的重点',
+    resume: [{ uri: 'alma://thread/t1', label: ' 上次的会话 ', note: '' }, { uri: 'alma://skill/dev', label: '', note: '备注' }]
+  })
+  assert.deepEqual(calls.at(-2)!.body, {
+    brief: '新的简介', focus: '新的重点',
+    resume: [{ uri: 'alma://thread/t1', label: '上次的会话', note: '' }, { uri: 'alma://skill/dev', label: 'alma://skill/dev', note: '备注' }]
+  })
+  assert.deepEqual(info.card, {
+    brief: '新的简介', focus: '新的重点',
+    resume: [{ uri: 'alma://thread/t1', label: '上次的会话', note: '' }, { uri: 'alma://skill/dev', label: 'alma://skill/dev', note: '备注' }],
+    updatedAt: Date.parse('2026-05-05T00:00:00.000Z')
+  })
+  // An empty card is a valid card: it clears what was there.
+  await worker.request('alma.project.card.save', { workspaceId: 'w1', brief: '', focus: '' })
+  assert.deepEqual(calls.at(-2)!.body, { brief: '', focus: '', resume: [] })
+  // A link Alma could not open never reaches it.
+  const before = calls.length
+  assert.match(String(await worker.request('alma.project.card.save', {
+    workspaceId: 'w1', brief: 'b', focus: 'f', resume: [{ uri: 'https://example.com', label: 'x', note: '' }]
+  }).catch((error: Error) => error.message)), /恢复链接无效/)
+  assert.equal(calls.length, before)
+  assert.equal(await worker.request('alma.project.card.save', bad<{ workspaceId: string; brief: string; focus: string }>({ workspaceId: 'w1', brief: 1, focus: 'f' })).catch((error: Error) => error.message), '项目卡片必须是文本')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.project.config.save merges the edited fields and keeps what it does not edit', async () => {
+  let saved: unknown = null
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok(projectRow(saved === null ? {} : { projectConfig: JSON.stringify(saved) }))],
+    [/^PUT \/api\/workspaces\/w1\/project-config$/, body => { saved = { ...body, updatedAt: '2026-06-06T00:00:00.000Z' }; return ok({ config: saved }) }]
+  ])
+  const info = await worker.request('alma.project.config.save', {
+    workspaceId: 'w1',
+    preferredAgents: ['Claude Code', 'Claude Code', ' Codex '],
+    preferredSkills: [],
+    defaultModel: ' p:m2 ',
+    defaultReasoningEffort: 'low',
+    restricted: { tools: ['Bash', 'Read'], models: [] }
+  })
+  // The completion template is not something the panel edits, so it rides along untouched; lists are
+  // deduplicated and trimmed, an empty list clears its field, and the boundary keeps `agents`/`mcpServers`.
+  assert.deepEqual(calls.at(-2)!.body, {
+    preferredAgents: ['Claude Code', 'Codex'],
+    defaultModel: 'p:m2', defaultReasoningEffort: 'low',
+    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] }
+  })
+  assert.deepEqual(info.config, {
+    preferredAgents: ['Claude Code', 'Codex'], preferredSkills: [], defaultModel: 'p:m2', defaultReasoningEffort: 'low',
+    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
+    completionTemplates: [], updatedAt: Date.parse('2026-06-06T00:00:00.000Z')
+  })
+  // Clearing the model and effort drops them; an untouched boundary is written back as it was.
+  await worker.request('alma.project.config.save', { workspaceId: 'w1', defaultModel: '', defaultReasoningEffort: '' })
+  assert.deepEqual(calls.at(-2)!.body, {
+    preferredAgents: ['Claude Code', 'Codex'],
+    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] }
+  })
+  const before = calls.length
+  assert.equal(await worker.request('alma.project.config.save', { workspaceId: 'w1', defaultReasoningEffort: 'extreme' }).catch((error: Error) => error.message), '思考强度无效')
+  // The refusal happened before the PUT: the read of the current configuration is the only call since.
+  assert.deepEqual(calls.slice(before).map(call => call.method), ['GET'])
+  assert.equal(await worker.request('alma.project.config.save', bad<{ workspaceId: string; preferredAgents?: string[] }>({ workspaceId: 'w1', preferredAgents: 'Claude' })).catch((error: Error) => error.message), '常驻协作者必须是列表')
+  assert.deepEqual(calls.slice(before).map(call => call.method), ['GET', 'GET'])
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.agents maps discovered CLIs, managed profiles and task counts', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/agents$/, () => ok({
+      discovered: [
+        { name: 'Claude Code', bin: 'claude', type: 'coding', icon: '🤖', installed: true, path: '/opt/homebrew/bin/claude', version: '2.1.311' },
+        { name: 'Pi', bin: 'pi', type: 'coding', icon: '🥧', installed: false, path: null, version: null },
+        { bin: 'nameless' }
+      ],
+      running: [],
+      recent: [{ id: 'task-1', description: 'not drawn' }],
+      stats: { totalDiscovered: 2, totalRunning: 1, totalCompleted: 257, totalFailed: 29 }
+    })],
+    [/^GET \/api\/settings$/, () => ok({ agents: { enabled: true, profiles: [
+      { id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查', '测试'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false, prompt: 'secret prompt' },
+      { id: 'researcher', name: 'Researcher', builtIn: true, enabled: false },
+      { name: 'no id' }
+    ] } })]
+  ])
+  assert.deepEqual(await worker.request('alma.agents', {}), {
+    clis: [
+      { name: 'Claude Code', bin: 'claude', kind: 'coding', icon: '🤖', installed: true, version: '2.1.311' },
+      { name: 'Pi', bin: 'pi', kind: 'coding', icon: '🥧', installed: false, version: null }
+    ],
+    profiles: [
+      { id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查', '测试'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false },
+      { id: 'researcher', name: 'Researcher', summary: '', focus: [], model: null, executionMode: 'general-purpose', enabled: false, builtIn: true }
+    ],
+    running: 1, completed: 257, failed: 29
+  })
+  assert.ok(calls.some(call => call.path === '/api/agents'))
+  // Settings without an agents block still lists the CLIs; the profiles are simply empty.
+  const bare = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null })], [/^GET \/api\/settings$/, () => ok({})]])
+  assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, completed: 0, failed: 0 })
   assert.deepEqual(worker.refusals, [])
 })

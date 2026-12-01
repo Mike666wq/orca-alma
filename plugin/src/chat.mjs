@@ -8,6 +8,7 @@ const workspace = document.querySelector('.workspace')
 const transcript = $('transcript')
 const draft = $('draft')
 const dialog = $('edit-dialog')
+const projectDialog = $('project-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -30,6 +31,9 @@ const state = {
   // written to storage on every keystroke and storage refuses values over 256 KiB, so neither a path
   // list nor any image bytes can live in it. Closing the frame drops them, which a stale path deserves.
   attach: {},
+  // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
+  // being edited (kept in the frame, written only on 保存).
+  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', error: '' },
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -379,6 +383,269 @@ function renderNavigation() {
   $('threads').replaceChildren(fragment)
 }
 
+// The project dialog: Alma's own project card, run configuration and agent list, in one place. The
+// card and config are read together from `alma.project.info`; the agent list is a separate call so a
+// project whose agents fail to load still shows its card.
+const effortLabels = { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' }
+const splitList = value => value.split(/[,，]/).map(item => item.trim()).filter(Boolean)
+const stampText = time => time ? `上次更新：${new Date(time).toLocaleString()}` : ''
+const currentProjectId = () => state.project || selectedThread()?.workspaceId || ''
+
+function setProjectTab(tab) {
+  state.projectDialog.tab = tab
+  for (const name of ['card', 'config', 'agents']) {
+    const chosen = name === tab
+    $(`tab-${name}`).setAttribute('aria-selected', String(chosen))
+    $(`panel-${name}`).hidden = !chosen
+  }
+  $('project-save').hidden = tab === 'agents'
+}
+
+function setProjectError(message = '') {
+  state.projectDialog.error = message
+  $('project-error').textContent = message
+  $('project-error').hidden = !message
+}
+
+function resumeRow(item, index) {
+  const row = make('div', '', 'resume-row')
+  row.append(make('span', item.label || item.uri, 'resume-label'))
+  if (item.note) row.append(make('span', item.note, 'resume-note'))
+  row.append(make('code', item.uri, 'resume-uri'))
+  const remove = button('×', 'resume-remove', () => {
+    state.projectDialog.resume.splice(index, 1)
+    renderResume()
+  })
+  remove.setAttribute('aria-label', `移除 ${item.label || item.uri}`)
+  row.append(remove)
+  return row
+}
+
+function renderResume() {
+  const list = state.projectDialog.resume
+  $('card-resume').replaceChildren(...(list.length ? list.map(resumeRow) : [make('div', '暂无恢复入口', 'nav-empty')]))
+}
+
+function addResume() {
+  const uri = $('resume-uri').value.trim()
+  const label = $('resume-label').value.trim()
+  const error = $('resume-error')
+  if (!uri) return
+  if (!/^alma:\/\/[a-z]+\/[A-Za-z0-9._-]{1,160}$/.test(uri)) {
+    error.textContent = '链接格式应为 alma://kind/id，例如 alma://skill/dev'
+    error.hidden = false
+    return
+  }
+  if (state.projectDialog.resume.some(item => item.uri === uri)) {
+    error.textContent = '这个链接已经添加过了'
+    error.hidden = false
+    return
+  }
+  state.projectDialog.resume.push({ uri, label: label || uri, note: '' })
+  $('resume-uri').value = ''
+  $('resume-label').value = ''
+  error.hidden = true
+  renderResume()
+}
+
+function renderProjectAgents() {
+  const data = state.projectDialog.agents
+  const stats = $('agent-stats')
+  const clis = $('agent-clis')
+  const profiles = $('agent-profiles')
+  if (state.projectDialog.agentsError) {
+    stats.replaceChildren()
+    clis.replaceChildren(make('div', state.projectDialog.agentsError, 'nav-empty project-error'))
+    profiles.replaceChildren()
+    return
+  }
+  if (!data) {
+    stats.replaceChildren(make('span', '正在读取 Alma 的 agent…', 'project-loading'))
+    clis.replaceChildren()
+    profiles.replaceChildren()
+    return
+  }
+  const tile = (label, value) => {
+    const item = make('div', '', 'agent-stat')
+    item.append(make('span', String(value), 'agent-stat-value'), make('span', label, 'agent-stat-label'))
+    return item
+  }
+  stats.replaceChildren(tile('运行中', data.running), tile('已完成', data.completed), tile('失败', data.failed))
+  const cliRows = data.clis.map(cli => {
+    const row = make('div', '', `agent-row${cli.installed ? '' : ' missing'}`)
+    row.append(make('span', cli.icon || '▣', 'agent-icon'))
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', cli.name, 'agent-name'))
+    body.append(make('span', [cli.kind, cli.bin && `bin: ${cli.bin}`, cli.version].filter(Boolean).join(' · '), 'agent-meta'))
+    row.append(body, make('span', cli.installed ? '已安装' : '未安装', 'agent-badge'))
+    return row
+  })
+  clis.replaceChildren(...(cliRows.length ? cliRows : [make('div', '没有发现编码 CLI', 'nav-empty')]))
+  const profileRows = data.profiles.map(profile => {
+    const row = make('div', `agent-row${profile.enabled ? '' : ' missing'}`)
+    row.append(make('span', profile.builtIn ? '◆' : '◇', 'agent-icon'))
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', profile.name, 'agent-name'))
+    const meta = [profile.model || profile.executionMode, ...profile.focus].filter(Boolean).join(' · ')
+    if (meta) body.append(make('span', meta, 'agent-meta'))
+    if (profile.summary) body.append(make('span', profile.summary, 'agent-summary'))
+    row.append(body, make('span', profile.enabled ? (profile.builtIn ? '内置' : '启用') : '停用', 'agent-badge'))
+    return row
+  })
+  profiles.replaceChildren(...(profileRows.length ? profileRows : [make('div', 'Alma 里还没有自定义 agent，可在 Alma 设置中创建。', 'nav-empty')]))
+}
+
+function fillProjectDialog() {
+  const info = state.projectDialog.info
+  if (!info) return
+  $('project-title').textContent = info.name
+  $('project-path').textContent = info.path
+  $('project-path').title = info.path
+  const card = info.card || { brief: '', focus: '', resume: [], updatedAt: null }
+  $('card-brief').value = card.brief
+  $('card-focus').value = card.focus
+  state.projectDialog.resume = card.resume.map(item => ({ ...item }))
+  $('resume-error').hidden = true
+  renderResume()
+  $('card-stamp').textContent = stampText(card.updatedAt)
+  const config = info.config || {
+    preferredAgents: [], preferredSkills: [], defaultModel: null, defaultReasoningEffort: null,
+    restricted: { tools: [], models: [], agents: [], mcpServers: [] }, completionTemplates: [], updatedAt: null
+  }
+  $('config-agents').value = config.preferredAgents.join(', ')
+  $('config-skills').value = config.preferredSkills.join(', ')
+  $('config-model').value = config.defaultModel || ''
+  $('config-effort').value = config.defaultReasoningEffort && effortLabels[config.defaultReasoningEffort] ? config.defaultReasoningEffort : ''
+  $('config-tools').value = config.restricted.tools.join(', ')
+  $('config-bound-models').value = config.restricted.models.join(', ')
+  $('config-bound-agents').value = config.restricted.agents.join(', ')
+  $('config-servers').value = config.restricted.mcpServers.join(', ')
+  $('config-stamp').textContent = stampText(config.updatedAt)
+  renderProjectAgents()
+}
+
+async function loadProjectDialog(id) {
+  const dialogState = state.projectDialog
+  dialogState.loading = true
+  setProjectError()
+  $('project-loading').hidden = false
+  try {
+    const info = await call('alma.project.info', { workspaceId: id })
+    if (dialogState.id !== id) return
+    dialogState.info = info
+    fillProjectDialog()
+  } catch (error) {
+    if (dialogState.id === id) setProjectError(errorText(error))
+  } finally {
+    if (dialogState.id === id) {
+      dialogState.loading = false
+      $('project-loading').hidden = true
+    }
+  }
+  if (dialogState.id === id && dialogState.tab === 'agents' && !dialogState.agents) void loadProjectAgents()
+}
+
+async function loadProjectAgents() {
+  const dialogState = state.projectDialog
+  const id = dialogState.id
+  dialogState.agentsError = ''
+  renderProjectAgents()
+  try {
+    const agents = await call('alma.agents')
+    if (dialogState.id !== id) return
+    dialogState.agents = agents
+  } catch (error) {
+    if (dialogState.id !== id) return
+    dialogState.agentsError = `读取 agent 失败：${errorText(error)}`
+  }
+  renderProjectAgents()
+}
+
+function openProjectDialog(tab = 'card') {
+  const id = currentProjectId()
+  toggleThreadMenu(false)
+  if (!id) {
+    showFeedback('先选择一个项目', true)
+    return
+  }
+  const dialogState = state.projectDialog
+  const changed = dialogState.id !== id
+  dialogState.id = id
+  dialogState.info = changed ? null : dialogState.info
+  dialogState.agents = changed ? null : dialogState.agents
+  dialogState.agentsError = ''
+  dialogState.saving = false
+  if (changed) {
+    $('project-title').textContent = projectFor(id)?.name || '项目'
+    $('project-path').textContent = projectFor(id)?.path || ''
+    for (const field of ['card-brief', 'card-focus', 'config-agents', 'config-skills', 'config-model', 'config-tools', 'config-bound-models', 'config-bound-agents', 'config-servers']) $(field).value = ''
+    dialogState.resume = []
+    renderResume()
+    $('card-stamp').textContent = ''
+    $('config-stamp').textContent = ''
+    renderProjectAgents()
+  }
+  setProjectTab(tab)
+  setProjectError()
+  if (!projectDialog.open) projectDialog.showModal()
+  $('project-save').disabled = false
+  $('project-refresh').disabled = false
+  if (!dialogState.info || changed) void loadProjectDialog(id)
+  else if (tab === 'agents' && !dialogState.agents) void loadProjectAgents()
+  else if (tab === 'card') $('card-brief').focus()
+}
+
+async function saveProjectDialog() {
+  const dialogState = state.projectDialog
+  if (!dialogState.id || dialogState.saving) return
+  dialogState.saving = $('project-save').disabled = $('project-refresh').disabled = true
+  setProjectError()
+  try {
+    if (dialogState.tab === 'card') {
+      const info = await call('alma.project.card.save', {
+        workspaceId: dialogState.id,
+        brief: $('card-brief').value,
+        focus: $('card-focus').value,
+        resume: dialogState.resume.map(item => ({ uri: item.uri, label: item.label, note: item.note || '' }))
+      })
+      if (dialogState.id !== info.id) return
+      dialogState.info = info
+      fillProjectDialog()
+      showFeedback('项目卡片已保存')
+    } else if (dialogState.tab === 'config') {
+      const info = await call('alma.project.config.save', {
+        workspaceId: dialogState.id,
+        preferredAgents: splitList($('config-agents').value),
+        preferredSkills: splitList($('config-skills').value),
+        defaultModel: $('config-model').value.trim(),
+        defaultReasoningEffort: $('config-effort').value,
+        restricted: {
+          tools: splitList($('config-tools').value),
+          models: splitList($('config-bound-models').value),
+          agents: splitList($('config-bound-agents').value),
+          mcpServers: splitList($('config-servers').value)
+        }
+      })
+      if (dialogState.id !== info.id) return
+      dialogState.info = info
+      fillProjectDialog()
+      showFeedback('项目运行配置已保存')
+    }
+  } catch (error) {
+    setProjectError(errorText(error))
+  } finally {
+    dialogState.saving = false
+    $('project-save').disabled = false
+    $('project-refresh').disabled = false
+  }
+}
+
+function closeProjectDialog() {
+  if (state.projectDialog.saving) return
+  projectDialog.close()
+  $('project-info').focus()
+}
+
 function busy() {
   return !!(state.run?.busy ?? selectedThread()?.busy)
 }
@@ -395,6 +662,10 @@ function renderHeader() {
   label.dataset.state = busy() ? 'running' : status || ''
   label.title = state.run?.error || ''
   $('thread-actions').hidden = !thread
+  // The project button belongs to whichever project the header names, and needs no thread.
+  const projectId = thread?.workspaceId || state.project || project?.id || ''
+  $('project-info').hidden = !projectId
+  $('open-project').hidden = !projectId
   $('favorite').textContent = thread?.favorite ? '取消收藏' : '收藏'
   $('pin-favorite').hidden = !thread?.favorite
   $('pin-favorite').textContent = thread?.favoritePinned ? '取消置顶收藏' : '置顶收藏'
@@ -1158,6 +1429,9 @@ function applyCatalog(catalog) {
   renderNavigation()
   renderApprovals()
   renderQuestions()
+  // The header names the project the dialog button opens, and a catalog push can be what first tells
+  // this frame which project that is (a panel opened with no thread selected).
+  renderHeader()
   const next = selectedThread()
   if (state.selected && (!previous || !next || previous.updatedAt !== next.updatedAt || previous.busy !== next.busy || previous.model !== next.model)) void syncThread()
 }
@@ -1179,6 +1453,7 @@ async function refreshModels() {
     state.modelError = `模型列表读取失败：${errorText(error)}`
   }
   if (!$('model-picker').hidden) renderModels()
+  $('config-models').replaceChildren(...state.models.map(model => new Option(model.key)))
   renderComposer()
 }
 
@@ -1432,6 +1707,32 @@ $('older').onclick = () => void loadOlder()
 $('latest').onclick = jumpLatest
 transcript.onscroll = () => { $('latest').hidden = nearBottom() }
 $('new-project').onclick = () => openEditor('project')
+$('project-info').onclick = () => openProjectDialog('card')
+$('open-project').onclick = () => openProjectDialog('card')
+$('close-project').onclick = closeProjectDialog
+$('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
+$('tab-config').onclick = () => { setProjectTab('config'); renderProjectAgents() }
+$('tab-agents').onclick = () => {
+  setProjectTab('agents')
+  if (!state.projectDialog.agents && !state.projectDialog.agentsError) void loadProjectAgents()
+  else renderProjectAgents()
+}
+$('resume-add').onclick = addResume
+$('resume-uri').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addResume() }
+}
+$('resume-label').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addResume() }
+}
+$('project-refresh').onclick = () => {
+  const id = state.projectDialog.id
+  if (!id) return
+  state.projectDialog.agents = null
+  state.projectDialog.agentsError = ''
+  void loadProjectDialog(id)
+}
+$('project-form').onsubmit = event => { event.preventDefault(); void saveProjectDialog() }
+projectDialog.addEventListener('cancel', event => { if (state.projectDialog.saving) event.preventDefault() })
 $('rename').onclick = () => openEditor('rename')
 $('move').onclick = () => openEditor('move')
 $('favorite').onclick = () => void toggleFavorite()
@@ -1470,7 +1771,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }

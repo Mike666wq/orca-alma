@@ -262,6 +262,71 @@ try {
     return { path: imagePath, mediaType: inspected.result.attachments[0].mediaType, image: image.slice(0, 16) }
   })
 
+  await step('project card and run configuration round-trip through Alma', async () => {
+    // The harness records a request when it starts, so wait for the answer, not the entry.
+    const settled = async (name, id) => {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const found = (await since(name, id))[0]
+        if (found && found.ok !== undefined) return found
+        await sleep(100)
+      }
+      return undefined
+    }
+    const id = await mark()
+    await page.click('#project-info')
+    await page.waitForFunction(() => document.querySelector('#project-dialog')?.open, null, { timeout: 10000 })
+    await page.waitForFunction(name => document.querySelector('#project-title')?.textContent === name, projectName, { timeout: 15000 })
+    // The title is set from the catalog before the read lands; the fields are only trustworthy once
+    // the info call has answered and the loading line is gone.
+    const info = await settled('alma.project.info', id)
+    await page.waitForFunction(() => document.querySelector('#project-loading')?.hidden === true, null, { timeout: 15000 })
+    assert(info?.ok, `alma.project.info failed: ${info?.error}`)
+    assert(info.input.workspaceId === report.projectId, `info asked for ${info.input.workspaceId}`)
+    // Write a card: the dialog PUTs it, Alma stores it, and a fresh read returns the same text.
+    await page.fill('#card-brief', 'Orca 冒烟项目')
+    await page.fill('#card-focus', '验证项目卡片读写')
+    await page.fill('#resume-uri', 'alma://skill/dev')
+    await page.fill('#resume-label', 'dev')
+    await page.click('#resume-add')
+    const saved = await mark()
+    await page.click('#project-save')
+    await page.waitForFunction(() => document.querySelector('#card-stamp')?.textContent.startsWith('上次更新'), null, { timeout: 15000 })
+    const cardSave = await settled('alma.project.card.save', saved)
+    assert(cardSave?.ok, `alma.project.card.save failed: ${cardSave?.error}`)
+    assert(cardSave.result.card?.brief === 'Orca 冒烟项目' && cardSave.result.card?.resume?.[0]?.uri === 'alma://skill/dev', `saved card ${JSON.stringify(cardSave.result.card)}`)
+    // The run configuration: a preferred agent and a boundary, read back from the same reply.
+    await page.click('#tab-config')
+    await page.fill('#config-agents', 'Claude Code')
+    await page.fill('#config-tools', 'Bash, Read')
+    const configured = await mark()
+    await page.click('#project-save')
+    const configSave = await settled('alma.project.config.save', configured)
+    assert(configSave?.ok, `alma.project.config.save failed: ${configSave?.error}`)
+    assert(configSave.result.config?.preferredAgents?.[0] === 'Claude Code', `saved agents ${JSON.stringify(configSave.result.config?.preferredAgents)}`)
+    assert(configSave.result.config?.restricted?.tools?.join(',') === 'Bash,Read', `saved boundary ${JSON.stringify(configSave.result.config?.restricted)}`)
+    // The agent tab reads Alma's own runtime; this machine has at least one coding CLI.
+    const agentsMark = await mark()
+    await page.click('#tab-agents')
+    await page.waitForFunction(() => (document.querySelector('#agent-stats')?.textContent || '').length > 0, null, { timeout: 15000 })
+    const agents = await settled('alma.agents', agentsMark)
+    assert(agents?.ok, `alma.agents failed: ${agents?.error}`)
+    assert(agents.result.clis.length > 0 && agents.result.profiles.length >= 0, `agents ${JSON.stringify(agents.result).slice(0, 200)}`)
+    await shot('05a-project-card')
+    await page.click('#tab-agents')
+    await shot('05b-project-agents')
+    await page.click('#close-project')
+    await page.waitForFunction(() => !document.querySelector('#project-dialog')?.open, null, { timeout: 10000 })
+    // The card really landed in Alma: the same row the CLI and Alma's window read.
+    const stored = await (await fetch(`${baseUrl}/api/workspaces/${report.projectId}/project-card`)).json()
+    assert(stored.card?.brief === 'Orca 冒烟项目' && stored.card?.focus === '验证项目卡片读写', `Alma stored ${JSON.stringify(stored.card)}`)
+    assert(stored.config?.preferredAgents?.[0] === 'Claude Code' && stored.config?.restricted?.tools?.includes('Read'), `Alma stored ${JSON.stringify(stored.config)}`)
+    return {
+      card: stored.card.brief, focus: stored.card.focus, resume: stored.card.resume.length,
+      agents: stored.config.preferredAgents, boundary: stored.config.restricted.tools,
+      clis: agents.result.clis.map(cli => `${cli.name}${cli.installed ? '' : ' (missing)'}`)
+    }
+  })
+
   let retryId
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
     await page.click('#new-chat')
