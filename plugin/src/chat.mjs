@@ -26,6 +26,10 @@ const state = {
   approvals: new Map(), approvalBusy: '',
   questions: new Map(), questionBusy: '',
   messageBusy: '',
+  // Attachments the composer will send, keyed like a draft. They stay in memory only: a draft is
+  // written to storage on every keystroke and storage refuses values over 256 KiB, so neither a path
+  // list nor any image bytes can live in it. Closing the frame drops them, which a stale path deserves.
+  attach: {},
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -49,6 +53,9 @@ const projectFor = id => state.catalog.workspaces.find(project => project.id ===
 const selectedThread = () => state.catalog.threads.find(thread => thread.id === state.selected) || state.current
 const draftKey = () => state.selected ? `thread:${state.selected}` : `new:${state.project}`
 const activeDraft = () => state.drafts[draftKey()] || { text: '' }
+// The composer's attachments for the draft being typed. Like the draft they follow the selected
+// thread, so switching threads shows that thread's own pending files and nothing else.
+const activeAttachments = () => state.attach[draftKey()] || []
 const searchMatch = (text, query) => text.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
 
 // What this frame changed and has not written yet: draft keys, and whether the view moved.
@@ -489,13 +496,83 @@ function fitDraft() {
   draft.style.height = `${Math.min(draft.scrollHeight, 180)}px`
 }
 
+// Attachments: the frame cannot open a file dialog or read bytes (its request lane is 64 KiB), so the
+// composer takes local paths. The worker inspects them and, on send, reads and uploads the bytes;
+// here they are chips with a thumbnail for an image.
+function setAttachments(list) {
+  state.attach[draftKey()] = list
+  renderAttachments()
+  renderComposer()
+}
+
+async function addAttachment() {
+  const input = $('attach-path')
+  const path = input.value.trim()
+  if (!path) { input.focus(); return }
+  const current = activeAttachments()
+  if (current.some(item => item.path === path)) { input.value = ''; return }
+  if (current.length >= 10) { $('attach-error').hidden = false; $('attach-error').textContent = '一次最多附加 10 个文件'; return }
+  $('attach-error').hidden = true
+  $('attach-add').disabled = true
+  try {
+    const result = await call('alma.attachment.inspect', { paths: [path] })
+    const found = result?.attachments?.[0]
+    const problem = result?.problems?.[0]
+    if (problem || !found) {
+      $('attach-error').hidden = false
+      $('attach-error').textContent = problem?.error || '无法附加这个文件'
+      return
+    }
+    setAttachments([...activeAttachments(), found])
+    input.value = ''
+    toggleAttach(false)
+  } catch (error) {
+    $('attach-error').hidden = false
+    $('attach-error').textContent = errorText(error)
+  } finally {
+    $('attach-add').disabled = false
+  }
+}
+
+function removeAttachment(path) {
+  setAttachments(activeAttachments().filter(item => item.path !== path))
+}
+
+// A local image has no gallery URL yet, so its chip shows a type glyph and its name. After a send the
+// transcript draws it from the gallery like any other image in the thread.
+function attachmentChip(item) {
+  const chip = make('div', '', 'attachment-chip')
+  chip.append(make('span', item.kind === 'image' ? '▧' : '▤', 'attachment-icon'))
+  chip.append(make('span', item.name, 'attachment-name'))
+  chip.append(make('span', `${Math.max(1, Math.round(item.size / 1024))} KB`, 'attachment-size'))
+  const remove = button('×', 'attachment-remove', () => removeAttachment(item.path))
+  remove.setAttribute('aria-label', `移除 ${item.name}`)
+  chip.append(remove)
+  return chip
+}
+
+function renderAttachments() {
+  const list = activeAttachments()
+  const container = $('attachments')
+  container.hidden = !list.length
+  container.replaceChildren(...list.map(attachmentChip))
+}
+
+function toggleAttach(open) {
+  $('attach-form').hidden = !open
+  $('attach').setAttribute('aria-expanded', String(open))
+  if (open) { $('attach-error').hidden = true; $('attach-path').focus() }
+}
+
 function renderComposer() {
   const model = activeDraft().model ?? (!state.selected ? state.defaultModel : '')
   const current = model || selectedThread()?.model || state.lastModel
   $('model-label').textContent = modelName(current) || 'Alma 默认模型'
   $('choose-model').title = model ? `本轮使用 ${model}` : current || '选择本轮模型'
   $('choose-model').disabled = !state.initialized || state.sending
-  $('send').disabled = !state.initialized || state.online !== true || !draft.value.trim() || state.sending || busy()
+  $('attach').disabled = !state.initialized || state.sending
+  $('send').disabled = !state.initialized || state.online !== true || state.sending || busy()
+    || (!draft.value.trim() && !activeAttachments().length)
   $('send').firstChild.textContent = state.sending ? '发送中 ' : '发送 '
   $('stop').hidden = !state.selected || !busy()
   $('stop').disabled = state.online !== true
@@ -752,11 +829,58 @@ function renderMarkdown(text) {
 }
 
 const messageViews = new Map()
+// Gallery images already fetched as data: URLs, keyed by their gallery path. The frame's CSP draws
+// only `data:` images, so the worker hands over the bytes; a miss is remembered too, so a broken
+// image is not asked for again on every redraw.
+const imageCache = new Map()
+// Gallery paths whose bytes are already on the way, so a redraw mid-flight asks once, not again.
+const imagePending = new Set()
+
+function attachmentView(part) {
+  if (part.image) {
+    const cached = imageCache.get(part.image)
+    if (cached === undefined) {
+      if (!imagePending.has(part.image)) void loadImage(part.image)
+      return make('span', `${part.text || '图片'} · 载入中…`, 'part')
+    }
+    if (cached === null) return make('span', part.text || '图片', 'attachment-missing')
+    const figure = make('figure', '', 'attachment-figure')
+    figure.append(imageNode(part, cached))
+    if (part.text) figure.append(make('figcaption', part.text, 'attachment-caption'))
+    return figure
+  }
+  return make('div', `附件 · ${part.text}`, 'part')
+}
+
+function imageNode(part, dataUrl) {
+  const image = make('img', '', 'attachment-image')
+  image.src = dataUrl
+  image.alt = part.text || '图片'
+  image.loading = 'lazy'
+  return image
+}
+
+async function loadImage(gallery) {
+  imagePending.add(gallery)
+  try {
+    const result = await call('alma.attachment.image', { image: gallery })
+    imageCache.set(gallery, result?.dataUrl || null)
+  } catch {
+    imageCache.set(gallery, null)
+  } finally {
+    imagePending.delete(gallery)
+  }
+  renderMessages('auto')
+}
+
 function messageView(message) {
   // The busy state is part of the signature: a regenerate, a version switch or a branch starts and
   // ends, and the action row's disabled state has to follow without rebuilding the whole transcript.
   const blocked = busy() || !!state.messageBusy
-  const signature = JSON.stringify([message, blocked, state.messageBusy === message.id])
+  // An attachment image redraws once its bytes arrive (or are known to be missing), so the cache's
+  // three states are part of the signature: undefined (asked for), a data URL, or null (no bytes).
+  const signature = JSON.stringify([message, blocked, state.messageBusy === message.id,
+    message.parts.map(part => part.image ? (imageCache.has(part.image) ? (imageCache.get(part.image) ? 'ok' : 'none') : 'wait') : 0)])
   const existing = messageViews.get(message.id)
   if (existing?.signature === signature) return existing.element
   const role = message.role === 'user' ? 'user' : 'assistant'
@@ -776,6 +900,7 @@ function messageView(message) {
   const states = { 'output-available': '完成', 'output-error': '失败', 'input-available': '执行中', 'input-streaming': '准备中', 'approval-requested': '等待批准', 'output-denied': '已拒绝' }
   for (const part of message.parts) {
     if (part.kind === 'text') element.append(renderMarkdown(part.text))
+    else if (part.kind === 'attachment') element.append(attachmentView(part))
     else element.append(make('div', `${part.kind === 'tool' ? '工具' : '附件'} · ${part.text}${states[part.state] ? ` · ${states[part.state]}` : ''}`, 'part'))
   }
   messageViews.set(message.id, { signature, element })
@@ -923,6 +1048,8 @@ function showContext() {
   fitDraft()
   togglePicker(false)
   toggleThreadMenu(false)
+  toggleAttach(false)
+  renderAttachments()
   renderNavigation()
   renderHeader()
   renderMessages('bottom')
@@ -1143,18 +1270,20 @@ async function loadOlder() {
 
 async function sendMessage() {
   const text = draft.value.trim()
-  if (!text || $('send').disabled) return
+  const files = activeAttachments()
+  if ((!text && !files.length) || $('send').disabled) return
   let key = draftKey()
   let version = state.selectionVersion
   let id = state.selected
   const project = state.project
   const model = activeDraft().model ?? (!id ? state.defaultModel : '')
+  const paths = files.map(item => item.path)
   state.sending = true
   draft.readOnly = true
   showFeedback()
   try {
     if (!id) {
-      const title = [...text.replace(/\s+/g, ' ')].slice(0, 64).join('')
+      const title = [...(text || files[0]?.name || '附件').replace(/\s+/g, ' ')].slice(0, 64).join('')
       const thread = await call('alma.thread.create', { title, ...(project && { workspaceId: project }), ...(model && { model }) })
       id = thread.id
       const previous = key
@@ -1162,17 +1291,20 @@ async function sendMessage() {
       addThread(thread)
       setDraft(key, { text, ...(model && { model }) })
       setDraft(previous, { text: '' })
+      if (paths.length) { state.attach[key] = files; delete state.attach[previous] }
       if (version === state.selectionVersion) {
         switchContext(project, id, thread)
         version = state.selectionVersion
       }
     }
-    const accepted = await call('alma.send', { threadId: id, prompt: text, ...(model && { model }) })
+    const accepted = await call('alma.send', { threadId: id, prompt: text, ...(model && { model }), ...(paths.length && { attachments: paths }) })
     // The model stays chosen for this thread, so a follow-up sends with the same one.
     setDraft(key, { text: '' })
+    delete state.attach[key]
     if (version === state.selectionVersion) {
       draft.value = ''
       fitDraft()
+      renderAttachments()
       state.lastModel = accepted.model || state.lastModel
       if (model && accepted.model && accepted.model !== model) showFeedback(`Alma 本轮实际使用 ${modelName(accepted.model)}`)
       else if (accepted.steered) showFeedback('Alma 已将消息加入当前运行')
@@ -1282,6 +1414,18 @@ $('thread-search').addEventListener('keydown', event => {
 })
 $('model-search').oninput = renderModels
 $('choose-model').onclick = () => togglePicker($('model-picker').hidden)
+$('attach').onclick = () => toggleAttach($('attach-form').hidden)
+$('attach-add').onclick = () => void addAttachment()
+$('attach-path').onkeydown = event => {
+  if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault()
+    void addAttachment()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    toggleAttach(false)
+    $('attach').focus()
+  }
+}
 $('thread-actions').onclick = () => toggleThreadMenu($('thread-menu').hidden)
 $('refresh').onclick = () => void Promise.all([refreshCatalog(), refreshModels(), syncThread()])
 $('older').onclick = () => void loadOlder()
@@ -1322,11 +1466,13 @@ draft.onkeydown = event => {
 }
 document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.model-control')) togglePicker(false)
+  if (!event.target.closest('.composer-left')) toggleAttach(false)
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
 })
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
+  else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }
   else if (workspace.classList.contains('nav-open')) setExplorer(false)
 })

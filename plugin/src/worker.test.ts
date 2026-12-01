@@ -1,6 +1,6 @@
 // Worker contract tests against a recorded stand-in for Alma's HTTP API and a fake WebSocket:
 // nothing here reaches a running Alma. Run with `orca plugin test .`
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -9,8 +9,9 @@ import * as main from './worker'
 const base = 'http://alma.test'
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-type Route = { status?: number; body: unknown }
-type Call = { url: string; path: string; method: string; body: unknown }
+type Route = { status?: number; body: unknown; contentType?: string }
+// `body` is the JSON body for a JSON request and the raw bytes for an upload, so a test can check both.
+type Call = { url: string; path: string; method: string; body: unknown; headers: Record<string, string>; bytes?: Buffer }
 
 // A frame can still send null or a number where the kit's overloads promise a string; the cast keeps
 // such an input checkable, and the tests prove the worker refuses it before anything reaches Alma.
@@ -78,14 +79,20 @@ async function mount(routes: [RegExp, Handler][], settings: Record<string, unkno
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input))
     const method = init?.method || 'GET'
-    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
-    calls.push({ url: url.href, path: url.pathname + url.search, method, body })
+    const raw = init?.body
+    const bytes = raw instanceof Uint8Array ? Buffer.from(raw) : undefined
+    const body = typeof raw === 'string' ? JSON.parse(raw) : undefined
+    const headers: Record<string, string> = {}
+    for (const [key, value] of Object.entries((init?.headers as Record<string, string>) || {})) headers[key.toLowerCase()] = value
+    calls.push({ url: url.href, path: url.pathname + url.search, method, body, headers, ...(bytes && { bytes }) })
     const route = routes.find(([matcher]) => matcher.test(`${method} ${url.pathname}`))
     const result = route ? await route[1](body, url) : { status: 404, body: { error: `no route for ${method} ${url.pathname}` } }
     // A string body is sent verbatim: Alma's approval list can carry raw newlines, which is invalid
     // JSON, and the test that covers that repair needs the bytes on the wire to stay as they are.
-    const payload = typeof result.body === 'string' ? result.body : JSON.stringify(result.body)
-    return new Response(payload, { status: result.status ?? 200, headers: { 'content-type': 'application/json' } })
+    // A byte body (an image from the gallery) is passed through untouched.
+    const payload = typeof result.body === 'string' ? result.body : result.body instanceof Uint8Array ? result.body : JSON.stringify(result.body)
+    const contentType = (result as { contentType?: string }).contentType || 'application/json'
+    return new Response(payload, { status: result.status ?? 200, headers: { 'content-type': contentType } })
   }) as typeof fetch
   const host = mockHost({ settings: { baseUrl: base, ...settings } })
   const worker = await mountWorker(main, { host })
@@ -864,5 +871,104 @@ test('alma.message.regenerate sends one generate_response frame that keeps autom
 test('alma.message.regenerate refuses when the thread socket cannot be established', async () => {
   const { worker } = await mount(catalogRoutes(), {}, { failSocket: true })
   assert.equal(await worker.request('alma.message.regenerate', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 实时连接未建立，请稍后重试')
+  assert.deepEqual(worker.refusals, [])
+})
+
+// A real file the composer may attach: the worker reads it from disk, so the test writes one.
+async function tempFile(name: string, bytes: string | Uint8Array): Promise<{ dir: string; path: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'alma-attach-'))
+  const path = join(dir, name)
+  await writeFile(path, bytes)
+  return { dir, path }
+}
+const tempDirs: string[] = []
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
+})
+
+test('alma.attachment.inspect classifies files, and reports each bad path beside the good ones', async () => {
+  const image = await tempFile('shot.png', Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  const doc = await tempFile('notes.md', '# hi')
+  tempDirs.push(image.dir, doc.dir)
+  const { worker } = await mount(catalogRoutes())
+  const result = await worker.request('alma.attachment.inspect', { paths: [image.path, doc.path, join(doc.dir, 'missing.txt'), 'relative.txt', '~'] })
+  assert.deepEqual(result.attachments, [
+    { path: image.path, name: 'shot.png', mediaType: 'image/png', kind: 'image', size: 4 },
+    { path: doc.path, name: 'notes.md', mediaType: 'text/markdown', kind: 'file', size: 4 }
+  ])
+  assert.deepEqual(result.problems.map(problem => problem.error), ['文件不存在或无法读取', '请使用绝对路径或 ~ 开头的路径', '不是普通文件'])
+  // A directory is not a file, and an oversized file is refused before its bytes are read.
+  assert.deepEqual(await worker.request('alma.attachment.inspect', { paths: [image.dir] }), {
+    attachments: [], problems: [{ path: image.dir, error: '不是普通文件' }]
+  })
+  assert.equal(await worker.request('alma.attachment.inspect', bad<{ paths: string[] }>({ paths: 'x' })).catch((error: Error) => error.message), '附件列表无效')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.send with attachments uploads each file and sends one generate_response with Alma\'s own parts', async () => {
+  const image = await tempFile('shot.png', Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+  const doc = await tempFile('report.pdf', '%PDF-1.4')
+  tempDirs.push(image.dir, doc.dir)
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/attachments\/image$/, () => ok({ url: 'http://localhost:23001/api/gallery/cache/upload-abc.png', filename: 'shot.png', mediaType: 'image/png' })],
+    [/^POST \/api\/attachments\/file$/, () => ok({ filePath: '/Users/x/Library/Application Support/Alma/attachments/attachment-def.pdf', filename: 'report.pdf', size: 8 })]
+  ])
+  const result = await worker.request('alma.send', { threadId: 't1', prompt: '看看这个', attachments: [image.path, doc.path], model: 'p:m1' })
+  assert.deepEqual(result, { model: 'p:m1', steered: false })
+  // The image went as its bytes with the image endpoint; the document went as its bytes with its name
+  // in the header, which is the only thing Alma reads the name from.
+  const imageCall = calls.find(call => call.path === '/api/attachments/image')!
+  assert.deepEqual([...imageCall.bytes!], [0x89, 0x50, 0x4e, 0x47])
+  assert.equal(imageCall.headers['content-type'], 'image/png')
+  const fileCall = calls.find(call => call.path === '/api/attachments/file')!
+  assert.equal(fileCall.headers['x-alma-filename'], encodeURIComponent('report.pdf'))
+  assert.equal(fileCall.headers['content-type'], 'application/pdf')
+  // No HTTP text send happened; the turn is one socket frame, and the parts are the renderer's own.
+  assert.equal(calls.filter(call => call.path === '/api/threads/t1/send').length, 0)
+  const socket = threadSocket()
+  await sleep(5)
+  const frame = JSON.parse(socket.sent.at(-1)!)
+  assert.equal(frame.type, 'generate_response')
+  assert.deepEqual(frame.data.userMessage, { role: 'user', parts: [
+    { type: 'text', text: '看看这个' },
+    { type: 'file', mediaType: 'image/png', url: 'http://localhost:23001/api/gallery/cache/upload-abc.png', filename: 'shot.png' },
+    { type: 'text', text: '/Users/x/Library/Application Support/Alma/attachments/attachment-def.pdf' }
+  ] })
+  assert.deepEqual(frame.data.tools, ['__auto__'])
+  assert.equal(frame.data.model, 'p:m1')
+  assert.equal(typeof frame.data.userMessageMetadata.sentAtTimeZone, 'string')
+  // A file that vanished between inspect and send is named, and nothing is sent.
+  const before = socket.sent.length
+  await rm(doc.path)
+  assert.match(await worker.request('alma.send', { threadId: 't1', attachments: [doc.path] }).catch((error: Error) => error.message), /文件不存在或无法读取/)
+  assert.equal(socket.sent.length, before)
+  assert.equal(await worker.request('alma.send', bad<{ threadId: string; prompt: string; attachments?: string[] }>({ threadId: 't1', prompt: '', attachments: [] })).catch((error: Error) => error.message), '消息不能为空')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.attachment.image returns a data URL only for a bounded gallery-cache image', async () => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/gallery\/cache\/small\.png$/, () => ({ body: png, contentType: 'image/png' })],
+    [/^GET \/api\/gallery\/cache\/huge\.png$/, () => ({ body: Buffer.alloc(700 * 1024, 120), contentType: 'image/png' })],
+    [/^GET \/api\/gallery\/cache\/page\.html$/, () => ({ body: '<html></html>', contentType: 'text/html' })]
+  ])
+  assert.deepEqual(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/small.png' }), {
+    dataUrl: `data:image/png;base64,${png.toString('base64')}`
+  })
+  assert.equal(calls.at(-1)?.path, '/api/gallery/cache/small.png')
+  // A full URL is accepted when it points at the gallery; anything else is refused, never fetched.
+  assert.deepEqual(await worker.request('alma.attachment.image', { image: 'http://localhost:23001/api/gallery/cache/small.png' }), {
+    dataUrl: `data:image/png;base64,${png.toString('base64')}`
+  })
+  const before = calls.length
+  assert.equal(await worker.request('alma.attachment.image', { image: 'https://example.com/a.png' }).catch((error: Error) => error.message), '图片地址无效')
+  assert.equal(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/../secret' }).catch((error: Error) => error.message), '图片地址无效')
+  assert.equal(calls.length, before)
+  // Too large for the bridge, or not an image: nothing to draw, not an error.
+  assert.deepEqual(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/huge.png' }), { dataUrl: null })
+  assert.deepEqual(await worker.request('alma.attachment.image', { image: '/api/gallery/cache/page.html' }), { dataUrl: null })
   assert.deepEqual(worker.refusals, [])
 })

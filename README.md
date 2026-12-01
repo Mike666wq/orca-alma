@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.8.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.9.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -39,6 +39,7 @@ contain Alma; it only talks to it.
 | Search | Explorer search box | Filters listed titles as you type, then adds message matches from Alma's full-text index. |
 | Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
+| Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
@@ -173,6 +174,34 @@ of the favorites list), pins it to one of Alma's three sidebar slots, or opens i
 the id as the single argument; only macOS registers the scheme, so elsewhere the item fails
 with a message). **■ 停止** stops the running turn; it needs the live WebSocket and is
 disabled while offline.
+
+### Attachments and images
+
+**＋ 附件** opens a small form that takes a **local file path** (`~/Pictures/shot.png`,
+`/tmp/report.pdf`; a leading `~` is expanded). **添加** inspects the path and, if it is a
+readable regular file up to 50 MB, adds a chip above the draft with its name, size and whether
+it will go as an image or a file. A path that cannot be attached (missing, a directory, empty,
+too large) is reported in the form and adds nothing; **Enter** adds, **Escape** closes the
+form. Up to 10 files ride one message, with or without text; the send button is enabled by an
+attachment alone.
+
+The design follows from what an Orca frame can do. A panel or editor frame cannot open a file
+dialog, read a file, or carry more than 64 KiB per request, so the composer sends **paths**:
+the worker inspects them, reads the bytes, and uploads them through Alma's own endpoints —
+`POST /api/attachments/image` for images, `POST /api/attachments/file` for everything else.
+The turn itself then goes over the WebSocket as `generate_response` with Alma's own part
+shapes (`{type: "file", mediaType, url, filename}` for an image, `{type: "text", text:
+<uploaded path>}` for a file), the thread's normal tool selection (`tools: ["__auto__"]`) and
+the chosen model, exactly as Alma's own composer would send it. Text-only messages still take
+the plain HTTP path.
+
+In the transcript an image draws as a thumbnail with its filename. The frame's content policy
+allows only `data:` images, so the worker fetches the gallery copy
+(`/api/gallery/cache/<file>`) and hands the panel a `data:` URL, capped at 600 KiB; a larger or
+missing image falls back to a filename chip. Other attachments keep the one-line
+`附件 · <path>` note Alma records for them. Pending chips are kept in memory only: storage
+refuses values over 256 KiB and the draft is written on every keystroke, so attachments do not
+survive closing the panel — which is the right outcome for a stale path.
 
 ### Searching messages
 
@@ -345,6 +374,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
         │       POST /api/threads/:id/branch · /api/messages/:id/switch-version
+        │       POST /api/attachments/image · /api/attachments/file · GET /api/gallery/cache/:file
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
         │                                       stream into the transcript; stop_generation stops a turn;
         │                                       generate_response regenerates or retries a turn)
@@ -493,6 +523,34 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.9.0 — attachments and images
+
+- The composer can attach local files by path (**＋ 附件**): the worker inspects each path,
+  reads the bytes, and uploads them through Alma's own attachment endpoints — images to
+  `POST /api/attachments/image`, everything else to `POST /api/attachments/file`. The turn
+  then goes over `/ws/threads` as `generate_response` with Alma's own part shapes, the
+  thread's normal tools (`tools: ['__auto__']`) and the chosen model. Text-only sends keep the
+  plain HTTP path, so nothing that worked before changed.
+- Chips above the draft show each file's name, size and whether it is an image; a bad path is
+  explained in the form and adds nothing; up to 10 files ride one message, with or without
+  text. An image in the transcript draws as a thumbnail with its filename: the frame's policy
+  allows only `data:` images, so the worker fetches the gallery copy and hands over a bounded
+  (600 KiB) `data:` URL, falling back to a filename chip when the image is larger or missing.
+- Paths are the only viable input: an Orca frame has no file dialog, cannot read a file, and
+  its request lane is 64 KiB, so the bytes have to be read worker-side. Pending chips live in
+  memory only, because storage refuses values over 256 KiB and the draft is written on every
+  keystroke.
+- Verified 2026-12-02: 45 plugin tests passed (three new: inspect classifying good and bad
+  paths beside each other, a send that uploads each file and posts one `generate_response` with
+  Alma's own parts, and the gallery-image reader with its size, type and path guards);
+  `orca plugin check` was clean; all twelve startup checks passed (the new one adds a path,
+  reports a bad one, removes the chip and draws a gallery image from its `data:` URL); and the
+  live browser smoke run passed all 15 checks, including a new one that attaches a real PNG
+  from the disposable project folder, sends it with a short prompt, and finds the image drawn
+  back from the gallery (`04a-attach-form.png`, `04b-attachment.png` in the ignored shots
+  directory). A real Alma turn answered "红、绿、蓝，从上到下三条" for a three-band test image,
+  which is what it shows.
 
 ### 0.8.0 — branches, versions and regeneration
 
@@ -772,7 +830,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0` and `v0.8.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0` and `v0.9.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

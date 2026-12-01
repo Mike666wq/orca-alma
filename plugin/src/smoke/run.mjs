@@ -224,6 +224,44 @@ try {
     return { ...layout, label, options: await options.count(), pickerWidth: Math.round(picker.width) }
   })
 
+  await step('attachment sent from a local path reaches Alma and draws back from the gallery', async () => {
+    const imagePath = join(projectDir, 'orca-smoke.png')
+    // 96×64, three colour bands: small enough to inline, large enough to see in the screenshot.
+    await writeFile(imagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAGAAAABACAIAAABqVuVZAAAAd0lEQVR42u3QMQ0AIAwAsKmbCJQgAjnI4UYHDnYuHE2qoHFyUAgFggQJEiRIkCBBCBIkSJAgQYIEIUiQIEGfBOVeFAQJEiRIkCBBggQhSJAgQYIECRKEIEGC2oLGvBQECRIkSJAgQYIEIUiQIEGCBAkShCBBgro8idDJbEw9vw4AAAAASUVORK5CYII=', 'base64'))
+    await page.click('#new-chat')
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')
+    await page.click('#attach')
+    await page.fill('#attach-path', imagePath)
+    const inspect = await mark()
+    await shot('04a-attach-form')
+    await page.click('#attach-add')
+    await page.waitForSelector('.attachment-chip')
+    assert(await page.textContent('.attachment-name') === 'orca-smoke.png', 'chip label does not name the file')
+    const inspected = (await since('alma.attachment.inspect', inspect))[0]
+    assert(inspected?.ok && inspected.result.attachments?.[0]?.kind === 'image', `inspect ${JSON.stringify(inspected?.result)}`)
+    // A short tool-free prompt keeps the turn cheap: the point is the image reaching Alma, not a reply.
+    const prompt = `这张图是什么颜色？只回答颜色。${noTools}`
+    const id = await mark()
+    await page.fill('#draft', prompt)
+    await page.click('#send')
+    await waitRunning()
+    const sent = (await since('alma.send', id))[0]
+    assert(sent?.ok, `alma.send failed: ${sent?.error}`)
+    assert(sent.input.attachments?.length === 1 && sent.input.attachments[0] === imagePath, `send attachments ${JSON.stringify(sent.input.attachments)}`)
+    assert(sent.input.prompt === prompt, `send prompt ${JSON.stringify(sent.input.prompt)}`)
+    await waitIdle()
+    // The sent turn now holds the image; the panel draws it from the worker's data: URL, not a URL.
+    const image = await page.waitForFunction(() => {
+      const node = [...document.querySelectorAll('article.message img.attachment-image')].at(-1)
+      return node && node.src.startsWith('data:image/') ? node.src.slice(0, 22) : null
+    }, null, { timeout: 30000 }).then(value => value.jsonValue(), () => null)
+    assert(image?.startsWith('data:image/'), `the sent image did not draw from a data: URL (${image})`)
+    const fromGallery = (await state()).requests.some(entry => entry.name === 'alma.attachment.image' && entry.ok && entry.result?.dataUrl?.startsWith('data:image/'))
+    assert(fromGallery, 'the worker never returned gallery image bytes')
+    await shot('04b-attachment')
+    return { path: imagePath, mediaType: inspected.result.attachments[0].mediaType, image: image.slice(0, 16) }
+  })
+
   let retryId
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
     await page.click('#new-chat')

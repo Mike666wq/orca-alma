@@ -87,6 +87,28 @@ const shim = mode => `(() => {
         if (name === 'alma.message.regenerate') return { model: null, steered: false }
         if (name === 'alma.message.branch') return { id: 't-branch', title: 'Branch of Message actions', workspaceId: null, busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: 't-msg' }
         ` : ''}
+        ${mode === 'attachments' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.history') return {
+          thread: { id: 't-attach', title: 'Attachments', workspaceId: 'w1', busy: false, updatedAt: 4, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null },
+          before: null,
+          messages: [
+            { id: 't-attach--u1', role: 'user', at: 1, parts: [
+              { kind: 'text', text: 'look at these' },
+              { kind: 'attachment', text: 'shot.png', mediaType: 'image/png', image: '/api/gallery/cache/upload-smoke.png' },
+              { kind: 'attachment', text: 'report.pdf', mediaType: 'application/pdf' }
+            ] }
+          ]
+        }
+        if (name === 'alma.attachment.image') return { dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }
+        if (name === 'alma.attachment.inspect') {
+          const path = String(input?.paths?.[0] || '')
+          if (/missing/.test(path)) return { attachments: [], problems: [{ path, error: '文件不存在或无法读取' }] }
+          const image = /\\.(png|jpe?g|gif|webp|svg)$/i.test(path)
+          return { attachments: [{ path, name: path.split('/').pop(), mediaType: image ? 'image/png' : 'application/pdf', kind: image ? 'image' : 'file', size: 2048 }], problems: [] }
+        }
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -119,7 +141,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -146,7 +168,8 @@ const labels = {
   panel: 'editor document facade that never settles (sidebar)',
   editor: 'editor document facade that resolves (custom editor)',
   none: 'no document facade (control)',
-  messages: 'per-message actions with a history-bearing worker shim'
+  messages: 'per-message actions with a history-bearing worker shim',
+  attachments: 'attachments with a history-bearing worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -488,6 +511,105 @@ async function checkMessages() {
   }
 }
 
+// Attachments: the composer adds a local path, shows it as a chip, drops it again, and the transcript
+// draws a gallery image through the worker's data: URL. The `attachments` shim answers the two
+// attachment calls and a history that already holds one image and one file.
+async function checkAttachments() {
+  const label = 'attachments'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=attachments`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't-attach', title: 'Attachments', workspaceId: 'w1', busy: false, updatedAt: 4, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+      [{ id: 'w1', name: 'Smoke project', path: '', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.click('.project-threads .nav-item')
+    // The transcript image is fetched from the worker and drawn from its data: URL.
+    const drawn = await page.waitForFunction(() => {
+      const image = document.querySelector('.message .attachment-image')
+      return image && image.src.startsWith('data:image/png')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!drawn) {
+      failed = true
+      console.error(`FAIL  ${label}: the gallery image was not drawn from a data: URL`)
+      return
+    }
+    const asked = await page.evaluate(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.attachment.image' && input?.image === '/api/gallery/cache/upload-smoke.png'))
+    if (!asked) {
+      failed = true
+      console.error(`FAIL  ${label}: the image was not requested by its gallery path`)
+      return
+    }
+    const file = await page.textContent('.message .part')
+    if (!file || !file.includes('report.pdf')) {
+      failed = true
+      console.error(`FAIL  ${label}: the non-image attachment lost its label ${JSON.stringify(file)}`)
+      return
+    }
+    // Add a path through the popover: one chip, and the send button comes alive without text.
+    await page.click('#attach')
+    await page.fill('#attach-path', '/tmp/shot.png')
+    await page.click('#attach-add')
+    const chip = await page.waitForSelector('.attachment-chip', { timeout: 5000 }).then(() => true, () => false)
+    if (!chip) {
+      failed = true
+      console.error(`FAIL  ${label}: the added path did not become a chip`)
+      return
+    }
+    const name = await page.textContent('.attachment-name')
+    if (name !== 'shot.png') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected chip label ${JSON.stringify(name)}`)
+      return
+    }
+    if (await page.isDisabled('#send')) {
+      failed = true
+      console.error(`FAIL  ${label}: send stayed disabled with an attachment and no text`)
+      return
+    }
+    // A bad path reports its reason and adds nothing.
+    await page.click('#attach')
+    await page.fill('#attach-path', '/tmp/missing.pdf')
+    await page.click('#attach-add')
+    const problem = await page.waitForFunction(() => {
+      const error = document.querySelector('#attach-error')
+      return error && !error.hidden && error.textContent.includes('文件不存在')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!problem) {
+      failed = true
+      console.error(`FAIL  ${label}: a bad path did not report its reason`)
+      return
+    }
+    if (await page.locator('.attachment-chip').count() !== 1) {
+      failed = true
+      console.error(`FAIL  ${label}: a bad path still added a chip`)
+      return
+    }
+    // Close the popover before touching the chip underneath it.
+    await page.press('#attach-path', 'Escape')
+    await page.click('.attachment-remove')
+    const cleared = await page.waitForFunction(() => document.querySelector('#attachments').hidden, null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!cleared) {
+      failed = true
+      console.error(`FAIL  ${label}: removing the chip did not hide the strip`)
+      return
+    }
+    console.log(`ok    ${label}: a path becomes a chip, a bad path is explained, and a gallery image draws from data:`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -497,6 +619,7 @@ try {
   await checkSearch()
   await checkFlags()
   await checkMessages()
+  await checkAttachments()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

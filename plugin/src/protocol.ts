@@ -28,7 +28,27 @@ export type AlmaPart = {
   // Position in Alma's raw `parts` array; only streamed messages carry it, so the panel can match a
   // `text_append` chunk's `partIndex` to the part it belongs to.
   index?: number
+  // An attachment's own metadata. `image` is Alma's gallery-cache path (`/api/gallery/cache/<file>`)
+  // when the part is an image; the panel asks `alma.attachment.image` for bytes it can draw, because
+  // the frame's CSP renders only `data:` images.
+  mediaType?: string
+  image?: string
 }
+
+// A local file the composer will attach. The frame cannot read or send file bytes (its request lane
+// is 64 KiB and it has no file dialog), so it sends paths: the worker reads the bytes and hands them
+// to Alma's own attachment endpoints.
+export type AlmaAttachment = {
+  path: string
+  name: string
+  mediaType: string
+  kind: 'image' | 'file'
+  size: number
+}
+// One path that cannot be attached, with the reason, so the composer can show it on a chip instead of
+// failing the whole batch.
+export type AlmaAttachmentProblem = { path: string; error: string }
+export type AlmaAttachmentInspection = { attachments: AlmaAttachment[]; problems: AlmaAttachmentProblem[] }
 
 // `versionIndex`/`versionCount` describe Alma's version slot for the message: a regenerate, an edit or
 // a retry stores the alternative beside the original, and only one of them sits on the active path.
@@ -121,7 +141,13 @@ export type AlmaRequests = {
   'alma.search': { input: { query: string; limit?: number; workspaceId?: string }; output: AlmaSearchHit[] }
   'alma.status': { input: { threadId: string }; output: AlmaRun }
   'alma.thread.create': { input: { title: string; workspaceId?: string; model?: string }; output: AlmaThread }
-  'alma.send': { input: { threadId: string; prompt: string; model?: string }; output: AlmaSend }
+  'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[] }; output: AlmaSend }
+  // Inspect local paths before sending: the composer shows a chip per file with its size and whether
+  // it will go as an image or a file, and drops the ones that cannot be attached.
+  'alma.attachment.inspect': { input: { paths: string[] }; output: AlmaAttachmentInspection }
+  // The bytes of one gallery-cache image, as a `data:` URL the frame may draw (bounded; `null` when
+  // the file is missing or too large to carry through the bridge).
+  'alma.attachment.image': { input: { image: string }; output: { dataUrl: string | null } }
   'alma.stop': { input: { threadId: string }; output: { accepted: boolean } }
   'alma.thread.update': { input: { threadId: string; title?: string; workspaceId?: string }; output: AlmaThread }
   'alma.thread.favorite': { input: { threadId: string; favorite: boolean }; output: AlmaThread }

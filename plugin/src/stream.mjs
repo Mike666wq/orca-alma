@@ -20,9 +20,14 @@ export function startOverlay(threadId, message) {
   parts.forEach((part, position) => {
     if (!part || typeof part !== 'object') return
     const index = Number.isInteger(part.index) ? part.index : position
+    // An attachment keeps what the transcript draws it from: an image's gallery path, and its type.
+    const meta = {
+      ...(typeof part.mediaType === 'string' && part.mediaType && { mediaType: part.mediaType }),
+      ...(typeof part.image === 'string' && part.image && { image: part.image })
+    }
     overlay.parts[index] = part.kind === 'text'
       ? { kind: 'text', text: typeof part.text === 'string' ? part.text : '' }
-      : { kind: part.kind, text: typeof part.text === 'string' ? part.text : '', ...(part.state && { state: part.state }) }
+      : { kind: part.kind, text: typeof part.text === 'string' ? part.text : '', ...(part.state && { state: part.state }), ...meta }
   })
   return overlay
 }

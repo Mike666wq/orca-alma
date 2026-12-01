@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile, stat } from 'node:fs/promises'
 import { homedir, platform } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaQuestion, AlmaQuestionAction,
-  AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit, AlmaThread, AlmaWorkspace
+  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment, AlmaAttachmentInspection, AlmaCatalog, AlmaMessage,
+  AlmaModel, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit,
+  AlmaThread, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -90,6 +91,31 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object)
   return result as T
 }
 
+// Attachments move as raw bytes, not JSON, so they cannot go through `api`: the same error mapping,
+// but the body is the file itself and an upload may take longer than a plain read.
+async function upload<T>(base: string, path: string, bytes: Uint8Array, headers: Record<string, string>): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(base + path, { method: 'POST', headers, body: bytes, signal: AbortSignal.timeout(60000) })
+  } catch (error) {
+    const failure = error as { name?: string; cause?: { code?: string } }
+    if (failure?.cause?.code === 'ECONNREFUSED') throw new Error(`无法连接 Alma（${base}），请确认 Alma 正在运行`)
+    if (failure?.name === 'TimeoutError') throw new Error(`上传超时：${path}`)
+    throw new Error(`上传到 Alma 失败：${errorText(error)}`)
+  }
+  const body = await response.text().catch(() => '')
+  let result: unknown = null
+  if (body) {
+    try { result = parseLoose(body) } catch { result = null }
+  }
+  if (!response.ok) {
+    const detail = result && typeof result === 'object' ? String((result as { error?: unknown }).error || '') : ''
+    throw new AlmaError(detail || `Alma HTTP ${response.status}${body ? `：${body.slice(0, 200)}` : ''}`, response.status)
+  }
+  if (result === null) throw new Error('Alma 返回了无法读取的上传响应')
+  return result as T
+}
+
 const missing = (error: unknown) => error instanceof AlmaError && error.status === 404
 const conflict = (error: unknown) => error instanceof AlmaError && error.status === 409
 
@@ -149,6 +175,34 @@ function mapSearchHit(t: any): AlmaSearchHit | null {
   }
 }
 
+// A message's file/image part carries the bytes as a `data:` URL or a gallery-cache path, plus its
+// name. The panel cannot draw a gallery URL under its CSP, so it keeps the path and asks
+// `alma.attachment.image` for a `data:` URL when it needs one.
+function mapAttachmentPart(part: any): AlmaMessage['parts'][number] {
+  const mediaType = typeof part.mediaType === 'string' ? part.mediaType : ''
+  const filename = typeof part.filename === 'string' ? part.filename : typeof part.name === 'string' ? part.name : ''
+  const url = typeof part.url === 'string' ? part.url : ''
+  const gallery = galleryPath(url)
+  return {
+    kind: 'attachment',
+    text: filename || (mediaType.startsWith('image/') || part.type === 'image' ? '图片' : '附件'),
+    ...(mediaType && { mediaType }),
+    ...(gallery && { image: gallery })
+  }
+}
+
+// The gallery-cache path inside an Alma image URL (`http://localhost:…/api/gallery/cache/<name>`).
+// Anything else is not one, and the panel is never handed a foreign URL to fetch.
+function galleryPath(url: string): string | null {
+  const marker = '/api/gallery/cache/'
+  const at = url.indexOf(marker)
+  if (at < 0) return null
+  const name = url.slice(at + marker.length).split(/[?#]/)[0]
+  return galleryName(name) ? `${marker}${name}` : null
+}
+
+const galleryName = (name: string) => /^[A-Za-z0-9._-]{1,160}$/.test(name) && name !== '.' && name !== '..'
+
 function mapPart(part: any): AlmaMessage['parts'][number] | null {
   if (!part || typeof part !== 'object') return null
   if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
@@ -158,9 +212,7 @@ function mapPart(part: any): AlmaMessage['parts'][number] | null {
     const text = part.toolName || part.name || (part.type === 'dynamic-tool' ? '工具' : part.type.slice(5))
     return { kind: 'tool', text, ...(part.state && { state: String(part.state) }) }
   }
-  if (['image', 'file', 'attachment'].includes(part.type)) {
-    return { kind: 'attachment', text: part.filename || part.name || (part.type === 'image' ? '图片' : '附件') }
-  }
+  if (['image', 'file', 'attachment'].includes(part.type)) return mapAttachmentPart(part)
   return null
 }
 
@@ -350,6 +402,91 @@ function projectPath(name: string, given?: string): string {
 
 // Thread ids are Alma's own (`[A-Za-z0-9_-]`); nothing else may reach the opener.
 const threadIdPattern = /^[A-Za-z0-9_-]{1,128}$/
+
+// What a local file goes as: Alma decides from the MIME type whether a part is an image (kept as a
+// file part the model can see) or a document (turned into a path note the model reads). The extension
+// is the only hint the worker has, so this is the list Alma's own picker accepts.
+const mimeTypes: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.bmp': 'image/bmp', '.svg': 'image/svg+xml', '.heic': 'image/heic', '.tif': 'image/tiff', '.tiff': 'image/tiff',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json',
+  '.csv': 'text/csv', '.tsv': 'text/tab-separated-values', '.log': 'text/plain', '.xml': 'application/xml',
+  '.yaml': 'application/yaml', '.yml': 'application/yaml', '.toml': 'application/toml', '.ini': 'text/plain',
+  '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.jsx': 'text/javascript',
+  '.ts': 'application/typescript', '.tsx': 'application/typescript', '.py': 'text/x-python', '.rb': 'text/x-ruby',
+  '.go': 'text/x-go', '.rs': 'text/x-rust', '.java': 'text/x-java', '.c': 'text/x-c', '.cc': 'text/x-c++',
+  '.cpp': 'text/x-c++', '.h': 'text/x-c', '.hpp': 'text/x-c++', '.sh': 'application/x-sh', '.zsh': 'application/x-sh',
+  '.sql': 'application/sql', '.tex': 'text/x-tex', '.bib': 'text/x-bibtex', '.rtf': 'application/rtf',
+  '.doc': 'application/msword', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.zip': 'application/zip', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.ipynb': 'application/json'
+}
+const mimeOf = (name: string) => mimeTypes[extname(name).toLowerCase()] || 'application/octet-stream'
+
+// The composer sends paths, not bytes, so this is where the trust boundary is: only an absolute path
+// (or one starting `~`) to a regular file of a sane size is attached, and the file's own name — never
+// a directory listing — is what comes back.
+const attachmentLimit = 50 * 1024 * 1024
+const expandPath = (value: string) => value.replace(/^~(?=$|\/)/, homedir())
+
+async function inspectAttachment(path: string): Promise<AlmaAttachment> {
+  const target = expandPath(path.trim())
+  if (!isAbsolute(target)) throw new Error('请使用绝对路径或 ~ 开头的路径')
+  let info: Awaited<ReturnType<typeof stat>>
+  try {
+    info = await stat(target)
+  } catch {
+    throw new Error('文件不存在或无法读取')
+  }
+  if (!info.isFile()) throw new Error('不是普通文件')
+  if (info.size === 0) throw new Error('文件是空的')
+  if (info.size > attachmentLimit) throw new Error('文件超过 50 MB')
+  const mediaType = mimeOf(target)
+  return { path: target, name: basename(target), mediaType, kind: mediaType.startsWith('image/') ? 'image' : 'file', size: info.size }
+}
+
+// The bytes of one gallery-cache image, for the transcript. The frame's CSP draws only `data:` images
+// and the bridge caps a reply near 1 MiB, so a larger file is reported as missing rather than sent.
+const imageLimit = 600 * 1024
+
+async function galleryImage(base: string, image: string): Promise<{ dataUrl: string | null }> {
+  const path = galleryPath(image)
+  if (!path) throw new Error('图片地址无效')
+  const response = await fetch(base + path, { signal: AbortSignal.timeout(8500) }).catch(() => null)
+  if (!response?.ok) return { dataUrl: null }
+  const type = (response.headers.get('content-type') || '').split(';')[0].trim()
+  if (!type.startsWith('image/')) return { dataUrl: null }
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > imageLimit) return { dataUrl: null }
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (!bytes.length || bytes.length > imageLimit) return { dataUrl: null }
+  return { dataUrl: `data:${type};base64,${bytes.toString('base64')}` }
+}
+
+// One uploaded attachment, as the turn needs it: images keep their gallery URL (Alma inlines it for the
+// model), every other file is passed as the path Alma cached it at, which is how its own window sends
+// one and how its path-note prompt reaches the model.
+async function uploadAttachment(base: string, attachment: AlmaAttachment): Promise<{ type: 'file'; mediaType: string; url: string; filename: string } | { type: 'text'; text: string }> {
+  let bytes: Buffer
+  try {
+    bytes = await readFile(attachment.path)
+  } catch {
+    throw new Error(`无法读取附件 ${attachment.name}`)
+  }
+  if (attachment.kind === 'image') {
+    const result = await upload<{ url?: unknown }>(base, '/api/attachments/image', bytes, {
+      'Content-Type': attachment.mediaType === 'image/svg+xml' ? 'image/png' : attachment.mediaType
+    })
+    if (typeof result?.url !== 'string' || !result.url) throw new Error(`Alma 未返回图片地址（${attachment.name}）`)
+    return { type: 'file', mediaType: attachment.mediaType, url: result.url, filename: attachment.name }
+  }
+  const result = await upload<{ filePath?: unknown }>(base, '/api/attachments/file', bytes, {
+    'Content-Type': attachment.mediaType, 'X-Alma-Filename': encodeURIComponent(attachment.name)
+  })
+  if (typeof result?.filePath !== 'string' || !result.filePath) throw new Error(`Alma 未返回文件路径（${attachment.name}）`)
+  return { type: 'text', text: result.filePath }
+}
 
 // `alma://thread/<id>` opens a thread in the Alma desktop app; `alma thread switch` only re-points bot
 // channels. The frame never navigates to the protocol: the trusted worker opens it on the user's click,
@@ -736,6 +873,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     return rows.map(mapSearchHit).filter((hit): hit is AlmaSearchHit => hit !== null)
   })
   orca.panels.handle('alma.status', async ({ threadId }) => getStatus(await baseUrl(orca), required(threadId, '会话 ')))
+  // One bad path must not hide the good ones: the composer shows a chip for each attachment and the
+  // reason beside each problem, and only sends what inspected cleanly.
+  orca.panels.handle('alma.attachment.inspect', async ({ paths }) => {
+    if (!Array.isArray(paths)) throw new Error('附件列表无效')
+    if (paths.length > 10) throw new Error('一次最多附加 10 个文件')
+    const attachments: AlmaAttachment[] = []
+    const problems: AlmaAttachmentInspection['problems'] = []
+    for (const path of paths.slice(0, 10)) {
+      if (typeof path !== 'string' || !path.trim()) continue
+      try {
+        attachments.push(await inspectAttachment(path))
+      } catch (error) {
+        problems.push({ path, error: errorText(error) })
+      }
+    }
+    return { attachments, problems }
+  })
+  orca.panels.handle('alma.attachment.image', async ({ image }) => galleryImage(await baseUrl(orca), required(image, '图片')))
   orca.panels.handle('alma.thread.create', async ({ title, workspaceId, model }) => {
     const base = await baseUrl(orca)
     const name = required(title, '标题')
@@ -759,15 +914,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     scheduleRefresh()
     return thread
   })
-  orca.panels.handle('alma.send', async ({ threadId, prompt, model }) => {
+  // A text-only turn keeps the HTTP path: it is what every earlier version used, and it answers with
+  // the model Alma really picked. Attachments cannot ride that route (it builds a single text part),
+  // so those turns go over the thread socket with the parts Alma's own window sends.
+  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments }) => {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ')
-    const message = required(prompt, '消息')
+    const message = optional(prompt, '消息')
     const pick = optional(model, '模型')
+    const paths = Array.isArray(attachments) ? attachments.filter(path => typeof path === 'string' && path.trim()) : []
+    if (!message?.trim() && !paths.length) throw new Error('消息不能为空')
+    if (paths.length) {
+      if (paths.length > 10) throw new Error('一次最多附加 10 个文件')
+      const files: AlmaAttachment[] = []
+      for (const path of paths) {
+        try {
+          files.push(await inspectAttachment(path))
+        } catch (error) {
+          throw new Error(`${path}：${errorText(error)}`)
+        }
+      }
+      const parts: object[] = message?.trim() ? [{ type: 'text', text: message.trim() }] : []
+      for (const file of files) parts.push(await uploadAttachment(base, file))
+      const current = await openSocket(base)
+      // `tools: ['__auto__']` is the thread's own tool selection; without it Alma runs the turn bare.
+      const data = {
+        threadId: id,
+        userMessage: { role: 'user', parts },
+        tools: ['__auto__'],
+        ...(pick && { model: pick }),
+        userMessageMetadata: { sentAtTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+      }
+      current.send(JSON.stringify({ type: 'generate_response', data }))
+      tracked.add(id)
+      threadChanged(id)
+      scheduleRefresh()
+      return { model: pick ?? null, steered: false }
+    }
     // Alma answers 202 { ok, model } for a new turn, 200 { ok, steered } when folded into a running one,
     // and `model` is what it will really use: a project may restrict models and make it fall back.
     const result = await api<{ ok?: boolean; model?: string; steered?: boolean }>(base, threadPath(id) + '/send', 'POST', {
-      text: message, ...(pick && { model: pick })
+      text: message as string, ...(pick && { model: pick })
     })
     if (!result?.ok) throw new Error('Alma 未确认接收消息')
     tracked.add(id)

@@ -60,13 +60,28 @@
           <div id="approvals" class="approvals" role="region" aria-label="等待批准" aria-live="polite" hidden></div>
           <div id="feedback" class="feedback" role="status" hidden></div>
           <div class="composer">
+            <div id="attachments" class="attachments" role="list" aria-label="待发送附件" hidden></div>
             <textarea id="draft" aria-label="消息" rows="2" maxlength="100000" placeholder="给 Alma 发消息…"></textarea>
             <div class="composer-tools">
-              <div class="model-control">
-                <button type="button" id="choose-model" aria-label="选择模型" aria-expanded="false"><span id="model-label">Alma 默认模型</span><span aria-hidden="true">⌄</span></button>
-                <div id="model-picker" class="popover model-picker" hidden>
-                  <label class="search"><span aria-hidden="true">⌕</span><input id="model-search" type="search" aria-label="搜索模型" placeholder="搜索模型或提供方"></label>
-                  <div id="models" class="model-list" aria-label="可用模型"></div>
+              <div class="composer-left">
+                <button type="button" id="attach" class="attach" aria-label="附加文件" aria-expanded="false" title="附加本地文件（路径）">＋ 附件</button>
+                <div id="attach-form" class="popover attach-form" hidden>
+                  <label class="attach-field">
+                    <span>本地文件路径</span>
+                    <input id="attach-path" type="text" autocomplete="off" spellcheck="false" placeholder="~/Pictures/shot.png 或 /tmp/report.pdf">
+                  </label>
+                  <div id="attach-error" class="attach-error" role="alert" hidden></div>
+                  <div class="attach-actions">
+                    <span class="attach-hint">图片会作为图片发送，其他文件作为附件</span>
+                    <button type="button" id="attach-add" class="attach-add">添加</button>
+                  </div>
+                </div>
+                <div class="model-control">
+                  <button type="button" id="choose-model" aria-label="选择模型" aria-expanded="false"><span id="model-label">Alma 默认模型</span><span aria-hidden="true">⌄</span></button>
+                  <div id="model-picker" class="popover model-picker" hidden>
+                    <label class="search"><span aria-hidden="true">⌕</span><input id="model-search" type="search" aria-label="搜索模型" placeholder="搜索模型或提供方"></label>
+                    <div id="models" class="model-list" aria-label="可用模型"></div>
+                  </div>
                 </div>
               </div>
               <div class="actions">
@@ -75,7 +90,7 @@
               </div>
             </div>
           </div>
-          <div class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</div>
+          <div class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行 <span>·</span> 附件按本地路径读取</div>
         </form>
       </footer>
     </main>
