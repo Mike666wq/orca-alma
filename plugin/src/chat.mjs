@@ -1,0 +1,811 @@
+import { marked } from './vendor/marked.esm.js'
+import { json } from './json.mjs'
+
+const host = window.orca
+const $ = id => document.getElementById(id)
+const workspace = document.querySelector('.workspace')
+const transcript = $('transcript')
+const draft = $('draft')
+const dialog = $('edit-dialog')
+const compact = matchMedia('(max-width: 630px)')
+// The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
+// view and every draft live under their own key, and a frame writes only what it changed. A frame
+// that merely switches or closes writes nothing: it cannot resurrect a draft another frame sent,
+// or drop one another frame typed. (`alma.chat.view.v1` was one blob holding everything.)
+const viewKey = 'alma.chat.view.v2'
+const legacyKey = 'alma.chat.view.v1'
+const draftPrefix = 'alma.chat.draft.v1:'
+const draftLimit = 150000
+const state = {
+  catalog: { threads: [], workspaces: [] }, models: [], modelError: '', online: null,
+  project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
+  run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
+  feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
+  historyLoading: false, historyError: '', saving: false, olderLoading: false
+}
+
+// Every bridge call carries pure JSON: an `undefined` member would have the whole request refused.
+const call = (name, input = {}) => host.plugin.request(name, json(input))
+const errorText = error => error?.message || String(error)
+const make = (tag, text, className) => {
+  const element = document.createElement(tag)
+  if (text) element.textContent = text
+  if (className) element.className = className
+  return element
+}
+const button = (text, className, action) => {
+  const element = make('button', text, className)
+  element.type = 'button'
+  element.addEventListener('click', action)
+  return element
+}
+const currentProject = () => state.catalog.workspaces.find(project => project.id === state.project)
+const projectFor = id => state.catalog.workspaces.find(project => project.id === id)
+const selectedThread = () => state.catalog.threads.find(thread => thread.id === state.selected) || state.current
+const draftKey = () => state.selected ? `thread:${state.selected}` : `new:${state.project}`
+const activeDraft = () => state.drafts[draftKey()] || { text: '' }
+const searchMatch = (text, query) => text.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
+
+// What this frame changed and has not written yet: draft keys, and whether the view moved.
+const pendingDrafts = new Set()
+const touched = new Map()
+let viewChanged = false
+let persistTimer
+function persist() {
+  if (!state.initialized) return
+  clearTimeout(persistTimer)
+  persistTimer = setTimeout(flush, 150)
+}
+
+async function flush() {
+  clearTimeout(persistTimer)
+  const keys = [...pendingDrafts]
+  const view = viewChanged
+  pendingDrafts.clear()
+  viewChanged = false
+  const writes = keys.map(key => {
+    const item = state.drafts[key]
+    return item && item.text.length <= draftLimit ? host.storage.set(draftPrefix + key, json({ text: item.text, model: item.model })) : host.storage.delete(draftPrefix + key)
+  })
+  if (view) writes.push(host.storage.set(viewKey, json({ project: state.project, selected: state.selected })))
+  await Promise.allSettled(writes)
+}
+
+// The view (project and thread) moved; written on its own, never together with another frame's drafts.
+const queueSave = () => { if (state.initialized) { viewChanged = true; persist() } }
+
+function setDraft(key, patch) {
+  const before = JSON.stringify(state.drafts[key])
+  const entry = { text: '', ...state.drafts[key], ...patch }
+  delete state.drafts[key]
+  if (entry.text || entry.model !== undefined) state.drafts[key] = entry
+  if (before === JSON.stringify(state.drafts[key])) return
+  if (state.initialized) {
+    touched.set(key, Date.now())
+    pendingDrafts.add(key)
+    persist()
+  }
+}
+
+// Another frame wrote this draft: follow it, unless this frame is editing the same one right now.
+function followDraft(key, value) {
+  const id = key.slice(draftPrefix.length)
+  if (pendingDrafts.has(id) || Date.now() - (touched.get(id) || 0) < 2000) return
+  const item = value && typeof value === 'object' && typeof value.text === 'string' ? value : null
+  if (item) state.drafts[id] = item
+  else delete state.drafts[id]
+  if (id === draftKey() && !state.sending) {
+    draft.value = item?.text || ''
+    fitDraft()
+    renderComposer()
+  }
+}
+
+async function loadPersisted() {
+  const drafts = {}
+  const keys = (await host.storage.keys().catch(() => [])).filter(key => key.startsWith(draftPrefix))
+  for (const key of keys) {
+    const value = await host.storage.get(key).catch(() => null)
+    if (value && typeof value.text === 'string') drafts[key.slice(draftPrefix.length)] = value
+  }
+  const legacy = await host.storage.get(legacyKey).catch(() => null)
+  if (legacy && typeof legacy === 'object') {
+    // The first frame build kept everything in one blob: fold its drafts in once, each under its own key.
+    for (const [id, item] of Object.entries(legacy.drafts || {})) {
+      if (item?.text && !drafts[id]) {
+        drafts[id] = item
+        void host.storage.set(draftPrefix + id, json(item)).catch(() => {})
+      }
+    }
+    void host.storage.delete(legacyKey).catch(() => {})
+    return { view: legacy, drafts }
+  }
+  const view = await host.storage.get(viewKey).catch(() => null)
+  return { view: view && typeof view === 'object' ? view : null, drafts }
+}
+
+function showFeedback(text = '', error = false) {
+  state.feedback = text
+  state.feedbackError = error
+  renderComposer()
+}
+
+function setOnline(online) {
+  state.online = online
+  const count = state.catalog.threads.filter(thread => thread.busy).length
+  $('connection-dot').dataset.state = online ? 'online' : online === false ? 'offline' : 'connecting'
+  $('connection').textContent = online ? (count ? `Alma 已连接 · ${count} 个运行中` : 'Alma 已连接') : online === false ? 'Alma 连接中断' : '正在连接 Alma'
+  renderHeader()
+  renderComposer()
+}
+
+function setExplorer(open, focus = true) {
+  workspace.classList.toggle('nav-open', open)
+  $('show-explorer').setAttribute('aria-expanded', String(open))
+  if (compact.matches && focus) (open ? $('thread-search') : $('show-explorer')).focus()
+}
+
+function navigationItem(label, prefix, meta, current, action) {
+  const item = button('', 'nav-item', action)
+  item.setAttribute('aria-current', String(current))
+  if (prefix) {
+    const icon = make('span', prefix, 'folder')
+    icon.setAttribute('aria-hidden', 'true')
+    item.append(icon)
+  }
+  item.append(make('span', label, 'label'))
+  if (meta) item.append(make('span', meta, 'meta'))
+  item.title = label
+  return item
+}
+
+const projectOpen = new Map()
+let extraOpen
+
+function renderNavigation() {
+  const query = $('thread-search').value
+  const builtWithQuery = !!query
+  const matches = thread => !query || searchMatch(thread.title, query)
+  const matched = state.catalog.threads.filter(matches)
+  const selected = selectedThread()
+  const byProject = new Map()
+  for (const thread of matched) {
+    const key = projectFor(thread.workspaceId)?.id || ''
+    if (!byProject.has(key)) byProject.set(key, [])
+    byProject.get(key).push(thread)
+  }
+  const threadItem = thread => {
+    const item = navigationItem(thread.title, thread.favorite ? '★' : '', '', thread.id === state.selected, () => chooseThread(thread))
+    if (thread.busy) {
+      const dot = make('span', '', 'dot running')
+      dot.setAttribute('aria-label', '运行中')
+      dot.title = '运行中'
+      item.prepend(dot)
+    }
+    return item
+  }
+  const projectGroup = (id, name, path, threads) => {
+    const key = id || '__unclassified'
+    const holdsSelection = id ? id === selected?.workspaceId : !!selected && !projectFor(selected.workspaceId)
+    const group = make('details', '', 'project-group')
+    group.dataset.projectId = key
+    group.dataset.active = String(!!id && id === state.project)
+    group.open = builtWithQuery || (projectOpen.get(key) ?? (holdsSelection || (!!id && id === state.project)))
+    // Search forces matching groups open; that temporary state must not become the
+    // remembered state once the query is cleared, so only record groups built without one.
+    group.addEventListener('toggle', () => { if (!builtWithQuery) projectOpen.set(key, group.open) })
+    const summary = make('summary', '', 'project-row')
+    summary.append(make('span', name, 'project-name'), make('span', String(threads.length), 'project-count'))
+    if (path) summary.title = path
+    summary.setAttribute('aria-label', `${name}，${threads.length} 个会话`)
+    summary.addEventListener('click', () => {
+      if (!id) return
+      // The click also toggles this <details>; remember the intended state before a
+      // project switch rebuilds the list.
+      const restoreFocus = document.activeElement === summary
+      if (!builtWithQuery) projectOpen.set(key, !group.open)
+      chooseProject(id)
+      if (restoreFocus) {
+        const next = [...$('threads').querySelectorAll('details[data-project-id]')].find(item => item.dataset.projectId === key)
+        next?.querySelector('summary')?.focus()
+      }
+    })
+    group.append(summary)
+    const list = make('div', '', 'project-threads')
+    if (threads.length) threads.forEach(thread => list.append(threadItem(thread)))
+    else list.append(make('div', '暂无会话', 'nav-empty'))
+    group.append(list)
+    return group
+  }
+  const fragment = document.createDocumentFragment()
+  const all = navigationItem('全部会话', '', String(matched.length), !state.project, () => chooseProject(''))
+  all.classList.add('all-threads')
+  fragment.append(all)
+  const projects = state.catalog.workspaces.filter(project => !project.extra)
+  for (const project of projects) {
+    const threads = byProject.get(project.id) || []
+    if (!query || threads.length) fragment.append(projectGroup(project.id, project.name, project.path, threads))
+  }
+  const extra = state.catalog.workspaces.filter(project => project.extra)
+  const extraGroups = []
+  for (const project of extra) {
+    const threads = byProject.get(project.id) || []
+    if (!query || threads.length) extraGroups.push(projectGroup(project.id, project.name, project.path, threads))
+  }
+  if (extraGroups.length) {
+    const more = make('details', '', 'extra-projects')
+    more.open = builtWithQuery || (extraOpen ?? extra.some(project => project.id === state.project || project.id === selected?.workspaceId))
+    more.addEventListener('toggle', () => { if (!builtWithQuery) extraOpen = more.open })
+    more.append(make('summary', '其他项目', 'extra-row'), ...extraGroups)
+    fragment.append(more)
+  }
+  const loose = byProject.get('') || []
+  if (loose.length) fragment.append(projectGroup('', '未分类', '', loose))
+  if (!state.catalog.workspaces.length && !matched.length) fragment.append(make('div', '暂无项目', 'nav-empty'))
+  $('threads').replaceChildren(fragment)
+}
+
+function busy() {
+  return !!(state.run?.busy ?? selectedThread()?.busy)
+}
+
+function renderHeader() {
+  const thread = selectedThread()
+  const project = projectFor(thread?.workspaceId) || (!thread && (currentProject() || state.catalog.workspaces.find(item => item.default)))
+  const status = state.online === false ? '离线' : state.run?.state
+  $('project-name').textContent = project?.name || (thread ? '未分类' : 'Alma')
+  $('title').textContent = thread?.title || '新对话'
+  $('title').title = thread?.title || ''
+  const label = $('run-label')
+  label.textContent = state.online === null ? '连接中' : status === '离线' ? '离线' : busy() ? '运行中' : ({ done: '已完成', error: '执行失败', stopped: '已停止' }[status] || (thread ? '就绪' : '新会话'))
+  label.dataset.state = busy() ? 'running' : status || ''
+  label.title = state.run?.error || ''
+  $('thread-actions').hidden = !thread
+  $('new-chat-quick').hidden = !thread
+}
+
+function modelName(key) {
+  return state.models.find(model => model.key === key)?.name || key
+}
+
+function renderModels() {
+  const choice = activeDraft().model ?? (!state.selected ? state.defaultModel : '')
+  const selectedModel = selectedThread()?.model
+  const items = []
+  const option = (key, label, description) => {
+    const item = button('', 'model-option', () => {
+      setDraft(draftKey(), { model: key })
+      togglePicker(false)
+      renderComposer()
+      draft.focus()
+    })
+    item.setAttribute('aria-pressed', String(choice === key))
+    item.append(make('span', label), make('small', description))
+    return item
+  }
+  const query = $('model-search').value
+  if (!query) items.push(option('', selectedModel ? '沿用会话模型' : 'Alma 默认模型', selectedModel ? modelName(selectedModel) : '由 Alma 根据项目和设置选择'))
+  for (const model of state.models) {
+    if (searchMatch(`${model.name} ${model.provider} ${model.key}`, query)) items.push(option(model.key, model.name, model.provider))
+  }
+  if (state.modelError || !items.length) items.push(make('div', state.modelError || '没有匹配的模型', 'nav-empty'))
+  $('models').replaceChildren(...items)
+}
+
+function togglePicker(open) {
+  $('model-picker').hidden = !open
+  $('choose-model').setAttribute('aria-expanded', String(open))
+  if (open) {
+    $('model-search').value = ''
+    renderModels()
+    $('model-search').focus()
+    if (!state.models.length || state.modelError) void refreshModels()
+  }
+}
+
+function toggleThreadMenu(open) {
+  $('thread-menu').hidden = !open
+  $('thread-actions').setAttribute('aria-expanded', String(open))
+}
+
+function fitDraft() {
+  draft.style.height = 'auto'
+  draft.style.height = `${Math.min(draft.scrollHeight, 180)}px`
+}
+
+function renderComposer() {
+  const model = activeDraft().model ?? (!state.selected ? state.defaultModel : '')
+  const current = model || selectedThread()?.model || state.lastModel
+  $('model-label').textContent = modelName(current) || 'Alma 默认模型'
+  $('choose-model').title = model ? `本轮使用 ${model}` : current || '选择本轮模型'
+  $('choose-model').disabled = !state.initialized || state.sending
+  $('send').disabled = !state.initialized || state.online !== true || !draft.value.trim() || state.sending || busy()
+  $('send').firstChild.textContent = state.sending ? '发送中 ' : '发送 '
+  $('stop').hidden = !state.selected || !busy()
+  $('stop').disabled = state.online !== true
+  const feedback = $('feedback')
+  const runError = state.run?.state === 'error' ? state.run.error || 'Alma 未完成这轮回复' : ''
+  feedback.hidden = !state.feedback && !runError
+  feedback.textContent = state.feedback || runError
+  feedback.dataset.tone = state.feedbackError || (!state.feedback && runError) ? 'error' : 'info'
+}
+
+const safeTags = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL'.split(' '))
+function renderMarkdown(text) {
+  const source = document.createElement('template')
+  source.innerHTML = marked.parse(text, { breaks: true })
+  function renderNode(node) {
+    if (node.nodeType === Node.TEXT_NODE) return document.createTextNode(node.textContent)
+    if (node.nodeType !== Node.ELEMENT_NODE) return document.createDocumentFragment()
+    if (node.tagName === 'IMG') return document.createTextNode(node.alt ? `［图片：${node.alt}］` : '［图片］')
+    if (!safeTags.has(node.tagName)) return document.createTextNode(node.textContent)
+    const element = document.createElement(node.tagName.toLowerCase())
+    if (node.tagName === 'A') {
+      const url = node.getAttribute('href') || ''
+      if (/^https?:\/\//i.test(url)) {
+        element.href = url
+        element.addEventListener('click', event => {
+          event.preventDefault()
+          void host.shell.openExternal(url).catch(error => showFeedback(errorText(error), true))
+        })
+        element.addEventListener('auxclick', event => event.preventDefault())
+      }
+    }
+    element.append(...Array.from(node.childNodes, renderNode))
+    return element
+  }
+  const output = make('div')
+  output.append(...Array.from(source.content.childNodes, renderNode))
+  return output
+}
+
+const messageViews = new Map()
+function messageView(message) {
+  const signature = JSON.stringify(message)
+  const existing = messageViews.get(message.id)
+  if (existing?.signature === signature) return existing.element
+  const role = message.role === 'user' ? 'user' : 'assistant'
+  const element = make('article', '', `message ${role}`)
+  element.dataset.messageId = message.id
+  const headline = make('div', message.role === 'user' ? '你' : message.role === 'assistant' ? 'Alma' : message.role === 'tool' ? '工具' : '系统', 'message-meta')
+  if (message.at) {
+    const date = new Date(message.at)
+    const time = make('time', date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+    time.dateTime = date.toISOString()
+    time.title = date.toLocaleString()
+    headline.append(time)
+  }
+  element.append(headline)
+  const states = { 'output-available': '完成', 'output-error': '失败', 'input-available': '执行中', 'input-streaming': '准备中', 'approval-requested': '等待批准', 'output-denied': '已拒绝' }
+  for (const part of message.parts) {
+    if (part.kind === 'text') element.append(renderMarkdown(part.text))
+    else element.append(make('div', `${part.kind === 'tool' ? '工具' : '附件'} · ${part.text}${states[part.state] ? ` · ${states[part.state]}` : ''}`, 'part'))
+  }
+  messageViews.set(message.id, { signature, element })
+  return element
+}
+
+const nearBottom = () => transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 55
+const jumpLatest = () => { transcript.scrollTop = transcript.scrollHeight; $('latest').hidden = true }
+function renderMessages(scroll = 'auto') {
+  const follow = scroll === 'bottom' || (scroll === 'auto' && nearBottom())
+  const oldTop = transcript.scrollTop
+  const oldHeight = transcript.scrollHeight
+  $('older').hidden = !state.before
+  $('older').disabled = state.olderLoading
+  $('older').textContent = state.olderLoading ? '加载中…' : '加载更早消息'
+  const root = $('messages')
+  if (state.history.length) {
+    const ids = new Set(state.history.map(message => message.id))
+    for (const id of messageViews.keys()) if (!ids.has(id)) messageViews.delete(id)
+    state.history.map(messageView).forEach((element, index) => {
+      if (root.children[index] !== element) root.insertBefore(element, root.children[index] || null)
+    })
+    while (root.children.length > state.history.length) root.lastElementChild.remove()
+  } else {
+    messageViews.clear()
+    const title = state.historyLoading ? '正在读取会话…' : state.historyError ? '无法读取会话' : state.selected ? '这段会话还没有消息' : '开始新对话'
+    const detail = state.historyError || (state.selected ? '' : '在下方输入消息。你也可以从项目导航打开历史会话。')
+    const empty = make('div', '', 'empty')
+    empty.append(make('h2', title))
+    if (detail) empty.append(make('p', detail))
+    if (!state.selected && !state.historyLoading) empty.append(button('浏览项目与会话', 'empty-button narrow', () => setExplorer(true)))
+    root.replaceChildren(empty)
+  }
+  if (follow) jumpLatest()
+  else if (scroll === 'prepend') transcript.scrollTop = oldTop + transcript.scrollHeight - oldHeight
+  else transcript.scrollTop = oldTop
+  $('latest').hidden = nearBottom()
+}
+
+function showContext() {
+  draft.value = activeDraft().text
+  fitDraft()
+  togglePicker(false)
+  toggleThreadMenu(false)
+  renderNavigation()
+  renderHeader()
+  renderMessages('bottom')
+  renderComposer()
+}
+
+function switchContext(project, id = '', thread = null) {
+  state.selectionVersion++
+  state.project = project
+  state.selected = id
+  state.current = thread
+  state.history = []
+  state.before = null
+  state.run = null
+  state.lastModel = ''
+  state.historyError = ''
+  state.historyLoading = !!id
+  state.load = null
+  state.loadAgain = false
+  state.olderLoading = false
+  state.feedback = ''
+  queueSave()
+  showContext()
+  if (id) void syncThread()
+}
+
+function chooseProject(id) {
+  if (state.project === id) return
+  if (id && selectedThread()?.workspaceId !== id) switchContext(id)
+  else {
+    state.project = id
+    showContext()
+    queueSave()
+  }
+}
+
+function chooseThread(thread) {
+  setExplorer(false, false)
+  const project = projectFor(thread.workspaceId)
+  if (state.selected !== thread.id) switchContext(project?.id || state.project, thread.id, thread)
+  else if (project && state.project !== project.id) {
+    state.project = project.id
+    queueSave()
+    renderNavigation()
+    renderHeader()
+  }
+  draft.focus()
+}
+
+// The worker's own wording for a thread Alma answers 404 for.
+const deletedThread = /会话不存在或已被删除/
+// Deleted elsewhere: back to a new chat in the same project, with anything unsent carried over.
+function forgetThread(id) {
+  const leftover = state.drafts[`thread:${id}`]
+  const fresh = `new:${state.project}`
+  if (leftover?.text && !state.drafts[fresh]?.text) setDraft(fresh, { text: leftover.text, model: leftover.model })
+  switchContext(state.project)
+  showFeedback('这段会话已被删除，已回到新对话；未发送的文字已保留。', true)
+}
+
+function newChat() {
+  setExplorer(false, false)
+  switchContext(state.project)
+  draft.focus()
+}
+
+function addThread(thread) {
+  state.catalog.threads = [thread, ...state.catalog.threads.filter(item => item.id !== thread.id)]
+  renderNavigation()
+}
+
+function applyCatalog(catalog) {
+  const previous = selectedThread()
+  state.catalog = catalog
+  setOnline(true)
+  $('connection').title = ''
+  // The chosen project no longer exists: a send would be refused, so keep typing under all threads.
+  if (state.project && !catalog.workspaces.some(project => project.id === state.project)) {
+    const from = `new:${state.project}`
+    if (state.drafts[from]?.text && !state.drafts['new:']?.text) setDraft('new:', { text: state.drafts[from].text, model: state.drafts[from].model })
+    state.project = ''
+    if (!state.selected) showContext()
+    queueSave()
+  }
+  renderNavigation()
+  const next = selectedThread()
+  if (state.selected && (!previous || !next || previous.updatedAt !== next.updatedAt || previous.busy !== next.busy || previous.model !== next.model)) void syncThread()
+}
+
+async function refreshCatalog() {
+  try {
+    applyCatalog(await call('alma.catalog'))
+  } catch (error) {
+    setOnline(false)
+    $('connection').title = errorText(error)
+  }
+}
+
+async function refreshModels() {
+  try {
+    state.models = await call('alma.models')
+    state.modelError = ''
+  } catch (error) {
+    state.modelError = `模型列表读取失败：${errorText(error)}`
+  }
+  if (!$('model-picker').hidden) renderModels()
+  renderComposer()
+}
+
+// A fresh tail replaces what is shown, cursor included, unless it starts inside the history with older
+// messages kept above that point (then that older part keeps its own cursor). The cursor has to follow
+// the tail, or "加载更早消息" would never appear for a thread that grew one after a compaction.
+function mergeTail(page) {
+  const firstId = page.messages[0]?.id
+  const overlap = firstId ? state.history.findIndex(message => message.id === firstId) : -1
+  if (page.before && overlap > 0) state.history = [...state.history.slice(0, overlap), ...page.messages]
+  else {
+    state.history = page.messages
+    state.before = page.before
+  }
+}
+
+function syncThread() {
+  if (!state.selected) return Promise.resolve()
+  if (state.load) {
+    state.loadAgain = true
+    return state.load
+  }
+  const id = state.selected
+  const version = state.selectionVersion
+  const first = state.historyLoading
+  state.load = (async () => {
+    const [history, run] = await Promise.allSettled([
+      call('alma.history', { threadId: id }), call('alma.status', { threadId: id })
+    ])
+    if (version !== state.selectionVersion) return
+    if (history.status === 'rejected' && deletedThread.test(errorText(history.reason))) return forgetThread(id)
+    state.historyLoading = false
+    if (history.status === 'fulfilled') {
+      state.current = history.value.thread
+      state.historyError = ''
+      mergeTail(history.value)
+    } else {
+      state.historyError = errorText(history.reason)
+    }
+    // Just after a send Alma may not report the run yet: trust the receipt briefly, and never longer
+    // than the first status that answers; when status fails, the catalog's own busy flag takes over.
+    if (run.status === 'fulfilled') {
+      if (run.value.busy || !state.run?.optimistic || Date.now() - state.sentAt > 2500) state.run = run.value
+    } else if (state.run?.optimistic) state.run = null
+    renderHeader()
+    renderMessages(first ? 'bottom' : 'auto')
+    renderComposer()
+  })().finally(() => {
+    if (version !== state.selectionVersion) return
+    state.load = null
+    if (state.loadAgain) {
+      state.loadAgain = false
+      void syncThread()
+    }
+  })
+  return state.load
+}
+
+async function loadOlder() {
+  if (!state.before || state.olderLoading || !state.selected) return
+  const version = state.selectionVersion
+  state.olderLoading = true
+  $('older').disabled = true
+  $('older').textContent = '加载中…'
+  try {
+    const page = await call('alma.history', { threadId: state.selected, before: state.before })
+    if (version !== state.selectionVersion) return
+    const ids = new Set(state.history.map(message => message.id))
+    state.history = [...page.messages.filter(message => !ids.has(message.id)), ...state.history]
+    state.before = page.before
+    renderMessages('prepend')
+  } catch (error) {
+    if (version === state.selectionVersion) showFeedback(errorText(error), true)
+  } finally {
+    if (version === state.selectionVersion) {
+      state.olderLoading = false
+      $('older').disabled = false
+      $('older').textContent = '加载更早消息'
+    }
+  }
+}
+
+async function sendMessage() {
+  const text = draft.value.trim()
+  if (!text || $('send').disabled) return
+  let key = draftKey()
+  let version = state.selectionVersion
+  let id = state.selected
+  const project = state.project
+  const model = activeDraft().model ?? (!id ? state.defaultModel : '')
+  state.sending = true
+  draft.readOnly = true
+  showFeedback()
+  try {
+    if (!id) {
+      const title = [...text.replace(/\s+/g, ' ')].slice(0, 64).join('')
+      const thread = await call('alma.thread.create', { title, ...(project && { workspaceId: project }), ...(model && { model }) })
+      id = thread.id
+      const previous = key
+      key = `thread:${id}`
+      addThread(thread)
+      setDraft(key, { text, ...(model && { model }) })
+      setDraft(previous, { text: '' })
+      if (version === state.selectionVersion) {
+        switchContext(project, id, thread)
+        version = state.selectionVersion
+      }
+    }
+    const accepted = await call('alma.send', { threadId: id, prompt: text, ...(model && { model }) })
+    // The model stays chosen for this thread, so a follow-up sends with the same one.
+    setDraft(key, { text: '' })
+    if (version === state.selectionVersion) {
+      draft.value = ''
+      fitDraft()
+      state.lastModel = accepted.model || state.lastModel
+      if (model && accepted.model && accepted.model !== model) showFeedback(`Alma 本轮实际使用 ${modelName(accepted.model)}`)
+      else if (accepted.steered) showFeedback('Alma 已将消息加入当前运行')
+      state.run = { busy: true, state: 'running', optimistic: true }
+      state.sentAt = Date.now()
+      renderHeader()
+      jumpLatest()
+      void syncThread()
+      draft.focus()
+    }
+  } catch (error) {
+    if (version === state.selectionVersion) showFeedback(`发送未确认：${errorText(error)}。草稿已保留。`, true)
+  } finally {
+    state.sending = false
+    draft.readOnly = false
+    renderComposer()
+  }
+}
+
+function openEditor(kind) {
+  const thread = selectedThread()
+  if (kind !== 'project' && !thread) return
+  toggleThreadMenu(false)
+  state.edit = { kind, thread }
+  $('edit-title').textContent = { project: '新建项目', rename: '重命名会话', move: '移动到项目' }[kind]
+  $('name-label').textContent = kind === 'project' ? '项目名' : '会话标题'
+  $('name-field').hidden = kind === 'move'
+  $('path-field').hidden = kind !== 'project'
+  $('move-field').hidden = kind !== 'move'
+  $('edit-name').value = kind === 'rename' ? thread.title : ''
+  $('edit-path').value = ''
+  $('edit-error').hidden = true
+  $('apply-edit').textContent = kind === 'project' ? '创建' : '保存'
+  if (kind === 'move') {
+    const targets = state.catalog.workspaces.filter(project => project.id !== thread.workspaceId)
+    $('move-target').replaceChildren(...targets.map(project => new Option(project.name, project.id)))
+  }
+  dialog.showModal()
+  $(kind === 'move' ? 'move-target' : 'edit-name').focus()
+}
+
+async function submitEditor() {
+  if (!state.edit || state.saving) return
+  const { kind, thread } = state.edit
+  const name = $('edit-name').value.trim()
+  const path = $('edit-path').value.trim()
+  const destination = $('move-target').value
+  if (kind === 'move' ? !destination : !name) return
+  state.saving = $('apply-edit').disabled = $('cancel-edit').disabled = true
+  $('edit-error').hidden = true
+  try {
+    if (kind === 'project') {
+      const project = await call('alma.project.create', { name, ...(path && { path }) })
+      state.catalog.workspaces = [project, ...state.catalog.workspaces.filter(item => item.id !== project.id)]
+      switchContext(project.id)
+      setExplorer(false, false)
+    } else {
+      const updated = await call('alma.thread.update', { threadId: thread.id, ...(kind === 'rename' ? { title: name } : { workspaceId: destination }) })
+      addThread(updated)
+      if (state.selected === updated.id) {
+        state.current = updated
+        if (kind === 'move') state.project = destination
+        queueSave()
+        renderNavigation()
+        renderHeader()
+      }
+    }
+    dialog.close()
+    draft.focus()
+  } catch (error) {
+    $('edit-error').textContent = errorText(error)
+    $('edit-error').hidden = false
+  } finally {
+    state.saving = $('apply-edit').disabled = $('cancel-edit').disabled = false
+  }
+}
+
+async function initialize() {
+  // Orca derives a frame's surface from its entry path, so a panel whose entry file is also a custom
+  // editor's can be handed the editor document facade; a panel is never sent an editor document, and
+  // that get() would then never settle. The chat does not read the document, so only ask for it (the
+  // subscription signal) and never let it hold up the composer.
+  if (host.document) void host.document.get().catch(() => {})
+  const [saved, settings] = await Promise.all([
+    loadPersisted(), host.settings.get().catch(() => ({}))
+  ])
+  state.project = saved.view?.project ?? settings.defaultProject ?? ''
+  state.selected = saved.view?.selected ?? ''
+  state.drafts = saved.drafts
+  state.defaultModel = settings.defaultModel || ''
+  state.initialized = true
+  state.historyLoading = !!state.selected
+  showContext()
+  await Promise.all([refreshCatalog(), refreshModels(), syncThread()])
+}
+
+$('show-explorer').onclick = () => setExplorer(true)
+$('hide-explorer').onclick = $('scrim').onclick = () => setExplorer(false)
+$('new-chat').onclick = $('new-chat-quick').onclick = newChat
+$('thread-search').oninput = renderNavigation
+$('model-search').oninput = renderModels
+$('choose-model').onclick = () => togglePicker($('model-picker').hidden)
+$('thread-actions').onclick = () => toggleThreadMenu($('thread-menu').hidden)
+$('refresh').onclick = () => void Promise.all([refreshCatalog(), refreshModels(), syncThread()])
+$('older').onclick = () => void loadOlder()
+$('latest').onclick = jumpLatest
+transcript.onscroll = () => { $('latest').hidden = nearBottom() }
+$('new-project').onclick = () => openEditor('project')
+$('rename').onclick = () => openEditor('rename')
+$('move').onclick = () => openEditor('move')
+$('cancel-edit').onclick = () => dialog.close()
+$('edit-form').onsubmit = event => { event.preventDefault(); void submitEditor() }
+dialog.addEventListener('cancel', event => { if (state.saving) event.preventDefault() })
+// Only macOS registers `alma://`; the worker refuses the deep link anywhere else, so do not offer it.
+$('open-native').hidden = !/Mac/.test(navigator.platform)
+$('open-native').onclick = () => {
+  toggleThreadMenu(false)
+  if (state.selected) void call('alma.thread.open', { threadId: state.selected }).catch(error => showFeedback(errorText(error), true))
+}
+$('stop').onclick = async () => {
+  const id = state.selected
+  if (!id) return
+  try {
+    await call('alma.stop', { threadId: id })
+    if (state.selected === id) void syncThread()
+  } catch (error) {
+    if (state.selected === id) showFeedback(errorText(error), true)
+  }
+}
+$('composer').onsubmit = event => { event.preventDefault(); void sendMessage() }
+draft.oninput = () => { setDraft(draftKey(), { text: draft.value }); fitDraft(); renderComposer() }
+draft.onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault()
+    void sendMessage()
+  }
+}
+document.addEventListener('pointerdown', event => {
+  if (!event.target.closest('.model-control')) togglePicker(false)
+  if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
+})
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || dialog.open) return
+  if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
+  else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }
+  else if (workspace.classList.contains('nav-open')) setExplorer(false)
+})
+compact.addEventListener('change', () => setExplorer(false, false))
+new ResizeObserver(() => {
+  document.querySelector('main').style.setProperty('--composer-height', `${document.querySelector('.composer-region').offsetHeight + 9}px`)
+}).observe(document.querySelector('.composer-region'))
+
+host.plugin.on('alma.catalog.changed', applyCatalog)
+host.plugin.on('alma.connection', ({ online, error }) => {
+  const reconnected = online && state.online === false
+  setOnline(online)
+  $('connection').title = online ? '' : error || ''
+  if (reconnected) void Promise.all([refreshModels(), syncThread()])
+})
+host.plugin.on('alma.thread.changed', ({ threadId }) => { if (state.selected === threadId) void syncThread() })
+host.plugin.on('alma.model.changed', () => void refreshModels())
+host.storage.onDidChange?.(({ key }) => { if (key.startsWith(draftPrefix)) void host.storage.get(key).then(value => followDraft(key, value)).catch(() => {}) })
+const poll = setInterval(() => { if (!document.hidden && state.selected) void syncThread() }, 5000)
+// Closing writes only what this frame changed and has not written yet; never another frame's drafts.
+window.addEventListener('pagehide', () => { clearInterval(poll); if (state.initialized) void flush() })
+void initialize().catch(error => { setOnline(false); showFeedback(errorText(error), true) })

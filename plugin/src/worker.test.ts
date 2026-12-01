@@ -1,0 +1,464 @@
+// Worker contract tests against a recorded stand-in for Alma's HTTP API and a fake WebSocket:
+// nothing here reaches a running Alma. Run with `orca plugin test .`
+import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import * as main from './worker'
+
+const base = 'http://alma.test'
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+type Route = { status?: number; body: unknown }
+type Call = { url: string; path: string; method: string; body: unknown }
+
+// A frame can still send null or a number where the kit's overloads promise a string; the cast keeps
+// such an input checkable, and the tests prove the worker refuses it before anything reaches Alma.
+const bad = <T>(value: unknown) => value as T
+
+// Enough of WebSocket for the worker: opens on the next tick, or fails; records what is sent.
+class FakeSocket extends EventTarget {
+  static readonly OPEN = 1
+  static instances: FakeSocket[] = []
+  static fail = false
+  readonly sent: string[] = []
+  readyState = 0
+  constructor(readonly url: string) {
+    super()
+    FakeSocket.instances.push(this)
+    setTimeout(() => {
+      if (FakeSocket.fail) {
+        this.readyState = 3
+        this.dispatchEvent(new Event('error'))
+        this.dispatchEvent(new Event('close'))
+      } else {
+        this.readyState = 1
+        this.dispatchEvent(new Event('open'))
+      }
+    }, 0)
+  }
+  send(data: string) { this.sent.push(data) }
+  close() { this.readyState = 3; setTimeout(() => this.dispatchEvent(new Event('close')), 0) }
+  emit(type: string, data: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, data }) })) }
+}
+
+type Handler = (body: any, url: URL) => Route | Promise<Route>
+type Mounted = { worker: Awaited<ReturnType<typeof mountWorker>>; host: ReturnType<typeof mockHost>; calls: Call[] }
+const mounted: Mounted[] = []
+const realFetch = globalThis.fetch
+const realSocket = globalThis.WebSocket
+const realHome = process.env.HOME
+
+afterEach(async () => {
+  for (const { worker } of mounted.splice(0)) await worker.deactivate()
+  globalThis.fetch = realFetch
+  globalThis.WebSocket = realSocket
+  if (realHome === undefined) delete process.env.HOME
+  else process.env.HOME = realHome
+})
+
+const workspaces = [
+  { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', isDefault: true },
+  { id: 'w2', name: 'Archived', path: '/tmp/archived', archivedAt: '2026-01-01T00:00:00.000Z' }
+]
+const threads = [
+  { id: 't1', title: 'First', workspaceId: 'w1', isGenerating: true, updatedAt: '2026-02-02T00:00:00.000Z', model: 'p:m1' },
+  { id: 't2', title: '', workspaceId: null, updatedAt: '2026-03-03T00:00:00.000Z' }
+]
+const ok = (body: unknown, status = 200): Route => ({ status, body })
+
+// `online: false` for the tests about Alma being unreachable; otherwise a failed load at activation is a bug in the test's routes.
+async function mount(routes: [RegExp, Handler][], settings: Record<string, unknown> = {}, options: { failSocket?: boolean; online?: boolean } = {}): Promise<Mounted> {
+  const calls: Call[] = []
+  FakeSocket.instances = []
+  FakeSocket.fail = !!options.failSocket
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const method = init?.method || 'GET'
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+    calls.push({ url: url.href, path: url.pathname + url.search, method, body })
+    const route = routes.find(([matcher]) => matcher.test(`${method} ${url.pathname}`))
+    const result = route ? await route[1](body, url) : { status: 404, body: { error: `no route for ${method} ${url.pathname}` } }
+    return new Response(JSON.stringify(result.body), { status: result.status ?? 200, headers: { 'content-type': 'application/json' } })
+  }) as typeof fetch
+  const host = mockHost({ settings: { baseUrl: base, ...settings } })
+  const worker = await mountWorker(main, { host })
+  const entry = { worker, host, calls }
+  mounted.push(entry)
+  // The worker fetches the catalog as it activates: let that land before a test reads the call log.
+  const failure = await worker.request('alma.catalog').then(() => null, (error: Error) => error.message)
+  if (options.online !== false && failure) throw new Error(`the catalog did not load at activation: ${failure}`)
+  await sleep(5)
+  return entry
+}
+
+// The catalog the worker fetches as it activates.
+const catalogRoutes = (): [RegExp, Handler][] => [
+  [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+  [/^GET \/api\/threads$/, () => ok(threads)]
+]
+// The newest thread-events socket: a reconnect makes a new one.
+const threadSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/threads').at(-1)!
+const posts = (entry: Mounted, event: string) => entry.worker.posts.filter(post => post.event === event).map(post => JSON.stringify(post.payload))
+
+test('alma.catalog maps workspaces and threads, and everything posted is JSON', async () => {
+  const entry = await mount(catalogRoutes())
+  const { worker, host, calls } = entry
+  const catalog = await worker.request('alma.catalog', {})
+  assert.deepEqual(catalog.workspaces, [
+    { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', default: true, extra: false },
+    { id: 'w2', name: 'Archived', path: '/tmp/archived', default: false, extra: true }
+  ])
+  const { threads: listed } = catalog as { threads: { id: string; busy: boolean; title: string; favorite: boolean }[] }
+  assert.deepEqual(listed.map(t => [t.id, t.busy, t.title, t.favorite]), [['t2', false, '未命名会话', false], ['t1', true, 'First', false]])
+  assert.match(calls[0].url, /^http:\/\/alma\.test\/api\/workspaces\?/)
+  assert.ok(posts(entry, 'alma.connection').includes('{"online":true}'))
+  assert.equal(posts(entry, 'alma.catalog.changed').length, 1)
+  assert.deepEqual(worker.refusals, [])
+  assert.ok(host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 1'))
+})
+
+test('offline: Alma unreachable reports why, and a later success reconnects', async () => {
+  let reachable = false
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, () => {
+      if (!reachable) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+      return ok(workspaces)
+    }],
+    [/^GET \/api\/threads$/, () => ok(threads)]
+  ], {}, { online: false })
+  const refused = '无法连接 Alma（http://alma.test），请确认 Alma 正在运行'
+  assert.equal(await entry.worker.request('alma.catalog').catch((error: Error) => error.message), refused)
+  assert.deepEqual(posts(entry, 'alma.connection'), [`{"online":false,"error":"${refused}"}`])
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 离线'))
+  reachable = true
+  assert.equal((await entry.worker.request('alma.catalog') as { threads: unknown[] }).threads.length, 2)
+  assert.deepEqual(posts(entry, 'alma.connection'), [`{"online":false,"error":"${refused}"}`, '{"online":true}'])
+  assert.deepEqual(entry.worker.refusals, [])
+  // Three catalog loads in all: at activation, the refused one, the recovered one (two requests each).
+  assert.equal(entry.calls.length, 6)
+})
+
+test("alma.catalog surfaces Alma's own error text for a failed response", async () => {
+  const { worker } = await mount([
+    [/^GET \/api\/workspaces$/, () => ({ status: 500, body: { error: 'database locked' } })],
+    [/^GET \/api\/threads$/, () => ok(threads)]
+  ], {}, { online: false })
+  assert.equal(await worker.request('alma.catalog').catch((error: Error) => error.message), 'database locked')
+})
+
+test('alma.models keeps chat models only, keyed provider:id', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/models$/, () => ok({ data: [
+      { id: 'm1', name: 'Model One', providerId: 'p', providerName: 'Provider', capabilities: { chat: true } },
+      { id: 'img', name: 'Image Maker', providerId: 'p', capabilities: { imageOutput: true } },
+      { id: 'm2', providerId: 'q' },
+      { name: 'No id' }
+    ] })]
+  ])
+  assert.deepEqual(await worker.request('alma.models', {}), [
+    { key: 'p:m1', name: 'Model One', provider: 'Provider' },
+    { key: 'q:m2', name: 'm2', provider: 'q' }
+  ])
+  assert.equal(calls.at(-1)?.url, `${base}/api/models`)
+})
+
+const rows = [
+  { id: 'm9', createdAt: '2026-02-02T00:00:00.000Z', message: { role: 'user', parts: [{ type: 'text', text: '  list the files  ' }, { type: 'reasoning', text: 'hidden' }] } },
+  { id: 'm8', createdAt: '2026-02-02T00:00:05.000Z', message: { role: 'assistant', parts: [
+    { type: 'step-start' },
+    { type: 'tool-Read', state: 'output-available', toolName: 'Read' },
+    { type: 'file', filename: 'notes.txt' },
+    { type: 'text', text: '   ' }
+  ] } },
+  { id: 'm7', createdAt: '2026-02-02T00:00:06.000Z', message: { role: 'assistant', parts: [{ type: 'text', text: 'done' }] }, metadata: { endResources: [{ filename: 'report.md' }] } },
+  { id: 'm6', message: { role: 'system', parts: [{ type: 'step-start' }] } }
+]
+
+test('alma.history reads the active path, maps parts, and hands back the older cursor', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/threads\/t1$/, () => ok({ ...threads[0], messages: rows, messagesOffset: 3, messagesTotal: 6 })]
+  ])
+  const page = await worker.request('alma.history', { threadId: 't1' })
+  assert.equal(calls.at(-1)?.path, '/api/threads/t1?tail=35')
+  assert.equal((page as { thread: { id: string } }).thread.id, 't1')
+  assert.equal((page as { before: string | null }).before, 'm9')
+  assert.deepEqual((page as { messages: unknown[] }).messages, [
+    { id: 'm9', role: 'user', at: Date.parse('2026-02-02T00:00:00.000Z'), parts: [{ kind: 'text', text: '  list the files  ' }] },
+    { id: 'm8', role: 'assistant', at: Date.parse('2026-02-02T00:00:05.000Z'), parts: [
+      { kind: 'tool', text: 'Read', state: 'output-available' }, { kind: 'attachment', text: 'notes.txt' }
+    ] },
+    { id: 'm7', role: 'assistant', at: Date.parse('2026-02-02T00:00:06.000Z'), parts: [{ kind: 'text', text: 'done' }, { kind: 'attachment', text: 'report.md' }] }
+  ])
+  await worker.request('alma.history', { threadId: 't1', before: 'm9' })
+  assert.equal(calls.at(-1)?.path, '/api/threads/t1?before=m9&limit=35')
+  await worker.request('alma.history', { threadId: 't1', before: bad<string>(null) })
+  assert.equal(calls.at(-1)?.path, '/api/threads/t1?tail=35')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.history ends the paging cursor and names a thread Alma no longer has', async () => {
+  const { worker } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/threads\/t1$/, () => ok({ ...threads[0], messages: [rows[0]], messagesOffset: 0, messagesTotal: 1 })],
+    [/^GET \/api\/threads\/gone$/, () => ({ status: 404, body: { error: 'Thread not found' } })]
+  ])
+  assert.equal((await worker.request('alma.history', { threadId: 't1' }) as { before: string | null }).before, null)
+  assert.equal(await worker.request('alma.history', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  assert.equal(await worker.request('alma.history', { threadId: ' ' }).catch((error: Error) => error.message), '会话 不能为空')
+})
+
+test('alma.status and alma.stop need a live socket, and stop sends one frame for that thread', async () => {
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\/threads\/t1\/run-status$/, () => ok({ busy: true, state: 'running' })]])
+  assert.deepEqual(await entry.worker.request('alma.status', { threadId: 't1' }), { busy: true, state: 'running' })
+  await sleep(10)
+  const socket = threadSocket()
+  assert.ok(socket, 'the thread events socket connects once the catalog loads')
+  assert.deepEqual(await entry.worker.request('alma.stop', { threadId: 't1' }), { accepted: true })
+  assert.deepEqual(socket.sent, [JSON.stringify({ type: 'stop_generation', data: { threadId: 't1' } })])
+  await sleep(250)
+  assert.ok(posts(entry, 'alma.thread.changed').includes('{"threadId":"t1"}'))
+})
+
+test('alma.stop refuses when the socket cannot be established, instead of dropping the stop silently', async () => {
+  const { worker } = await mount(catalogRoutes(), {}, { failSocket: true })
+  assert.equal(await worker.request('alma.stop', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 实时连接未建立，请稍后重试')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.thread.create refuses a project Alma does not know before creating anything', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w9$/, () => ({ status: 404, body: { error: 'Workspace not found' } })],
+    [/^POST \/api\/threads$/, body => ok({ ...threads[1], ...body }, 201)]
+  ])
+  const refused = '项目不存在或已被删除，请刷新项目列表后重试'
+  assert.equal(await worker.request('alma.thread.create', { title: 'Hi', workspaceId: 'w9' }).catch((error: Error) => error.message), refused)
+  assert.equal(await worker.request('alma.thread.create', { title: 'Hi', workspaceId: 'w9', model: 'p:m1' }).catch((error: Error) => error.message), refused)
+  assert.ok(!calls.some(call => call.method === 'POST'))
+  assert.equal(await worker.request('alma.thread.create', { title: '  ', workspaceId: 'w1' }).catch((error: Error) => error.message), '标题不能为空')
+})
+
+test('alma.thread.create sends only the given scope and model, and verifies the thread landed in the project', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok(workspaces[0])],
+    [/^POST \/api\/threads$/, body => ok({ id: 't9', title: body.title, workspaceId: body.workspaceId ?? null, updatedAt: '2026-04-04T00:00:00.000Z', model: body.model ?? null }, 201)]
+  ])
+  const thread = await worker.request('alma.thread.create', { title: 'Hi', workspaceId: 'w1', model: 'p:m1' })
+  assert.deepEqual(calls.filter(call => call.method !== 'GET' || call.path.startsWith('/api/workspaces/w1')).map(call => [call.method, call.path, call.body]), [
+    ['GET', '/api/workspaces/w1', undefined],
+    ['POST', '/api/threads', { title: 'Hi', workspaceId: 'w1', model: 'p:m1' }]
+  ])
+  assert.deepEqual(thread, { id: 't9', title: 'Hi', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-04-04T00:00:00.000Z'), model: 'p:m1', favorite: false })
+  // No scope, no model: exactly the title, so Alma's own defaults apply (no undefined, no null).
+  calls.length = 0
+  await worker.request('alma.thread.create', bad<{ title: string; workspaceId?: string; model?: string }>({ title: 'Loose', workspaceId: null, model: null }))
+  assert.deepEqual(calls.map(call => [call.method, call.path, call.body]), [['POST', '/api/threads', { title: 'Loose' }]])
+  await worker.deactivate()
+
+  // Alma dropped the scope anyway: move it rather than leave a stray chat behind.
+  const stray = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok(workspaces[0])],
+    [/^POST \/api\/threads$/, body => ok({ ...threads[1], ...body, workspaceId: null }, 201)],
+    [/^PUT \/api\/threads\/t2$/, body => ok({ ...threads[1], ...body })]
+  ])
+  assert.equal((await stray.worker.request('alma.thread.create', { title: 'Stray', workspaceId: 'w1' }) as { workspaceId: string }).workspaceId, 'w1')
+  assert.deepEqual(stray.calls.filter(call => call.method === 'PUT').map(call => [call.path, call.body]), [['/api/threads/t2', { workspaceId: 'w1' }]])
+})
+
+test('alma.send posts exactly {text[, model]} and reports the model Alma will really use', async () => {
+  // `fallback`: what Alma answers when a project's model restrictions make it substitute; otherwise it echoes the request.
+  let answer: { status: number; fallback?: string | null; steered?: boolean; ok?: boolean; error?: string } = { status: 202, ok: true }
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/send$/, body => {
+      if (answer.error) return { status: answer.status, body: { error: answer.error } }
+      return ok({ ok: answer.ok, threadId: 't1', ...(answer.steered && { steered: true }), model: answer.fallback === undefined ? body.model ?? 'p:default' : answer.fallback }, answer.status)
+    }]
+  ])
+  const sent = () => calls.filter(call => call.path === '/api/threads/t1/send').map(call => call.body)
+  // A project may restrict models: Alma's answer names the model it actually took, and that is what returns.
+  answer = { status: 202, ok: true, fallback: 'p:m1' }
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'hello', model: 'p:restricted' }), { model: 'p:m1', steered: false })
+  answer = { status: 202, ok: true }
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'hello', model: 'p:m1' }), { model: 'p:m1', steered: false })
+  assert.deepEqual(await worker.request('alma.send', bad<{ threadId: string; prompt: string; model?: string }>({ threadId: 't1', prompt: 'again', model: null })), { model: 'p:default', steered: false })
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'again' }), { model: 'p:default', steered: false })
+  assert.deepEqual(sent(), [{ text: 'hello', model: 'p:restricted' }, { text: 'hello', model: 'p:m1' }, { text: 'again' }, { text: 'again' }])
+  // Folded into a running turn; no model named.
+  answer = { status: 200, ok: true, steered: true, fallback: null }
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'more', model: '' }), { model: null, steered: true })
+  assert.deepEqual(sent().at(-1), { text: 'more' })
+  // Not acknowledged: an error, never a success the panel would clear a draft on.
+  answer = { status: 503, error: 'provider unavailable' }
+  assert.equal(await worker.request('alma.send', { threadId: 't1', prompt: 'x' }).catch((error: Error) => error.message), 'provider unavailable')
+  answer = { status: 202, ok: false }
+  assert.equal(await worker.request('alma.send', { threadId: 't1', prompt: 'x' }).catch((error: Error) => error.message), 'Alma 未确认接收消息')
+  const before = sent().length
+  assert.equal(await worker.request('alma.send', { threadId: 't1', prompt: '  ' }).catch((error: Error) => error.message), '消息不能为空')
+  assert.equal(sent().length, before)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.send marks the thread to watch; generation end notifies once with its title', async () => {
+  const { worker, host } = await mount([
+    [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+    // `?ids=` is how the worker reads one thread for the notification.
+    [/^GET \/api\/threads$/, (_body, url) => ok(url.searchParams.has('ids') ? [{ ...threads[1], title: 'Smoke reply' }] : threads)],
+    [/^POST \/api\/threads\/t2\/send$/, () => ({ status: 202, body: { ok: true, threadId: 't2', started: true, model: 'p:m1' } })]
+  ])
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't2', prompt: 'hello' }), { model: 'p:m1', steered: false })
+  await sleep(10)
+  threadSocket().emit('generation_completed', { threadId: 't2' })
+  await sleep(50)
+  assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 会话完成', body: 'Smoke reply' }])
+  threadSocket().emit('generation_completed', { threadId: 't2' })
+  await sleep(50)
+  assert.equal(host.callsOf('notifications.show').length, 1)
+})
+
+test('socket events refresh the named thread and the catalog; unrelated or malformed events do nothing', async () => {
+  const entry = await mount(catalogRoutes())
+  const { worker, calls } = entry
+  await sleep(10)
+  const socket = threadSocket()
+  const providers = FakeSocket.instances.find(item => item.url === 'ws://alma.test/ws/providers')!
+  socket.emit('message_updated', { threadId: 't1' })
+  socket.emit('provider_updated', { providerId: 'p' })
+  socket.emit('thread_updated', { id: 't2' })
+  socket.emit('thread_deleted', { id: 't9' })
+  socket.dispatchEvent(new MessageEvent('message', { data: '{not json' }))
+  socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ data: { threadId: 't1' } }) }))
+  await sleep(1000)
+  assert.deepEqual(posts(entry, 'alma.thread.changed'), ['{"threadId":"t1"}', '{"threadId":"t2"}', '{"threadId":"t9"}'])
+  assert.equal(calls.filter(call => call.path.startsWith('/api/threads?fields')).length, 2)
+  providers.emit('provider_updated', {})
+  providers.emit('provider_updated', {})
+  await sleep(1000)
+  assert.equal(worker.posts.filter(post => post.event === 'alma.model.changed').length, 1)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.thread.update sends only what changed', async () => {
+  const { worker, calls } = await mount([...catalogRoutes(), [/^PUT \/api\/threads\/t1$/, body => ok({ ...threads[0], ...body })]])
+  assert.equal((await worker.request('alma.thread.update', { threadId: 't1', title: 'Renamed' }) as { title: string }).title, 'Renamed')
+  assert.deepEqual(calls.at(-1)!.body, { title: 'Renamed' })
+  await worker.request('alma.thread.update', bad<{ threadId: string; workspaceId?: string; title?: string }>({ threadId: 't1', workspaceId: 'w2', title: null }))
+  assert.deepEqual(calls.at(-1)!.body, { workspaceId: 'w2' })
+  assert.equal(await worker.request('alma.thread.update', { threadId: 't1' }).catch((error: Error) => error.message), '没有要保存的更改')
+})
+
+test('alma.thread.open validates the id and is macOS only', async () => {
+  const { worker, calls } = await mount(catalogRoutes())
+  const before = calls.length
+  assert.equal(await worker.request('alma.thread.open', { threadId: '../x' }).catch((error: Error) => error.message), process.platform === 'darwin' ? '会话 ID 无效' : '在 Alma 桌面应用中打开仅支持 macOS')
+  assert.equal(calls.length, before)
+})
+
+test('alma.project.create creates the folder and posts {name, path}, defaulting to ~/AlmaProjects/<slug>', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'alma-home-'))
+  process.env.HOME = home
+  try {
+    const { worker, calls } = await mount([...catalogRoutes(), [/^POST \/api\/workspaces$/, body => ok({ ...workspaces[0], ...body, isDefault: false }, 201)]])
+    const created = await worker.request('alma.project.create', bad<{ name: string; path?: string }>({ name: 'Orca Smoke 测试', path: null }))
+    assert.deepEqual(created, { id: 'w1', name: 'Orca Smoke 测试', path: `${home}/AlmaProjects/orca-smoke`, default: false, extra: false })
+    assert.deepEqual(calls.at(-1)!.body, { name: 'Orca Smoke 测试', path: `${home}/AlmaProjects/orca-smoke` })
+    assert.ok((await stat(`${home}/AlmaProjects/orca-smoke`)).isDirectory())
+    // An explicit folder is taken as given; a relative one sits under ~/AlmaProjects like the CLI.
+    await worker.request('alma.project.create', { name: 'Explicit', path: '~/Elsewhere/explicit' })
+    assert.deepEqual(calls.at(-1)!.body, { name: 'Explicit', path: `${home}/Elsewhere/explicit` })
+    assert.ok((await stat(`${home}/Elsewhere/explicit`)).isDirectory())
+    await worker.request('alma.project.create', { name: 'Relative', path: 'rel/one' })
+    assert.equal((calls.at(-1)!.body as { path: string }).path, `${home}/AlmaProjects/rel/one`)
+    // A name with nothing sluggable still gets a folder.
+    await worker.request('alma.project.create', { name: '项目' })
+    assert.equal((calls.at(-1)!.body as { path: string }).path, `${home}/AlmaProjects/project`)
+    assert.equal(await worker.request('alma.project.create', { name: '  ' }).catch((error: Error) => error.message), '项目名不能为空')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('alma.project.create takes the next free default folder on a conflict, but reports one for an explicit path', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'alma-home-'))
+  process.env.HOME = home
+  try {
+    const taken = new Set([`${home}/AlmaProjects/orca-smoke`, `${home}/AlmaProjects/orca-smoke-2`, `${home}/taken`])
+    const { worker, calls } = await mount([
+      ...catalogRoutes(),
+      [/^POST \/api\/workspaces$/, body => taken.has(body.path)
+        ? { status: 409, body: { error: `A project already exists at ${body.path}` } }
+        : ok({ ...workspaces[0], ...body, isDefault: false }, 201)]
+    ])
+    const created = await worker.request('alma.project.create', { name: 'Orca Smoke' })
+    assert.equal((created as { path: string }).path, `${home}/AlmaProjects/orca-smoke-3`)
+    assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => (call.body as { path: string }).path), [
+      `${home}/AlmaProjects/orca-smoke`, `${home}/AlmaProjects/orca-smoke-2`, `${home}/AlmaProjects/orca-smoke-3`
+    ])
+    assert.ok((await stat(`${home}/AlmaProjects/orca-smoke-3`)).isDirectory())
+    assert.equal(await worker.request('alma.project.create', { name: 'Explicit', path: `${home}/taken` }).catch((error: Error) => error.message), `A project already exists at ${home}/taken`)
+    assert.equal(await worker.request('alma.project.create', bad<{ name: string; path?: string }>({ name: 'Bad', path: 42 })).catch((error: Error) => error.message), '项目路径必须是文本')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test("an `undefined` optional reaches the handler only through the kit; the worker still sends pure JSON", async () => {
+  // Orca's host validates `plugin.request` input as `z.json()` and refuses an `undefined` member outright
+  // (the panel strips them first: see chat.test.ts). The kit's `worker.request` skips that check, which
+  // lets this prove the worker itself never forwards one to Alma either.
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/send$/, body => ({ status: 202, body: { ok: true, model: body.model ?? 'p:m1' } })],
+    [/^POST \/api\/threads$/, body => ok({ ...threads[1], ...body }, 201)]
+  ])
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'x', model: undefined }), { model: 'p:m1', steered: false })
+  assert.deepEqual(await worker.request('alma.send', bad<{ threadId: string; prompt: string; model?: string }>({ threadId: 't1', prompt: 'x', model: null })), { model: 'p:m1', steered: false })
+  assert.deepEqual(await worker.request('alma.send', { threadId: 't1', prompt: 'x', model: '' }), { model: 'p:m1', steered: false })
+  assert.deepEqual(calls.filter(call => call.path === '/api/threads/t1/send').map(call => call.body), [{ text: 'x' }, { text: 'x' }, { text: 'x' }])
+  assert.deepEqual(await worker.request('alma.thread.create', { title: 'Hi', workspaceId: undefined, model: undefined }), await worker.request('alma.thread.create', { title: 'Hi' }))
+  assert.deepEqual(calls.filter(call => call.method === 'POST' && call.path === '/api/threads').map(call => call.body), [{ title: 'Hi' }, { title: 'Hi' }])
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('a dropped socket comes back on its own, and a stop waiting on it reports why when it cannot', async () => {
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\/threads\/t1\/run-status$/, () => ok({ busy: false, state: 'done' })]])
+  await sleep(10)
+  const first = threadSocket()
+  assert.equal(first.readyState, 1)
+  first.close()
+  await sleep(2300)
+  const second = threadSocket()
+  assert.notEqual(second, first)
+  assert.equal(second.readyState, 1, 'a replacement connected after the backoff')
+  assert.deepEqual(await entry.worker.request('alma.stop', { threadId: 't1' }), { accepted: true })
+  assert.deepEqual(second.sent, [JSON.stringify({ type: 'stop_generation', data: { threadId: 't1' } })])
+  // From here on every socket fails: a routine refresh must not leak an unhandled rejection, and
+  // `alma.stop` must say the connection did not come up rather than pretend the stop was sent.
+  FakeSocket.fail = true
+  second.close()
+  await sleep(10)
+  await entry.worker.command('alma.refresh')
+  assert.equal(await entry.worker.request('alma.stop', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 实时连接未建立，请稍后重试')
+  assert.deepEqual(second.sent.length, 1)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('settings: baseUrl is validated, pollSeconds has a 1 s floor, and deactivate stops the poll', async () => {
+  const broken = await mount(catalogRoutes(), { baseUrl: 'ftp://nope' }, { online: false })
+  assert.equal(await broken.worker.request('alma.models').catch((error: Error) => error.message), 'Alma API 地址无效：ftp://nope')
+  await broken.worker.deactivate()
+  const { worker, calls } = await mount(catalogRoutes(), { baseUrl: `${base}/`, pollSeconds: 1 })
+  const polls = () => calls.filter(call => call.path.startsWith('/api/workspaces')).length
+  assert.equal(polls(), 1, 'only the load at activation so far')
+  await sleep(1200)
+  assert.equal(polls(), 2)
+  await worker.deactivate()
+  await sleep(1100)
+  assert.equal(polls(), 2)
+})

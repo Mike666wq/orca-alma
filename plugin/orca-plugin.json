@@ -1,0 +1,100 @@
+{
+  "manifestVersion": 2,
+  "id": "alma-console",
+  "name": "Alma Console",
+  "version": "0.3.2",
+  "description": "Browse Alma projects, read and continue chats, choose models and track runs in an Orca sidebar or editor tab.",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "alma",
+        "title": "Alma",
+        "icon": "bot",
+        "entry": "src/chat.html",
+        "ui": "html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "alma-chat",
+        "title": "Alma 会话工作台",
+        "extensions": [".alma-chat"],
+        "entry": "src/chat.html",
+        "priority": "default"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "alma-chat",
+        "title": "Alma 会话工作台",
+        "extension": ".alma-chat"
+      }
+    ],
+    "commands": [
+      {
+        "id": "alma.refresh",
+        "title": "Alma: 刷新"
+      },
+      {
+        "id": "alma.summary",
+        "title": "Alma: 查看运行中的会话"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "alma-status",
+        "text": "Alma",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Alma Console"
+      }
+    ],
+    "settings": [
+      {
+        "key": "baseUrl",
+        "title": "Alma API 地址",
+        "description": "Alma 本地服务的地址。",
+        "type": "string",
+        "default": "http://127.0.0.1:23001"
+      },
+      {
+        "key": "pollSeconds",
+        "title": "轮询间隔（秒）",
+        "description": "多久刷新一次会话运行状态。",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 60
+      },
+      {
+        "key": "defaultProject",
+        "title": "默认项目 id",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "defaultModel",
+        "title": "默认模型",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "notifyOnDone",
+        "title": "会话完成时通知",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}

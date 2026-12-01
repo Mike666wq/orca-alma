@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alma 会话工作台</title>
+  <link rel="stylesheet" href="./chat.css">
+</head>
+<body>
+  <div class="workspace">
+    <aside id="explorer" aria-label="项目与会话">
+      <header class="explorer-bar">
+        <span class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-letter">A</span></span><span class="brand-name">Alma</span></span>
+        <div class="actions">
+          <button type="button" id="refresh" class="icon" aria-label="刷新" title="刷新">↻</button>
+          <button type="button" id="hide-explorer" class="icon narrow" aria-label="关闭导航" title="关闭导航">×</button>
+        </div>
+      </header>
+      <div class="explorer-tools">
+        <button type="button" class="new-chat" id="new-chat">＋ 新建会话</button>
+        <label class="search"><span aria-hidden="true">⌕</span><input id="thread-search" type="search" aria-label="搜索会话" placeholder="搜索会话标题"></label>
+      </div>
+      <nav id="navigation" aria-label="Alma 项目">
+        <div class="section-title"><span>项目</span><button class="icon" type="button" id="new-project" aria-label="新建项目" title="新建项目">＋</button></div>
+        <div id="threads" class="project-list"></div>
+      </nav>
+      <footer class="connection"><span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span></footer>
+    </aside>
+    <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
+    <main>
+      <header class="chat-header">
+        <button type="button" id="show-explorer" class="icon narrow" aria-label="项目与会话" title="项目与会话">☰</button>
+        <div class="chat-heading">
+          <div class="breadcrumb"><span id="project-name">Alma</span><span class="divider">/</span><span id="run-label" role="status">连接中</span></div>
+          <h1 id="title">新对话</h1>
+        </div>
+        <div class="actions">
+          <button type="button" id="new-chat-quick" class="icon" aria-label="新建会话" title="新建会话">＋</button>
+          <button type="button" id="thread-actions" class="icon" aria-label="会话操作" aria-expanded="false" title="会话操作" hidden>···</button>
+          <div id="thread-menu" class="popover thread-menu" hidden>
+            <button type="button" id="rename">重命名</button>
+            <button type="button" id="move">移动到项目</button>
+            <button type="button" id="open-native">在 Alma 中打开 ↗</button>
+          </div>
+        </div>
+      </header>
+      <div id="transcript" class="transcript" tabindex="0" aria-label="消息记录">
+        <div class="transcript-inner">
+          <button class="older" type="button" id="older" hidden>加载更早消息</button>
+          <div id="messages"></div>
+        </div>
+      </div>
+      <button type="button" id="latest" class="latest" hidden>↓ 跳到最新消息</button>
+      <footer class="composer-region">
+        <form id="composer" aria-label="发送消息">
+          <div id="feedback" class="feedback" role="status" hidden></div>
+          <div class="composer">
+            <textarea id="draft" aria-label="消息" rows="2" maxlength="100000" placeholder="给 Alma 发消息…"></textarea>
+            <div class="composer-tools">
+              <div class="model-control">
+                <button type="button" id="choose-model" aria-label="选择模型" aria-expanded="false"><span id="model-label">Alma 默认模型</span><span aria-hidden="true">⌄</span></button>
+                <div id="model-picker" class="popover model-picker" hidden>
+                  <label class="search"><span aria-hidden="true">⌕</span><input id="model-search" type="search" aria-label="搜索模型" placeholder="搜索模型或提供方"></label>
+                  <div id="models" class="model-list" aria-label="可用模型"></div>
+                </div>
+              </div>
+              <div class="actions">
+                <button class="stop" type="button" id="stop" hidden>■ 停止</button>
+                <button class="send" type="submit" id="send" disabled>发送 <span aria-hidden="true">↑</span></button>
+              </div>
+            </div>
+          </div>
+          <div class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</div>
+        </form>
+      </footer>
+    </main>
+  </div>
+  <dialog id="edit-dialog">
+    <form id="edit-form">
+      <h2 id="edit-title"></h2>
+      <label id="name-field"><span id="name-label"></span><input id="edit-name" maxlength="140" autocomplete="off"></label>
+      <label id="path-field" hidden>项目路径（可选）<input id="edit-path" placeholder="留空使用 Alma 默认目录" autocomplete="off"></label>
+      <label id="move-field" hidden>目标项目<select id="move-target"></select></label>
+      <div id="edit-error" class="dialog-error" role="alert" hidden></div>
+      <div class="dialog-actions"><button type="button" id="cancel-edit">取消</button><button type="submit" class="send" id="apply-edit">保存</button></div>
+    </form>
+  </dialog>
+  <script type="module" src="./chat.mjs"></script>
+</body>
+</html>

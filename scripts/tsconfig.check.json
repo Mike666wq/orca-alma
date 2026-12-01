@@ -1,0 +1,9 @@
+{
+  "//": "Developer type-check of plugin/src with the Orca-generated typings plus @types/node. Needs: npm install --prefix .local/dev --no-save typescript@5.9.3 @types/node@24   then: .local/dev/node_modules/.bin/tsc -p scripts/tsconfig.check.json   (.local/ is git-ignored; nothing here is shipped or installed)",
+  "extends": "../plugin/.orca/types/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../plugin/.orca/types", "../.local/dev/node_modules/@types"],
+    "types": ["orca", "orca-host", "orca-frame", "orca-worker", "orca-services", "orca-testing", "node"]
+  },
+  "include": ["../plugin/src"]
+}

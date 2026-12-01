@@ -1,0 +1,510 @@
+# Alma Console for Orca
+
+An [Orca](https://github.com/stablyai/orca) plugin that brings [Alma](#what-alma-is) into the
+editor: browse Alma projects and chats, read and continue conversations, choose a model per
+message, and watch running sessions — in an editor-tab **Workbench** or in a right-sidebar
+panel. An **optional** MCP bridge exposes the same Alma to the agents Orca launches.
+
+```
+orca-alma/
+├── plugin/            the Orca plugin (installs on its own, no other prerequisites)
+│   ├── orca-plugin.json
+│   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs), shared types
+├── bridge/            optional MCP server: 75 tools that drive the alma CLI (needs Node + alma)
+├── scripts/
+│   ├── build-local.mjs      generates .local/alma-console/, the install bundle (plugin + this checkout's bridge)
+│   └── tsconfig.check.json  developer type-check config
+└── .gitignore
+```
+
+**Status: 0.3.2, installed on the development Mac with Orca 1.4.284.**
+See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
+
+## What Alma is
+
+Alma is a local AI agent application with an HTTP + WebSocket API (default
+`http://127.0.0.1:23001`) and a command-line tool, `alma`. It owns projects, chat threads,
+models from several providers, and long-running agent sessions. This repository does not
+contain Alma; it only talks to it.
+
+## What you get
+
+| Contribution | Where it shows up | What it does |
+|---|---|---|
+| Custom editor **Alma 会话工作台** (`.alma-chat`) | Editor tab; view toggle beside *Source* | The full chat Workbench. [How to open it](#editor-workbench). |
+| New-file kind **Alma 会话工作台** | Tab-bar **+** menu and the Command Palette | Creates an untitled `.alma-chat` file in the active workspace, which opens in the editor above. |
+| Panel **Alma** (bot icon) | Right sidebar activity bar | The same UI as a sidebar panel: the [fallback](#right-panel-fallback) when you don't want an editor tab. |
+| Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 离线` when Alma cannot be reached. |
+| Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
+| Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
+| `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
+
+## Requirements
+
+| For | Need |
+|---|---|
+| The plugin | Orca desktop **≥ 1.4.276** (the `mcpServers`, `statusBarItems`, `settings`, `customEditors` and `newFiles` contributions it declares all need at most this; verified with 1.4.284 only). |
+| The plugin | Alma running and reachable at the `baseUrl` setting (default `http://127.0.0.1:23001`). The plugin talks to Alma's HTTP API and WebSockets directly; it does **not** need the `alma` CLI. |
+| The plugin | A worker Node with a global `WebSocket`. Orca 1.4.284 embeds Electron 45.4.1 / Node 24.22.3, which has it. Other Orca versions in the supported range were not checked. |
+| The optional bridge | Node **≥ 18** (the MCP SDK's floor) and the `alma` CLI at `~/.local/bin/alma`, or wherever `ALMA_BIN` points. |
+| Building the local install directory | Node ≥ 18; no npm packages. |
+| Developer type-check | TypeScript 5.9 and `@types/node`, installed dev-only into the ignored `.local/dev/` (see [Verifying a build](#verifying-a-build)). |
+
+The plugin UI strings are in Chinese; this README is in English.
+
+## Install the plugin (no bridge)
+
+The tracked manifest is portable: it has no absolute paths, so the plugin installs on its
+own and asks for nothing beyond its own code.
+
+**From a folder (this checkout):**
+
+```bash
+orca plugin validate plugin          # offline; never runs plugin code
+orca plugin install  plugin          # exit 3 → read the grants → see Approval flow
+```
+
+Prefer installing from the generated bundle: `node scripts/build-local.mjs --without-mcp`
+writes `.local/alma-console/` with only what an install needs. `plugin/` is the source tree
+and also holds developer files — `src/*.test.ts` (run by `orca plugin test`), the live smoke
+harness `src/smoke/` (developer-run against a real Alma) and the Orca-generated `.orca/`
+(typings, screenshots). None of them is imported by `src/worker.ts`, so an install made from
+`plugin/` directly, folder or GitHub tree, ships them as inert files — but they are hashed,
+and the typings change whenever they are regenerated. The generated bundle, not `plugin/`,
+is therefore the build that gets verified.
+
+**From GitHub** (a tree URL installs that subfolder; the manifest is not at
+the repository root):
+
+```bash
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/main/plugin
+```
+
+Confirm with `orca plugin list`: the plugin appears as `local.alma-console` from a folder
+(or `<owner>.alma-console` from GitHub) and should be `running`.
+
+## Approval flow (exact)
+
+Anything that runs code needs explicit approval; Orca never installs it silently and this
+repository never approves on your behalf. `scripts/build-local.mjs` only generates files —
+it never runs `install`, `dev load`, or `--approve`.
+
+1. Install without `--approve`:
+
+   ```bash
+   orca plugin install .local/alma-console        # or: orca plugin install plugin
+   ```
+
+   It exits **3** (`approval_required`) and writes nothing. The error lists what the plugin
+   would be granted and the exact command to re-run, ending in `--approve <fingerprint>`.
+
+2. **Read that list before continuing.** For this plugin it is:
+
+   - execution `trusted-worker`: *"Runs its own code in a separate Node.js process on the
+     Orca host, with your user account's access to that machine."*
+   - capabilities `storage:own`, `settings:own`, `notifications:show`
+   - contributions: panel, commands, custom editor, new-file kind, status bar item — and,
+     for the local build, `mcpServers alma (node <path>/bridge/server.mjs)`
+   - the publisher (`local` for a folder) and, for Git installs, the source repository
+
+   `node scripts/build-local.mjs --validate` prints the same list offline, from
+   `orca plugin validate`.
+
+3. Only when you want exactly this plugin with exactly this access, re-run the command Orca
+   printed, fingerprint included:
+
+   ```bash
+   orca plugin install .local/alma-console --approve <fingerprint-from-step-1>
+   ```
+
+Exit codes for every `orca plugin` command: `0` ok · `1` error · `2` the plugin is invalid
+(`plugin_invalid`) · `3` approval is needed (`approval_required`, or `approval_stale` when
+the fingerprint no longer matches). `plugin check` uses `1` for a failed check instead.
+
+The fingerprint is bound to the plugin, its version, its files and its access. Any change —
+a source edit, a version bump, a new capability or command, a different `mcpServers` path —
+needs a new one, and `orca plugin update` asks again for new access. Rules of thumb:
+
+- Never pass a fingerprint Orca did not just print for that exact install.
+- Never approve as part of a script, Makefile or agent run; approval is a person's decision.
+- `plugin_system_disabled` means someone must click **Turn on plugins** in Settings → Plugins.
+- To stop using it: `orca plugin disable <plugin-key>` or `orca plugin uninstall <plugin-key>`.
+
+For iterating on the source, `orca plugin dev watch plugin` loads the folder as a
+*development folder* (Settings → Plugins), overriding an installed plugin with the same key;
+it needs the same approval and prints the `dev reload … --approve` command itself. Later code
+edits run without asking again; new access does not.
+
+## Using it
+
+### Editor Workbench
+
+The Workbench is the custom editor **Alma 会话工作台**, served by `src/chat.html`. Open it
+either way:
+
+- **Tab-bar + menu** → **Alma 会话工作台**, or
+- **Command Palette** (`⇧⌘P` / `Ctrl+Shift+P`) → type **Alma 会话工作台**.
+
+Either creates an untitled `*.alma-chat` file in the active workspace and opens it in the
+editor area, where you get the full layout: a project/thread explorer on the left (collapses
+to a drawer under 630 px), the transcript in the middle, and the composer at the bottom.
+Opening any `*.alma-chat` file from a workspace lands in the same editor; the view toggle
+next to *Source* switches back to the raw (empty) file. The file itself is only a tab to host
+the editor — the conversation lives in Alma, and the Workbench does not read or write the
+file's text.
+
+The explorer lists what Alma's API returns, not every thread in Alma's database: Alma can
+leave out team and cron threads, and a project's thread counter can be higher than the number
+of threads listed under it.
+
+Composer: **Enter** sends, **Shift+Enter** is a newline. The model button on the left picks
+the model for the next message (*Alma 默认模型* leaves the choice to Alma). The `···` menu
+renames a thread, moves it to another project, or opens it in the Alma app
+(**在 Alma 中打开**: the worker runs `/usr/bin/open alma://thread/<id>` on that click, with
+the id as the single argument; only macOS registers the scheme, so elsewhere the item fails
+with a message). **■ 停止** stops the running turn; it needs the live WebSocket and is
+disabled while offline.
+
+### Right panel fallback
+
+The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
+`src/chat.html` in a narrower frame — the same explorer, transcript and composer, with the
+explorer behind the `☰` button. Use it when you'd rather keep editor tabs for code. To bring
+it up from a terminal: `orca plugin open <plugin-key> --panel alma`.
+
+### Status bar and notifications
+
+The status bar item is updated by the worker every `pollSeconds` and shows `Alma · N` while
+N sessions run. With `notifyOnDone` on, a desktop notification named **Alma 会话完成** fires
+once for each session you started or waited on from this plugin when it finishes.
+
+## Settings
+
+Settings → Plugins → Alma Console. All are optional.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `baseUrl` | `http://127.0.0.1:23001` | Alma API base URL. Trailing slashes are ignored. |
+| `pollSeconds` | `3` | How often the worker refreshes the catalog (1–60). WebSocket events refresh sooner. |
+| `defaultProject` | *(empty)* | Project selected when the panel opens. |
+| `defaultModel` | *(empty)* | Model preselected for new chats; existing chats keep their own model. |
+| `notifyOnDone` | `true` | Desktop notification when a tracked session completes. |
+
+The plugin's own storage (`storage:own`) holds only view state and unsent drafts, under
+separate keys so that the sidebar and an editor tab cannot overwrite each other: the selected
+project and thread under `alma.chat.view.v2`, and one key per draft under
+`alma.chat.draft.v1:` (`thread:<id>` or `new:<project>`), written only when that draft
+changes (up to 150 000 characters each). A frame follows another frame's draft writes through
+`storage.onDidChange`. The first frame build kept everything in one blob under
+`alma.chat.view.v1`; that blob is folded into the new keys once and removed. No credentials
+are stored. The unsent draft from the 0.2 sidebar is not migrated: it stays in Orca's legacy
+per-plugin storage for that panel.
+
+## How it works
+
+There are two distinct ways Alma gets driven from Orca. They share nothing at runtime.
+
+### Native Alma API execution — the plugin
+
+```
+src/chat.html + src/chat.mjs        (sandboxed frame: panel or editor; no network)
+        │  host.plugin.request('alma.*')
+        ▼
+src/worker.ts                       (trusted-worker: separate Node process on the Orca host)
+        │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
+        │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id
+        │  WS    /ws/threads  /ws/providers   (events refresh the catalog; stop_generation stops a turn)
+        ▼
+Alma                                (runs the model, its tools and its permissions itself)
+```
+
+The UI never talks to Alma. It asks its own worker through `plugin.request`, and the worker
+calls Alma's local API with `fetch` and a `WebSocket`. Here **Alma executes**: it owns the
+model, the tools, the session state and any permission prompts. The plugin only displays and
+submits. This path needs nothing but Orca and a running Alma.
+
+### Orca bot tool delegation — the optional MCP bridge
+
+```
+An agent Orca launched (Claude Code, Codex, an Orca bot …)
+        │  MCP tools: alma_thread_spawn, alma_thread_wait, alma_herdr_new, alma_run, …
+        ▼
+bridge/server.mjs                  (stdio MCP server, offered through contributes.mcpServers)
+        │  spawns  alma <argv>   (argv array, never a shell)
+        ▼
+alma CLI  ──HTTP──▶  Alma
+```
+
+Here **Orca's agent drives and Alma is the tool backend**. The plugin's UI and worker are not
+involved at all. Orca offers the server to the agents it launches on that host and lists it
+under *From plugins* in Settings → MCP servers (Orca ≥ 1.4.276). Every tool is subject to
+the launching client's normal permission model; the bridge adds no prompts of its own.
+
+| | Plugin (native API) | Bridge (bot delegation) |
+|---|---|---|
+| Who initiates | You, in the UI | An agent, as a tool call |
+| Surface | Projects, threads, messages, models, stop | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
+| Needs `alma` CLI | No | Yes |
+| Needs Node on PATH | No (Orca's worker Node) | Yes (Orca starts `node bridge/server.mjs`) |
+| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `deepseek:deepseek-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; no Orca-launched agent exercised it |
+
+## Optional MCP bridge for agents Orca launches
+
+The tracked manifest has no `mcpServers` entry on purpose: the entry must name the absolute
+path of `bridge/server.mjs`, which is different on every machine. `scripts/build-local.mjs`
+writes that variant into `.local/alma-console/`, which `.gitignore` excludes.
+
+```bash
+(cd bridge && npm ci)                       # exact install from package-lock.json; ~95 packages
+node scripts/build-local.mjs --validate     # writes .local/alma-console/ and validates it offline
+orca plugin install .local/alma-console     # exit 3 → Approval flow
+```
+
+The script's write rules are hard (no override flag): it only writes to a real subdirectory of
+this checkout's `.local/`, refuses any symbolic link on the way, and replaces an existing
+destination only when it is empty or was generated by a previous run.
+
+What the script does and does not do:
+
+- Copies `plugin/` minus the developer files above — `*.test.ts`/`*.spec.ts`, `src/smoke/`,
+  `.orca/` — and also `node_modules/`, any other dot-directory, `.DS_Store`, `*.log`; a
+  symbolic link in `plugin/` stops the build instead of being skipped — and prints what it
+  left out. Writes the manifest as plain JSON — the tracked manifest, plus the one
+  `mcpServers` entry and, when an eligible `--alma-icon` is given, `icon` on the `alma-chat`
+  new-file and custom-editor contributions:
+  `{ "name": "alma", "command": "node", "args": ["<checkout>/bridge/server.mjs"] }`. The text
+  is re-serialized, so compare parsed JSON rather than diffs; this prints nothing:
+
+  ```bash
+  diff <(jq -S 'del(.contributes.mcpServers, .contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
+             .local/alma-console/orca-plugin.json) \
+       <(jq -S 'del(.contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
+             plugin/orca-plugin.json)
+  ```
+
+- Writes only inside `.local/`, and only to a real directory. `--out` must name a subdirectory
+  of `.local/` (relative paths are taken from the checkout root); `.local/` itself and every
+  existing component of the destination must be a real directory, never a symbolic link; and
+  an existing destination is replaced only when it is empty or carries the
+  `.build-local.json` marker a previous run wrote. There is no override flag. A marked
+  directory is replaced wholesale on every run, so keep nothing of your own in it.
+- Refuses to build the MCP variant when `bridge/node_modules/` is missing, because the server
+  would fail to start; says so and prints the `npm ci` line. Stops before writing anything
+  when `plugin/orca-plugin.json` already contributes `mcpServers`.
+- Records `ALMA_BIN` and `ALMA_API_URL` in the entry's `env` when they are set while
+  building, since the app-launched server does not see your shell profile. Nothing else from
+  the environment is copied. `ALMA_ORCA_NODE=/abs/path/node` pins the interpreter instead of
+  `node` on PATH.
+- Never runs `orca` unless `--validate` is given, and then only the offline `plugin validate`.
+- `--without-mcp` produces a clean copy with the tracked manifest, byte for byte (plus the
+  marker), unless an eligible `--alma-icon` adds the two icon fields.
+- `--alma-icon /path/to/icon.png` adds a local PNG to the generated bundle and uses it in
+  the Workbench project rail and the sidebar project drawer (`src/chat.css`). When the PNG
+  also meets Orca's manifest-icon rule — square, at least 128×128 and at most 256 KiB
+  (Orca accepts PNG or WebP; this script accepts PNG) — its relative path is written to
+  `contributes.newFiles[].icon`, beside the **Alma 会话工作台** item in the tab-bar **+**
+  menu, and to `contributes.customEditors[].icon`, on the editor tab of a `.alma-chat` file.
+  A valid PNG that is smaller, non-square or over 256 KiB is used in the CSS only; the
+  manifest gets no `icon` fields and the build still validates. The source and builds
+  without this option use the letter mark. On the development Mac, the classic portrait came
+  from
+  `/Applications/Alma.app/Contents/Resources/alma-server/resources/AppIcons/Assets.xcassets/AppIcon.appiconset/64-mac.png`;
+  the 0.3.2 tab, menu and editor-tab icons use the 128×128 `128-mac.png` from the same
+  `AppIcon.appiconset`.
+
+To update an existing installation from the same bundle directory, rebuild it and run
+`orca plugin update local.alma-console`. Orca keeps the existing approval when the update
+requests the same access.
+
+Existing registrations of the same bridge elsewhere (Claude Code's `claude mcp add`, Codex's
+`config.toml`, `orca bot tools add`) are untouched by any of this; see
+[bridge/README.md](bridge/README.md) for those clients. `orca bot tools add` gives a single
+Orca bot the server; the development host has no bot, so that route is documented but
+untested.
+
+## Verifying a build
+
+All commands are local. `validate` and `inspect` are offline and never run plugin code;
+`check` and `test` run the plugin's code **unsandboxed** on the `node` on PATH — only for
+code you trust.
+
+| Command | Covers | Does not cover |
+|---|---|---|
+| `(cd bridge && npm ci)` | Installs exactly `package-lock.json` (lockfile v3, public registry, integrity for every package, no install scripts). Two runs produce identical `node_modules/.package-lock.json`. | Runtime behaviour of the server. |
+| `node scripts/build-local.mjs --validate` | Copies `plugin/` into `.local/`, writes the manifest with the bridge entry (and, for an eligible `--alma-icon`, the two icon fields), applies the write rules above, then runs the offline `validate` on the result. | Installing; anything executed. |
+| `orca plugin validate plugin --json` | Manifest schema, `engines.orca` floor, every named file, each literal `orca.host.call` name; reports `needsApproval` and the grants. | Anything executed. |
+| `orca plugin inspect plugin --json` | The install content hash and file count. | — |
+| `orca plugin check plugin --json` | Validation plus a static check of the custom editor (`src/chat.html`, `src/chat.mjs`, `src/vendor/marked.esm.js`): syntax, missing files, refused imports. | The `ui: "html"` panel is not rendered; the worker is not mounted; no network. |
+| `orca plugin test plugin --json` | `src/*.test.ts` through `node:test` with the `orca/testing` kit (mock host, stubbed `fetch`). | The real Orca app, the real Alma. |
+| `npm install --prefix .local/dev --no-save typescript@5.9.3 @types/node@24` then `.local/dev/node_modules/.bin/tsc -p scripts/tsconfig.check.json` | Type-check of `plugin/src` with the Orca typings (`orca plugin types plugin` first) plus Node's — dev-only, in the ignored `.local/`; nothing is added to `plugin/`. Both paths are relative to the checkout root, so the command is the same on any machine. | Runtime. |
+| Bridge: start it and send `initialize` + `tools/list` over stdio | 75 tools, every `inputSchema` an object. | Tool calls against a real Alma. |
+
+To run the browser checks against a local Alma, install Playwright into the ignored
+`.local/` directory and point the harness at it:
+
+```bash
+npm install --prefix .local/smoke --no-save playwright@1.65.1
+ALMA_SMOKE_DEPS="$PWD/.local/smoke/node_modules" ALMA_SMOKE_SHOTS="$PWD/.local/smoke/shots" \
+  node plugin/src/smoke/run.mjs
+```
+
+The harness uses local Chrome on macOS by default. Use `ALMA_SMOKE_CHROME` to select a
+browser executable and `ALMA_SMOKE_BASE` to select the Alma API address. Each run creates
+an isolated project in Alma and prints its project and thread IDs. Screenshots can contain
+local project names and should stay on the development machine.
+
+See [Status and roadmap](#status-and-roadmap) for the observed results.
+
+## Status and roadmap
+
+### 0.3.2 — tab and menu portrait
+
+- `--alma-icon` now wires the brand PNG into the manifest as well as the CSS when Orca can
+  use it: square, at least 128×128, at most 256 KiB. The generated manifest points
+  `contributes.newFiles[].icon` (the **Alma 会话工作台** item in the tab-bar **+** menu) and
+  `contributes.customEditors[].icon` (the editor tab of a `.alma-chat` file) at
+  `src/alma-brand.png`. The classic portrait therefore appears in both native places too,
+  not only in the Workbench rail and sidebar drawer.
+- A valid but ineligible PNG, such as the 64×64 `64-mac.png`, is still used in `src/chat.css`
+  only. The manifest keeps no `icon` fields, so the bundle remains valid. Without
+  `--alma-icon`, no image is referenced at all and the letter mark stays.
+- Verified offline on 2026-12-01 with `--validate` in isolated `.local/` directories: a
+  128×128 branded build with the MCP entry (both icon fields, `valid=true`), a 64×64 build
+  (CSS only, no icon fields, manifest byte-identical to `plugin/orca-plugin.json`,
+  `valid=true`), and a portable build (`valid=true`, no image). Removing the two icon fields
+  and `mcpServers` from the branded manifest leaves the tracked manifest exactly.
+- Orca updated the installed bundle and kept the existing approval. The live host listed
+  image URLs for both the new-file launcher and the custom editor. A desktop capture
+  confirmed the portrait on an open `.alma-chat` tab. The menu icon was verified through
+  its registered contribution.
+
+### 0.3.1 — desktop verified
+
+- The Workbench uses expandable project groups, a dedicated transcript and a bottom composer
+  with the model selector. At narrow widths, the project rail becomes a drawer. The local
+  build shows the classic black-and-white Alma portrait.
+- Sidebar startup now proceeds while the Orca document request is pending. Orca 1.4.284
+  gives the sidebar the editor document API when it shares the editor's entry file. Only the
+  editor receives the document, so waiting for it blocked the sidebar's composer and draft
+  storage. `node plugin/src/smoke/panel-init.mjs` checks both surfaces and a frame without
+  the document API using the Playwright dependency described above.
+- On 2026-12-01, Orca updated from 0.3.0 using the same local source and kept its approval.
+  The installed sidebar and the Workbench each completed a first send and a same-thread
+  follow-up in the isolated `orca-desktop-031` project. Alma returned both expected replies
+  per thread with `deepseek:deepseek-flash` and reported `done` with `busy: false`. The
+  Workbench also loaded the sidebar's conversation. Desktop captures confirmed the 900 px
+  Workbench and its portrait, plus the 400 px sidebar composer and transcript.
+- TypeScript, the editor check, 23 plugin tests, six startup regression checks and all 14
+  live browser smoke checks passed. Both the bundle with the local icon and the portable
+  bundle validated.
+
+### 0.3.0 — prior desktop install
+
+- **Goal:** the native project/chat workflow and streamed state — list projects and
+  threads, open a thread, send and follow-up in the same thread, watch running state arrive
+  over the WebSocket, stop a turn, read back the model the provider really used.
+- **Packaging (this pass):** portable manifest; ignored local build with the bridge, its
+  writes confined to a real `.local/` and developer files left out; reproducible `npm ci`;
+  documented approval flow; a type-check command that needs nothing added to `plugin/`; no
+  secrets, machine artifacts, `node_modules` or screenshots tracked.
+- **Verified in the packaging pass (Orca 1.4.284, Node 26.13.1, 2026-12-01):** `npm ci` twice
+  with an identical result; `orca plugin validate plugin` and `inspect`; `orca plugin check
+  plugin` clean for the editor's static check; the generated bundle validates and leaves out
+  every developer file; the build script's refusals exercised (outside `.local/`, a symlinked
+  `.local/` or ancestor, a foreign non-empty directory — all refused with nothing touched);
+  the bridge starts, lists 75 tools, and two read-only calls (`alma_health`, `alma_models`)
+  succeed against the local Alma with the default CLI path; every typed tool's argv compared
+  against `alma --help` and `alma swarm help`. Re-exercised by the packaging successor at
+  21:14: the same build and refusals, `--without-mcp` producing a byte-identical tracked
+  manifest, and the 75-tool listing over stdio.
+- **Verified independently by the project coordinator (same day):** the checked-in server
+  lists 75 tool schemas and `alma_health` and `alma_models` succeed; through Codex's
+  app-server (an ephemeral read-only thread and a direct `mcpServer/tool/call`, no model
+  turn) `alma_health` succeeds — an earlier `codex exec` smoke test timed out; Claude Code
+  had earlier exercised `alma_thread_list` through the installed copy. No Orca bot has used
+  the server; there is no bot on the host.
+- **Browser Workbench checks (2026-12-01, project `orca-smoke-20261201T132024`):** all
+  14 checks passed in headless Chrome using the plugin's real UI, its worker, and an
+  Orca API shim. Alma created the project, accepted the first message and a follow-up
+  in the same thread, returned both replies, and reported the selected
+  `deepseek:deepseek-flash` model with no fallback. A retry posted into the thread created
+  before a simulated dispatch failure. A separate turn returned partial output and then
+  reached `stopped` after the Stop button was clicked. The harness injected the history
+  cursor and sanitization input and simulated an unreachable endpoint. It verified draft
+  recovery using the shim's storage and checked the composer and model picker at 400 px.
+- **Final source checks (2026-12-01):** `orca plugin test plugin` passed 23 of 23.
+  `orca plugin check plugin` reported zero editor issues or warnings. TypeScript reported
+  zero errors with `scripts/tsconfig.check.json`.
+- **Orca desktop acceptance (2026-12-01):** Orca installed 0.3.0 from the local bundle
+  with the user's approval. The Workbench created an isolated Alma project, used
+  `deepseek:deepseek-flash`, and completed two turns in the same thread. The installed
+  right sidebar displayed the catalog but left model selection and sending disabled.
+  Orca registered the `alma` MCP contribution. The 0.2.0 follow-up draft remained in
+  the legacy panel store.
+- **Publication note:** development happened in a private workspace, so the desktop
+  record above names that machine's paths and Alma thread ids. Everything privacy-relevant
+  lives outside Git (see [Privacy](#privacy)); the repository itself carries none of it.
+
+### 0.2.0 — earlier install
+
+The version installed on the development machine. Its validation covered loading and
+rendering only; **it never exercised sending a message**, so the send path had no evidence
+before 0.3. Its sidebar's unsent draft stays in Orca's legacy plugin storage for that panel
+and is not migrated into 0.3.
+
+### Later
+
+- Rich attachments in messages (images and files beyond today's name-only chips).
+- Branching and regeneration of a turn.
+- Permission prompts surfaced in the Workbench (today a turn that waits for approval in
+  Alma shows only as busy).
+- Alma-native agents and project settings (managed agent profiles, project card and run
+  configuration) from the plugin.
+- Orca bot delegation. Driving Alma *through* an Orca bot as the plugin's backend is **not
+  supported by any Orca surface verified for this build series**: the manifest format
+  reserves `agentHarnesses` (it must stay empty), so a plugin cannot contribute an agent
+  harness. Only the reverse direction — Orca-launched agents calling Alma through the bridge
+  — exists, and `orca bot tools add` merely gives one bot that server.
+
+## Security notes
+
+- `trusted-worker` means the plugin's worker runs as your user. Keep the install to this
+  repository's files and read the grant list before approving.
+- The plugin contacts only `baseUrl`. Links in rendered markdown open through Orca's
+  `shell.openExternal`, which takes `http:`, `https:` and `mailto:` only, needs a click or key
+  press in the frame, and asks the person before an http(s) host the plugin was not allowed.
+- The bridge spawns `alma` with your full environment, and its output (including stderr)
+  flows back to the calling agent. Its typed tools include destructive ones
+  (`alma_thread_delete`, `alma_agent_delete`, `alma_memory_delete`, `alma_swarm_kill`,
+  `alma_herdr_close`, `alma_plan_reset`), and `alma_run` reaches **every** `alma` subcommand,
+  including ones the typed surface leaves out. Tools carry no MCP annotations, so clients
+  cannot tell read-only from destructive calls. Details and open issues:
+  [bridge/REVIEW.md](bridge/REVIEW.md).
+- Nothing in this repository needs a secret. Do not put tokens in `settings`, the manifest's
+  `env`, or anything committed; `alma` keeps its own provider credentials.
+
+## Privacy
+
+What stays off GitHub and why:
+
+- `.local/` (ignored) — the generated install bundle, the pinned MCP entry with this
+  checkout's absolute path, the local brand icon taken from the installed Alma.app, desktop
+  screenshots and test fixtures. Desktop captures can show local project names.
+- Alma data — projects, threads and drafts created while testing (for example the
+  `orca-desktop-031` and `orca-smoke-*` projects) live in the local Alma, not in this
+  repository. Names in the README's verification record identify those projects so the
+  results can be reproduced; they carry nothing beyond that.
+- Provider credentials — kept by `alma` itself; nothing here reads or stores tokens.
+
+## License
+
+[MIT](LICENSE). The upstream Orca plugin schema is documented by Orca's own `orca plugin types`
+output; the classic Alma portrait used for local builds belongs to Alma and is **not**
+included in this repository — builds on other machines render the letter mark.
+
+## Publishing checklist (first release)
+
+Remaining steps beyond this push: tag `v0.3.2`; add the `orca-plugin` topic; optionally add
+`license`, `repository`, `homepage` and `author` to the manifest before a catalog listing;
+and print the catalog entry with `orca plugin release-entry plugin --json`. Screenshots for
+the plugin page are optional manifest fields; by policy none are kept in this repository.

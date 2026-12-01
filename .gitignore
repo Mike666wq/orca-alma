@@ -1,0 +1,23 @@
+# Machine artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+# Dependencies (install with `npm ci` inside bridge/; never commit)
+node_modules/
+
+# Orca-generated typings and development screenshots
+# (`orca plugin types plugin` / `orca plugin shot` write these)
+.orca/
+.orca/shots/
+
+# Locally generated install directory from scripts/build-local.mjs
+# Contains an absolute path to this checkout's bridge; never commit it
+.local/
+
+# Local configuration, logs and secrets
+.env
+.env.*
+*.log

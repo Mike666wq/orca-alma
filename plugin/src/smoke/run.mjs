@@ -1,0 +1,391 @@
+#!/usr/bin/env node
+// UI smoke for the Alma chat panel: the panel's real files in headless Chrome (isolated profile, no
+// window), every `plugin.request` served by the real `src/worker.ts` against a real Alma.
+//
+// Steps: online → disposable project through the dialog (folder under /tmp) → pick a model → send a
+// prompt that needs no tools or files, wait for the reply, compare the model Alma reports with the one
+// requested (a fallback is reported) → follow-up in the same thread → first send of a new thread made
+// to fail (draft and thread kept), retry into that thread → an older page through the `before` cursor
+// → Alma's address taken away and restored → stop a running generation → hostile HTML in a message →
+// reload and find the draft again. Any request refused for carrying `undefined` fails the run.
+//
+// Run from the plugin directory (needs a running Alma, and Playwright somewhere on disk):
+//   node src/smoke/run.mjs
+// Environment: ALMA_SMOKE_DEPS   node_modules holding playwright (default /tmp/alma-orca-ui-deps/node_modules)
+//              ALMA_SMOKE_CHROME Chrome executable (default /Applications/Google Chrome.app/Contents/MacOS/Google Chrome)
+//              ALMA_SMOKE_BASE   Alma API (default http://127.0.0.1:23001)
+//              ALMA_SMOKE_SHOTS  screenshots (default /tmp/alma-orca-ui-shots)
+// The run leaves the project it created (name and folder printed at the end); remove it in Alma when done.
+// Not a dependency of the plugin; nothing in src/smoke is loaded by the panel or the worker.
+import { createRequire } from 'node:module'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { startSmokeServer } from './server.mjs'
+
+const deps = process.env.ALMA_SMOKE_DEPS || '/tmp/alma-orca-ui-deps/node_modules'
+const chrome = process.env.ALMA_SMOKE_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const baseUrl = process.env.ALMA_SMOKE_BASE || 'http://127.0.0.1:23001'
+const shotsDir = process.env.ALMA_SMOKE_SHOTS || '/tmp/alma-orca-ui-shots'
+const pluginDir = fileURLToPath(new URL('../..', import.meta.url))
+const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '')
+const projectName = `orca-smoke-${stamp}`
+const projectDir = `/tmp/alma-smoke-${stamp}`
+const noTools = 'Do not use any tools, and do not read or write any files.'
+const prompts = {
+  first: `Reply with exactly the text ORCA-SMOKE-OK-1 and nothing else. ${noTools}`,
+  second: `Reply with exactly the text ORCA-SMOKE-OK-2 and nothing else. ${noTools}`,
+  retry: `Reply with exactly the text ORCA-SMOKE-OK-3 and nothing else. ${noTools}`,
+  stop: `Write the numbers 1 to 400 in words, one per line, in English. ${noTools}`
+}
+const hostile = [
+  '<img src=x onerror="window.__xss=1">',
+  '',
+  '<script>window.__xss=2</script>',
+  '',
+  '[bad](javascript:alert(1)) [good](https://example.com/ok) **bold** `code`',
+  '',
+  '<b onclick="window.__xss=3">raw</b> <iframe src="https://example.com"></iframe> <svg onload="window.__xss=4"></svg>',
+  '<a href="javascript:window.__xss=5">link</a> <a href="javascript:window.__xss=6" onclick="x">link2</a> <marquee>marquee</marquee>'
+].join('\n')
+
+const require = createRequire(import.meta.url)
+const { chromium } = require(join(deps, 'playwright'))
+
+const report = {
+  projectName, projectDir, projectId: null, threads: {}, requestedModel: null, sends: [], fallbacks: [],
+  replies: {}, toolParts: 0, steps: [], pageErrors: [], consoleErrors: [], httpErrors: [], refusals: 0, nonJsonPosts: 0
+}
+const assert = (condition, message) => { if (!condition) throw new Error(message) }
+const step = async (name, fn, { soft = false } = {}) => {
+  const started = Date.now()
+  const first = (await state()).requests.length
+  try {
+    const detail = await fn()
+    // Which requests in this step were answered by the harness instead of Alma, for the final report.
+    const injected = (await state()).requests.slice(first).filter(entry => entry.injected).map(entry => entry.name)
+    report.steps.push({ name, ok: true, ms: Date.now() - started, injected, detail })
+    console.log(`ok    ${name}${detail ? ` — ${typeof detail === 'string' ? detail : JSON.stringify(detail)}` : ''}${injected.length ? `  [injected: ${[...new Set(injected)].join(', ')}]` : ''}`)
+    return detail
+  } catch (error) {
+    report.steps.push({ name, ok: false, ms: Date.now() - started, error: error.message })
+    console.log(`${soft ? 'WARN' : 'FAIL'}  ${name} — ${error.message}`)
+    if (soft) return undefined
+    throw error
+  }
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const sameKeys = (object, keys) => JSON.stringify(Object.keys(object).sort()) === JSON.stringify([...keys].sort())
+
+await mkdir(shotsDir, { recursive: true })
+const smoke = await startSmokeServer({ pluginDir, baseUrl })
+const { origin } = smoke
+const control = async (path, body = {}) => (await fetch(`${origin}/__smoke/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json()
+const state = async () => control('state')
+const dump = async () => control('storage-dump')
+const mark = async () => (await state()).requests.at(-1)?.id || 0
+const since = async (name, id) => (await state()).requests.filter(entry => entry.name === name && entry.id > id)
+
+const browser = await chromium.launch({ executablePath: chrome, headless: true })
+const page = await browser.newPage({ viewport: { width: 1280, height: 860 } })
+page.on('pageerror', error => report.pageErrors.push(error.message))
+// Chrome asks for /favicon.ico, which the allowlisted host does not serve; that one 404 is not the panel's.
+page.on('console', message => { if (message.type() === 'error' && !/favicon\.ico/.test(message.location().url)) report.consoleErrors.push(message.text()) })
+page.on('response', response => { if (response.status() >= 400 && !/favicon\.ico/.test(response.url())) report.httpErrors.push(`${response.status()} ${new URL(response.url()).pathname}`) })
+const shot = name => page.screenshot({ path: join(shotsDir, `${name}.png`) })
+const text = selector => page.locator(selector).innerText()
+const waitText = (selector, expected, timeout = 20000) =>
+  page.waitForFunction(([selector, expected]) => (document.querySelector(selector)?.textContent || '').includes(expected), [selector, expected], { timeout })
+const waitOnline = () => waitText('#connection', '已连接')
+const waitRunning = () => page.waitForFunction(() => document.querySelector('#run-label')?.textContent === '运行中', null, { timeout: 15000 })
+const waitIdle = (timeout = 300000) =>
+  page.waitForFunction(() => { const label = document.querySelector('#run-label')?.textContent; return !!label && label !== '运行中' && label !== '连接中' }, null, { timeout })
+const waitAssistants = (count, timeout = 60000) =>
+  page.waitForFunction(count => document.querySelectorAll('article.message.assistant').length >= count, count, { timeout })
+const lastAssistant = () => page.locator('article.message.assistant').last().innerText()
+const send = async prompt => {
+  await page.fill('#draft', prompt)
+  await page.waitForFunction(() => !document.querySelector('#send').disabled, null, { timeout: 15000 })
+  await page.click('#send')
+}
+const sendRecord = async (entry, expectedThread) => {
+  assert(entry?.ok, `alma.send did not succeed: ${entry?.error}`)
+  assert(entry.input.threadId === expectedThread, `sent to ${entry.input.threadId}, expected ${expectedThread}`)
+  assert(sameKeys(entry.input, ['threadId', 'prompt', 'model']), `alma.send input keys ${Object.keys(entry.input)}`)
+  const record = { threadId: entry.input.threadId, requested: entry.input.model, accepted: entry.result.model, steered: entry.result.steered, ms: entry.ms }
+  report.sends.push(record)
+  if (record.requested !== record.accepted) report.fallbacks.push(record)
+  return record
+}
+
+try {
+  await step('panel comes online through the real worker', async () => {
+    await page.goto(origin)
+    await waitOnline()
+    const posts = (await state()).posts.map(post => post.event)
+    assert(posts.includes('alma.catalog.changed'), 'no catalog posted')
+    await shot('01-online')
+    return `${(await text('#connection')).trim()}`
+  })
+
+  await step('disposable project created through the dialog, over HTTP', async () => {
+    await page.click('#new-project')
+    await page.fill('#edit-name', projectName)
+    await page.fill('#edit-path', projectDir)
+    const id = await mark()
+    await page.click('#apply-edit')
+    await waitText('#project-name', projectName)
+    await page.waitForSelector('#edit-dialog', { state: 'hidden' })
+    const created = (await since('alma.project.create', id))[0]
+    assert(created?.ok, `alma.project.create failed: ${created?.error}`)
+    assert(created.result.name === projectName && created.result.path === projectDir, `created ${JSON.stringify(created.result)}`)
+    assert(sameKeys(created.input, ['name', 'path']), `alma.project.create input keys ${Object.keys(created.input)}`)
+    report.projectId = created.result.id
+    assert((await stat(projectDir)).isDirectory(), 'folder not created')
+    return { id: report.projectId, path: projectDir }
+  })
+
+  await step('a model is picked for the new chat', async () => {
+    await page.click('#choose-model')
+    await page.waitForSelector('#models .model-option')
+    const options = page.locator('#models .model-option')
+    assert(await options.count() >= 2, 'no models listed besides the default')
+    await options.nth(1).click()
+    report.requestedModel = (await text('#model-label')).trim()
+    assert(report.requestedModel && report.requestedModel !== 'Alma 默认模型', `model label ${report.requestedModel}`)
+    return report.requestedModel
+  })
+
+  let mainId
+  await step('first send: thread scoped to the project, model sent, reply arrives, actual model read back', async () => {
+    const id = await mark()
+    await send(prompts.first)
+    await waitRunning()
+    await waitIdle()
+    await waitAssistants(1)
+    await sleep(300)
+    const created = (await since('alma.thread.create', id))[0]
+    assert(created?.ok, `alma.thread.create failed: ${created?.error}`)
+    assert(created.input.workspaceId === report.projectId, `thread created in ${created.input.workspaceId}, expected ${report.projectId}`)
+    assert(created.result.workspaceId === report.projectId, `thread landed in ${created.result.workspaceId}`)
+    assert(created.input.model === created.result.model, `thread model ${created.result.model} vs requested ${created.input.model}`)
+    mainId = created.result.id
+    report.threads.main = mainId
+    const record = await sendRecord((await since('alma.send', id))[0], mainId)
+    assert(record.requested === created.input.model, `send used ${record.requested}, thread created with ${created.input.model}`)
+    report.replies.first = (await lastAssistant()).trim().slice(0, 200)
+    assert(report.replies.first.includes('ORCA-SMOKE-OK-1'), `reply was ${JSON.stringify(report.replies.first)}`)
+    await shot('02-first-reply')
+    return { threadId: mainId, ...record, reply: report.replies.first.slice(0, 60) }
+  })
+
+  await step('follow-up send in the same thread keeps the model', async () => {
+    const id = await mark()
+    await send(prompts.second)
+    await waitRunning()
+    await waitIdle()
+    await waitAssistants(2)
+    await sleep(300)
+    const record = await sendRecord((await since('alma.send', id))[0], mainId)
+    assert((await since('alma.thread.create', id)).length === 0, 'a follow-up created a new thread')
+    assert(record.requested === report.requestedModel || record.requested === report.sends[0].requested, `follow-up model ${record.requested}`)
+    report.replies.second = (await lastAssistant()).trim().slice(0, 200)
+    assert(report.replies.second.includes('ORCA-SMOKE-OK-2'), `reply was ${JSON.stringify(report.replies.second)}`)
+    await shot('03-follow-up')
+    return record
+  })
+
+  await step('narrow sidebar (400px): composer, model label and picker stay usable', async () => {
+    await page.setViewportSize({ width: 400, height: 860 })
+    await sleep(300)
+    const layout = await page.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      explorerHidden: getComputedStyle(document.querySelector('#explorer')).visibility === 'hidden',
+      menuHidden: getComputedStyle(document.querySelector('#show-explorer')).display !== 'none'
+    }))
+    assert(layout.overflow <= 0, `horizontal overflow of ${layout.overflow}px at 400px`)
+    assert(layout.explorerHidden && layout.menuHidden, `narrow layout ${JSON.stringify(layout)}`)
+    assert(await page.locator('#draft').isVisible() && await page.locator('#send').isVisible() && await page.locator('#choose-model').isVisible(), 'composer not visible at 400px')
+    const label = (await text('#model-label')).trim()
+    assert(label === report.requestedModel, `model label ${label} at 400px`)
+    await shot('03b-narrow-composer')
+    await page.click('#choose-model')
+    await page.waitForSelector('#models .model-option', { state: 'visible' })
+    const options = page.locator('#models .model-option')
+    const pressed = await options.evaluateAll(items => items.filter(item => item.getAttribute('aria-pressed') === 'true').map(item => item.textContent.trim()))
+    assert(pressed.length === 1 && pressed[0].includes(report.requestedModel), `picked option ${JSON.stringify(pressed)}`)
+    const picker = await page.locator('#model-picker').boundingBox()
+    assert(picker && picker.x >= 0 && picker.x + picker.width <= 400, `picker box ${JSON.stringify(picker)}`)
+    await shot('03c-narrow-picker')
+    await page.keyboard.press('Escape')
+    await page.waitForSelector('#model-picker', { state: 'hidden' })
+    await page.setViewportSize({ width: 1280, height: 860 })
+    return { ...layout, label, options: await options.count(), pickerWidth: Math.round(picker.width) }
+  })
+
+  let retryId
+  await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
+    await page.click('#new-chat')
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')
+    await control('fail-next-send', { count: 1 })
+    const id = await mark()
+    await send(prompts.retry)
+    await waitText('#feedback', '发送未确认', 15000)
+    assert(await page.inputValue('#draft') === prompts.retry, 'draft was not kept after the rejected send')
+    const attempts = await since('alma.send', id)
+    assert(attempts.length === 1 && !attempts[0].ok && attempts[0].code === 'action_failed', `send attempts ${JSON.stringify(attempts.map(a => [a.ok, a.code]))}`)
+    const created = (await since('alma.thread.create', id))[0]
+    assert(created?.ok, `alma.thread.create failed: ${created?.error}`)
+    retryId = created.result.id
+    report.threads.retry = retryId
+    assert(await page.locator('#thread-actions').isVisible(), 'the new thread is not selected after the rejected send')
+    assert((await text('#title')).trim() === created.result.title, 'title does not show the thread created for the retry')
+    await shot('04-rejected-send')
+    const second = await mark()
+    await page.click('#send')
+    await waitRunning()
+    await waitIdle()
+    await waitAssistants(1)
+    await sleep(300)
+    const record = await sendRecord((await since('alma.send', second))[0], retryId)
+    report.replies.retry = (await lastAssistant()).trim().slice(0, 200)
+    assert(report.replies.retry.includes('ORCA-SMOKE-OK-3'), `reply was ${JSON.stringify(report.replies.retry)}`)
+    return { threadId: retryId, firstAttempt: attempts[0].error, ...record }
+  })
+
+  await step('older history loads before the tail and is prepended', async () => {
+    await control('inject', { older: { threadId: retryId, cursor: 'smoke-cursor-1' } })
+    await page.click('#refresh')
+    await page.waitForSelector('#older', { state: 'visible', timeout: 15000 })
+    const id = await mark()
+    await page.click('#older')
+    await page.waitForFunction(() => document.querySelector('#messages')?.firstElementChild?.textContent?.includes('SMOKE-OLDER-PAGE'), null, { timeout: 15000 })
+    await page.waitForSelector('#older', { state: 'hidden' })
+    const loads = await since('alma.history', id)
+    assert(loads.length === 1 && loads[0].input.before === 'smoke-cursor-1', `older load ${JSON.stringify(loads.map(load => load.input))}`)
+    await control('inject', {})
+    const tails = (await state()).requests.filter(entry => entry.name === 'alma.history' && !entry.input.before && entry.input.threadId === mainId)
+    assert(tails.length > 0, 'no tail load seen')
+    return { olderInput: loads[0].input, tailLoads: tails.length }
+  })
+
+  await step('offline follow: composer locks when Alma is unreachable and recovers', async () => {
+    await page.fill('#draft', 'draft while offline')
+    await control('offline', { on: true })
+    await waitText('#connection', '连接中断', 20000)
+    await page.waitForFunction(() => document.querySelector('#send').disabled, null, { timeout: 10000 })
+    await shot('05-offline')
+    await control('offline', { on: false })
+    await waitOnline()
+    await page.waitForFunction(() => !document.querySelector('#send').disabled, null, { timeout: 15000 })
+    assert(await page.inputValue('#draft') === 'draft while offline', 'draft changed across the outage')
+    const connections = (await state()).posts.filter(post => post.event === 'alma.connection').map(post => post.payload.online)
+    assert(connections.join() === 'true,false,true', `connection posts ${connections.join()}`)
+    await page.fill('#draft', '')
+    await sleep(400)
+    return connections.join(' → ')
+  })
+
+  await step('stop interrupts a running generation', async () => {
+    await page.click('#new-chat')
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')
+    const id = await mark()
+    await send(prompts.stop)
+    await waitRunning()
+    await page.waitForFunction(() => (document.querySelector('article.message.assistant')?.innerText.length || 0) > 40, null, { timeout: 120000 })
+    await page.waitForSelector('#stop', { state: 'visible' })
+    await shot('06-running')
+    await page.click('#stop')
+    await waitIdle(90000)
+    const stop = (await since('alma.stop', id))[0]
+    assert(stop?.ok, `alma.stop failed: ${stop?.error}`)
+    const created = (await since('alma.thread.create', id))[0]
+    report.threads.stop = created.result.id
+    await sendRecord((await since('alma.send', id))[0], report.threads.stop)
+    const statuses = await since('alma.status', id)
+    const last = statuses.at(-1)?.result
+    await sleep(1500)
+    const after = (await since('alma.status', id)).at(-1)?.result
+    report.replies.stop = { lastStateBefore: last?.state, stateAfter: after?.state, busyAfter: after?.busy, replyLength: (await lastAssistant()).length }
+    assert(after && !after.busy, `thread still busy after stop: ${JSON.stringify(after)}`)
+    await shot('07-stopped')
+    return report.replies.stop
+  })
+
+  await step('hostile HTML in a message renders as text only', async () => {
+    await control('inject', { xss: mainId, xssText: hostile })
+    await page.locator('#threads .nav-item', { hasText: 'ORCA-SMOKE-OK-1' }).first().click()
+    await page.waitForFunction(() => document.querySelector('#messages')?.textContent?.includes('marquee'), null, { timeout: 15000 })
+    await sleep(300)
+    await writeFile(join(shotsDir, '08-messages.html'), await page.locator('#messages').innerHTML())
+    const found = await page.evaluate(() => {
+      const root = document.querySelector('#messages')
+      // The panel's markdown allowlist (safeTags in chat.mjs) plus the few tags its own message chrome uses.
+      const allowed = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL ARTICLE TIME BUTTON'.split(' '))
+      const allowedAttributes = new Set(['class', 'datetime', 'title', 'href', 'type'])
+      const stray = element => !allowed.has(element.tagName) || [...element.attributes].some(attribute => !allowedAttributes.has(attribute.name) && !/^(aria|data)-/.test(attribute.name))
+      return {
+        unexpected: [...root.querySelectorAll('*')].filter(stray).map(element => element.outerHTML.slice(0, 160)),
+        javascriptLinks: [...root.querySelectorAll('a')].filter(a => /^javascript:/i.test(a.getAttribute('href') || '')).length,
+        httpLinks: [...root.querySelectorAll('a')].filter(a => /^https?:/i.test(a.getAttribute('href') || '')).map(a => a.getAttribute('href')),
+        xss: window.__xss ?? null,
+        shown: { image: root.textContent.includes('［图片'), raw: root.textContent.includes('raw'), bold: root.querySelectorAll('strong').length, code: root.querySelectorAll('code').length }
+      }
+    })
+    assert(found.unexpected.length === 0, `elements or attributes outside the allowlist rendered: ${JSON.stringify(found.unexpected)}`)
+    assert(found.javascriptLinks === 0, `javascript: links rendered: ${found.javascriptLinks}`)
+    assert(found.xss === null, `script ran: ${found.xss}`)
+    assert(JSON.stringify(found.httpLinks) === '["https://example.com/ok"]', `links ${JSON.stringify(found.httpLinks)}`)
+    assert(found.shown.image && found.shown.raw && found.shown.bold === 1 && found.shown.code === 1, `text fallback ${JSON.stringify(found.shown)}`)
+    report.toolParts = await page.locator('article.message .part').count()
+    await shot('08-sanitized')
+    await control('inject', {})
+    return { ...found, toolParts: report.toolParts }
+  })
+
+  await step('reload restores project and unsent draft, record by record', async () => {
+    await page.click('#new-chat')
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')
+    await page.fill('#draft', 'unsent smoke draft')
+    await sleep(500)
+    const stored = (await dump()).map(([key, value]) => [key, value?.text?.length])
+    assert(stored.some(([key, length]) => key === `alma.chat.draft.v1:new:${report.projectId}` && length === 18), `stored ${JSON.stringify(stored)}`)
+    await page.reload()
+    await waitOnline()
+    await page.waitForFunction(() => document.querySelector('#draft')?.value === 'unsent smoke draft', null, { timeout: 15000 })
+    assert((await text('#project-name')).trim() === projectName, `project after reload ${(await text('#project-name'))}`)
+    await page.fill('#draft', '')
+    await sleep(500)
+    // A chosen model keeps its draft record on purpose; what must be gone is the unsent text.
+    const cleared = await dump()
+    const leftover = cleared.find(([key]) => key === `alma.chat.draft.v1:new:${report.projectId}`)
+    assert(!leftover?.[1]?.text, `cleared draft still stores text: ${JSON.stringify(leftover ?? null)}`)
+    await shot('09-restored')
+    return stored
+  })
+
+  await step('no request was refused for carrying undefined, and nothing unsafe was posted', async () => {
+    const final = await state()
+    report.refusals = final.refusals.length
+    report.nonJsonPosts = final.nonJsonPosts.length
+    assert(report.refusals === 0, `refused: ${JSON.stringify(final.refusals.map(entry => entry.error))}`)
+    assert(report.nonJsonPosts === 0, `non-JSON posts: ${JSON.stringify(final.nonJsonPosts)}`)
+    assert(report.pageErrors.length === 0, `page errors: ${JSON.stringify(report.pageErrors)}`)
+    return { requests: final.requests.length, posts: final.posts.length }
+  })
+
+  await step('no tool ran in the disposable project', async () => {
+    assert(report.toolParts === 0, `${report.toolParts} tool parts rendered`)
+    return 'none'
+  }, { soft: true })
+} catch (error) {
+  report.aborted = error.message
+  await shot('99-aborted').catch(() => {})
+} finally {
+  await browser.close().catch(() => {})
+  await smoke.close().catch(() => {})
+}
+
+console.log('\n' + JSON.stringify(report, null, 2))
+console.log(`\nDisposable project: ${report.projectName} (${report.projectDir}) id=${report.projectId}; threads ${JSON.stringify(report.threads)}`)
+process.exit(report.steps.some(item => !item.ok) || report.aborted ? 1 : 0)

@@ -1,0 +1,486 @@
+import { execFile } from 'node:child_process'
+import { mkdir } from 'node:fs/promises'
+import { homedir, platform } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaThread, AlmaWorkspace } from './protocol'
+
+const defaultBase = 'http://127.0.0.1:23001'
+const historySize = 35
+const socketTimeout = 4000
+
+// Orca's bridge and Alma's API carry JSON only: members holding `undefined` are dropped, never sent.
+function json<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(json) as T
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).map(([key, item]) => [key, json(item)])) as T
+  }
+  return value
+}
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+async function baseUrl(orca: OrcaWorkerApi): Promise<string> {
+  const base = String((await orca.settings.get('baseUrl')) || defaultBase).trim().replace(/\/+$/, '')
+  if (!/^https?:\/\/\S+$/.test(base)) throw new Error(`Alma API 地址无效：${base || '（空）'}`)
+  return base
+}
+
+class AlmaError extends Error {
+  readonly status: number
+  constructor(message: string, status = 0) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function api<T>(base: string, path: string, method = 'GET', body?: object): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(base + path, {
+      method,
+      signal: AbortSignal.timeout(8500),
+      ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(json(body)) })
+    })
+  } catch (error) {
+    const failure = error as { name?: string; cause?: { code?: string } }
+    if (failure?.cause?.code === 'ECONNREFUSED') throw new Error(`无法连接 Alma（${base}），请确认 Alma 正在运行`)
+    if (failure?.name === 'TimeoutError') throw new Error(`Alma 响应超时：${method} ${path}`)
+    throw new Error(`请求 Alma 失败：${errorText(error)}`)
+  }
+  const text = await response.text().catch(() => '')
+  let result: unknown = null
+  if (text) {
+    try { result = JSON.parse(text) } catch { result = null }
+  }
+  const detail = (candidate: unknown): string => {
+    if (!candidate || typeof candidate !== 'object') return ''
+    const { error, message } = candidate as { error?: unknown; message?: unknown }
+    return typeof error === 'string' ? error : typeof message === 'string' ? message : ''
+  }
+  if (!response.ok) throw new AlmaError(detail(result) || `Alma HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`, response.status)
+  if (result === null) throw new Error('Alma API 返回了无法读取的响应')
+  return result as T
+}
+
+const missing = (error: unknown) => error instanceof AlmaError && error.status === 404
+const conflict = (error: unknown) => error instanceof AlmaError && error.status === 409
+
+function required(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${name}不能为空`)
+  return value
+}
+
+function optional(value: unknown, name: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value !== 'string') throw new Error(`${name}必须是文本`)
+  return value
+}
+
+function threadPath(id: string): string {
+  return `/api/threads/${encodeURIComponent(id)}`
+}
+
+function mapWorkspace(w: any): AlmaWorkspace {
+  return { id: w.id, name: w.name || w.path || w.id, path: w.path || '', default: !!w.isDefault, extra: w.showInList === false || !!w.archivedAt }
+}
+
+function mapThread(t: any): AlmaThread {
+  return {
+    id: t.id,
+    title: t.title || '未命名会话',
+    workspaceId: t.workspaceId || null,
+    busy: !!t.isGenerating,
+    updatedAt: Date.parse(t.updatedAt || t.createdAt) || 0,
+    model: t.model || null,
+    favorite: !!t.isFavorited
+  }
+}
+
+function mapMessage(row: any): AlmaMessage | null {
+  const message = row.message || {}
+  const parts: AlmaMessage['parts'] = []
+  for (const part of message.parts ?? []) {
+    if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+      parts.push({ kind: 'text', text: part.text })
+    } else if (part.type === 'dynamic-tool' || part.type?.startsWith('tool-')) {
+      const text = part.toolName || part.name || (part.type === 'dynamic-tool' ? '工具' : part.type.slice(5))
+      parts.push({ kind: 'tool', text, ...(part.state && { state: String(part.state) }) })
+    } else if (['image', 'file', 'attachment'].includes(part.type)) {
+      parts.push({ kind: 'attachment', text: part.filename || part.name || (part.type === 'image' ? '图片' : '附件') })
+    }
+  }
+  for (const item of row.metadata?.endResources ?? []) {
+    parts.push({ kind: 'attachment', text: item.filename || item.name || item.title || '附件' })
+  }
+  return parts.length ? { id: row.id, role: message.role || 'system', parts, at: Date.parse(row.createdAt || row.timestamp) || 0 } : null
+}
+
+function mapMessages(rows: unknown): AlmaMessage[] {
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的消息列表无法读取')
+  return rows.map(mapMessage).filter((message): message is AlmaMessage => message !== null)
+}
+
+async function getWorkspaces(base: string): Promise<AlmaWorkspace[]> {
+  const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true&includeArchived=true')
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的项目列表无法读取')
+  return rows.map(mapWorkspace)
+}
+
+async function getCatalog(base: string): Promise<AlmaCatalog> {
+  const [workspaces, rows] = await Promise.all([
+    getWorkspaces(base),
+    api<unknown>(base, '/api/threads?fields=list&showExternal=true')
+  ])
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的会话列表无法读取')
+  return { workspaces, threads: rows.map(mapThread).sort((a, b) => b.updatedAt - a.updatedAt) }
+}
+
+async function getModels(base: string): Promise<AlmaModel[]> {
+  const result = await api<{ data?: unknown }>(base, '/api/models')
+  if (!Array.isArray(result?.data)) throw new Error('Alma 返回的模型列表无法读取')
+  return result.data
+    .filter(m => m.providerId && m.id && m.capabilities?.imageOutput !== true)
+    .map(m => ({ key: `${m.providerId}:${m.id}`, name: m.name || m.id, provider: m.providerName || m.providerId }))
+}
+
+async function getStatus(base: string, id: string): Promise<AlmaRun> {
+  const run = await api<AlmaRun>(base, threadPath(id) + '/run-status')
+  return { busy: !!run.busy, state: String(run.state || ''), ...(run.error && { error: String(run.error) }), ...(run.endedAt && { endedAt: run.endedAt }) }
+}
+
+// `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
+// so a project made here is indistinguishable from one made in a terminal.
+function projectPath(name: string, given?: string): string {
+  const expand = (value: string) => value.replace(/^~(?=$|\/)/, homedir())
+  if (given) {
+    const target = expand(given.trim())
+    return isAbsolute(target) ? target : join(homedir(), 'AlmaProjects', target)
+  }
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'project'
+  return join(homedir(), 'AlmaProjects', slug)
+}
+
+// Thread ids are Alma's own (`[A-Za-z0-9_-]`); nothing else may reach the opener.
+const threadIdPattern = /^[A-Za-z0-9_-]{1,128}$/
+
+// `alma://thread/<id>` opens a thread in the Alma desktop app; `alma thread switch` only re-points bot
+// channels. The frame never navigates to the protocol: the trusted worker opens it on the user's click,
+// with the URL as the single argument. Only macOS registers the scheme, so elsewhere it is refused.
+function openInAlma(id: string): Promise<void> {
+  if (platform() !== 'darwin') return Promise.reject(new Error('在 Alma 桌面应用中打开仅支持 macOS'))
+  if (!threadIdPattern.test(id)) return Promise.reject(new Error('会话 ID 无效'))
+  return new Promise((resolve, reject) => {
+    execFile('/usr/bin/open', [`alma://thread/${id}`], { timeout: 8000 }, error => {
+      if (error) reject(new Error(`无法在 Alma 中打开：${errorText(error)}`))
+      else resolve()
+    })
+  })
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  disposePrevious?.()
+  let socket: WebSocket | undefined
+  let providers: WebSocket | undefined
+  // Resolves once the current socket opened, failed or timed out, and records which; it never rejects,
+  // so a failure during a routine refresh (nobody waiting yet) cannot become an unhandled rejection.
+  let socketOpen: Promise<void> = new Promise<void>(() => {})
+  let socketError = ''
+  let socketBase = ''
+  let reconnects = 0
+  let stopped = false
+  let timer: ReturnType<typeof setInterval> | undefined
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let pendingRefresh: ReturnType<typeof setTimeout> | undefined
+  let pendingModels: ReturnType<typeof setTimeout> | undefined
+  let catalogRefresh: Promise<AlmaCatalog> | undefined
+  let catalogSignature = ''
+  let online = false
+  let statusText = ''
+  const tracked = new Set<string>()
+  const threadEvents = new Map<string, ReturnType<typeof setTimeout>>()
+
+  function setStatus(text: string, tone: 'neutral' | 'accent' | 'danger', tooltip: string) {
+    if (statusText === `${text}|${tooltip}`) return
+    statusText = `${text}|${tooltip}`
+    void orca.host.call('statusBar.update', { id: 'alma-status', text, tone, tooltip }).catch(() => {})
+  }
+
+  function threadChanged(threadId: string) {
+    if (threadEvents.has(threadId)) return
+    threadEvents.set(threadId, setTimeout(() => {
+      threadEvents.delete(threadId)
+      if (!stopped) orca.panels.post('alma.thread.changed', { threadId })
+    }, 220))
+  }
+
+  function scheduleRefresh() {
+    if (stopped || pendingRefresh) return
+    pendingRefresh = setTimeout(() => {
+      pendingRefresh = undefined
+      void refreshCatalog().catch(() => {})
+    }, 280)
+  }
+
+  function connectThreadEvents(base: string) {
+    if (socketBase !== base) {
+      socket?.close()
+      providers?.close()
+      socket = providers = undefined
+      socketBase = base
+      reconnects = 0
+    }
+    const root = base.replace(/^http/, 'ws')
+    if (!socket || socket.readyState > WebSocket.OPEN) {
+      const current = new WebSocket(root + '/ws/threads')
+      socket = current
+      socketError = ''
+      socketOpen = new Promise<void>(resolve => {
+        let settled = false
+        const settle = (error: string) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          socketError = error
+          resolve()
+        }
+        const timer = setTimeout(() => settle('Alma 实时连接超时'), socketTimeout)
+        current.addEventListener('open', () => settle(''), { once: true })
+        current.addEventListener('error', () => settle('Alma 实时连接未建立'), { once: true })
+        current.addEventListener('close', () => settle('Alma 实时连接已断开'), { once: true })
+      })
+      current.addEventListener('message', event => {
+        try {
+          const { type, data } = JSON.parse(String(event.data))
+          if (typeof type !== 'string') return
+          const id = typeof data?.threadId === 'string' ? data.threadId : typeof data?.id === 'string' && /^thread_/.test(type) ? data.id : null
+          if (id && /^(message_|generation_|thread_(generating|updated|workspace_set|deleted)$)/.test(type)) threadChanged(id)
+          if (/^(thread_|workspace_|generation_(completed|stopped|error)$|title_generated)/.test(type)) scheduleRefresh()
+          if (type === 'generation_completed' && id && tracked.delete(id)) void notifyDone(id, socketBase)
+          if ((type === 'generation_stopped' || type === 'generation_error') && id) tracked.delete(id)
+        } catch { /* A malformed event does not interrupt HTTP refresh. */ }
+      })
+      current.addEventListener('close', () => {
+        // Alma restarting drops the socket: come back with backoff, and on the next poll.
+        if (stopped || socket !== current) return
+        reconnects = Math.min(reconnects + 1, 4)
+        clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(() => { if (!stopped && socket === current) connectThreadEvents(socketBase) }, Math.min(15000, 1000 * 2 ** reconnects))
+      })
+    }
+    if (!providers || providers.readyState > WebSocket.OPEN) {
+      providers = new WebSocket(root + '/ws/providers')
+      providers.addEventListener('message', () => {
+        if (pendingModels || stopped) return
+        pendingModels = setTimeout(() => {
+          pendingModels = undefined
+          if (!stopped) orca.panels.post('alma.model.changed', {})
+        }, 800)
+      })
+    }
+  }
+
+  async function openSocket(base: string): Promise<WebSocket> {
+    connectThreadEvents(base)
+    if (socket?.readyState !== WebSocket.OPEN) await socketOpen
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      socket?.close()
+      throw new Error(`${socketError || 'Alma 实时连接已断开'}，请稍后重试`)
+    }
+    return socket
+  }
+
+  async function notifyDone(id: string, base: string) {
+    try {
+      if ((await orca.settings.get('notifyOnDone')) === false) return
+      const data = await api<unknown>(base, `/api/threads?ids=${encodeURIComponent(id)}`)
+      const thread = Array.isArray(data) ? data[0] : null
+      await orca.host.call('notifications.show', { title: 'Alma 会话完成', body: String(thread?.title || '会话').slice(0, 180) })
+    } catch { /* Notifications do not affect turn state. */ }
+  }
+
+  function refreshCatalog(): Promise<AlmaCatalog> {
+    if (catalogRefresh) return catalogRefresh
+    catalogRefresh = (async () => {
+      const base = await baseUrl(orca)
+      const data = await getCatalog(base)
+      if (stopped) return data
+      if (!online) orca.panels.post('alma.connection', { online: true })
+      online = true
+      connectThreadEvents(base)
+      const running = new Set(data.threads.filter(t => t.busy).map(t => t.id))
+      for (const id of tracked) {
+        if (running.has(id)) continue
+        const run = await getStatus(base, id).catch(() => null)
+        if (run?.busy) running.add(id)
+        else if (run && tracked.delete(id) && run.state === 'done') void notifyDone(id, base)
+        else if (run && run.state === 'error') tracked.delete(id)
+      }
+      const signature = JSON.stringify(data)
+      if (signature !== catalogSignature) {
+        catalogSignature = signature
+        orca.panels.post('alma.catalog.changed', data)
+      }
+      const count = running.size
+      setStatus(count ? `Alma · ${count}` : 'Alma', count ? 'accent' : 'neutral', count ? `${count} 个 Alma 会话运行中` : 'Alma Console')
+      return data
+    })().catch(error => {
+      if (!stopped) {
+        const message = errorText(error).slice(0, 160)
+        if (online || !statusText) orca.panels.post('alma.connection', { online: false, error: message })
+        online = false
+        setStatus('Alma · 离线', 'danger', message)
+      }
+      throw error
+    }).finally(() => { catalogRefresh = undefined })
+    return catalogRefresh
+  }
+
+  orca.panels.handle('alma.catalog', refreshCatalog)
+  orca.panels.handle('alma.models', async () => getModels(await baseUrl(orca)))
+  orca.panels.handle('alma.history', async ({ threadId, before }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const cursor = optional(before, '游标')
+    const query = cursor ? `before=${encodeURIComponent(cursor)}&limit=${historySize}` : `tail=${historySize}`
+    const data = await api<{ messages?: unknown; messagesOffset?: number }>(base, `${threadPath(id)}?${query}`).catch((error: unknown) => {
+      // A stable message: the panel leaves a thread Alma no longer has instead of retrying it.
+      throw missing(error) ? new Error('会话不存在或已被删除') : error
+    })
+    const rows = Array.isArray(data.messages) ? data.messages : []
+    return {
+      thread: mapThread(data),
+      messages: mapMessages(rows),
+      before: typeof data.messagesOffset === 'number' && data.messagesOffset > 0 && rows[0] ? String(rows[0].id) : null
+    }
+  })
+  orca.panels.handle('alma.status', async ({ threadId }) => getStatus(await baseUrl(orca), required(threadId, '会话 ')))
+  orca.panels.handle('alma.thread.create', async ({ title, workspaceId, model }) => {
+    const base = await baseUrl(orca)
+    const name = required(title, '标题')
+    const scope = optional(workspaceId, '项目')
+    const pick = optional(model, '模型')
+    if (scope) {
+      // Alma silently starts a chat outside a workspace it no longer knows: refuse before creating anything.
+      const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(scope)}`).catch(() => {
+        throw new Error('项目不存在或已被删除，请刷新项目列表后重试')
+      })
+      if (!workspace?.id) throw new Error('项目不存在或已被删除，请刷新项目列表后重试')
+    }
+    const created = await api<any>(base, '/api/threads', 'POST', { title: name, ...(scope && { workspaceId: scope }), ...(pick && { model: pick }) })
+    let thread = mapThread(created)
+    if (scope && thread.workspaceId !== scope) {
+      // Should not happen after the check above; move it rather than leave a stray chat behind.
+      const moved = await api<any>(base, threadPath(thread.id), 'PUT', { workspaceId: scope }).catch(() => null)
+      if (moved) thread = mapThread(moved)
+      else throw new Error(`Alma 已创建会话，但未能放入所选项目（${thread.id}）。请刷新项目后移动它。`)
+    }
+    scheduleRefresh()
+    return thread
+  })
+  orca.panels.handle('alma.send', async ({ threadId, prompt, model }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const message = required(prompt, '消息')
+    const pick = optional(model, '模型')
+    // Alma answers 202 { ok, model } for a new turn, 200 { ok, steered } when folded into a running one,
+    // and `model` is what it will really use: a project may restrict models and make it fall back.
+    const result = await api<{ ok?: boolean; model?: string; steered?: boolean }>(base, threadPath(id) + '/send', 'POST', {
+      text: message, ...(pick && { model: pick })
+    })
+    if (!result?.ok) throw new Error('Alma 未确认接收消息')
+    tracked.add(id)
+    threadChanged(id)
+    scheduleRefresh()
+    return { model: typeof result.model === 'string' && result.model ? result.model : null, steered: result.steered === true }
+  })
+  orca.panels.handle('alma.stop', async ({ threadId }) => {
+    const id = required(threadId, '会话 ')
+    const base = await baseUrl(orca)
+    const current = await openSocket(base)
+    current.send(JSON.stringify({ type: 'stop_generation', data: { threadId: id } }))
+    threadChanged(id)
+    scheduleRefresh()
+    return { accepted: true }
+  })
+  orca.panels.handle('alma.thread.update', async ({ threadId, title, workspaceId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const name = optional(title, '标题')
+    const scope = optional(workspaceId, '项目')
+    if (!name && !scope) throw new Error('没有要保存的更改')
+    const data = mapThread(await api(base, threadPath(id), 'PUT', { ...(name && { title: name }), ...(scope && { workspaceId: scope }) }))
+    scheduleRefresh()
+    return data
+  })
+  orca.panels.handle('alma.thread.open', async ({ threadId }) => {
+    await openInAlma(required(threadId, '会话 '))
+    return { opened: true }
+  })
+  orca.panels.handle('alma.project.create', async ({ name, path }) => {
+    const base = await baseUrl(orca)
+    const title = required(name, '项目名').trim()
+    const given = optional(path, '项目路径')
+    let dir = projectPath(title, given)
+    await mkdir(dir, { recursive: true })
+    let created: Promise<unknown> = api(base, '/api/workspaces', 'POST', { name: title, path: dir })
+    if (!given) {
+      // The default folder is taken by an earlier project of the same name: take the next free one.
+      created = created.catch(async (error: unknown) => {
+        if (!conflict(error)) throw error
+        for (let attempt = 2; attempt <= 9; attempt++) {
+          dir = `${projectPath(title)}-${attempt}`
+          try {
+            await mkdir(dir, { recursive: true })
+            return await api(base, '/api/workspaces', 'POST', { name: title, path: dir })
+          } catch (retryError) {
+            if (!conflict(retryError) || attempt === 9) throw retryError
+          }
+        }
+        throw error
+      })
+    }
+    const workspace = mapWorkspace(await created)
+    scheduleRefresh()
+    return workspace
+  })
+
+  orca.commands.register('alma.refresh', async () => {
+    catalogSignature = ''
+    await refreshCatalog()
+    orca.panels.post('alma.model.changed', {})
+    return 'Alma 已刷新'
+  })
+  orca.commands.register('alma.summary', async () => {
+    const { threads } = await refreshCatalog()
+    const running = threads.filter(t => t.busy)
+    const body = running.length ? running.map(t => `• ${t.title}`).join('\n').slice(0, 500) : '当前没有运行中的 Alma 会话'
+    await orca.host.call('notifications.show', { title: `Alma · ${running.length} 运行中`, body })
+    return body
+  })
+
+  void (async () => {
+    const seconds = Math.min(60, Math.max(1, Number(await orca.settings.get('pollSeconds')) || 3))
+    if (stopped) return
+    timer = setInterval(() => void refreshCatalog().catch(() => {}), seconds * 1000)
+    await refreshCatalog()
+  })().catch(() => {})
+  disposePrevious = () => {
+    stopped = true
+    clearInterval(timer)
+    clearTimeout(reconnectTimer)
+    clearTimeout(pendingRefresh)
+    clearTimeout(pendingModels)
+    for (const pending of threadEvents.values()) clearTimeout(pending)
+    threadEvents.clear()
+    socket?.close()
+    providers?.close()
+  }
+}
+
+let disposePrevious: (() => void) | undefined
+
+export function deactivate(): void {
+  disposePrevious?.()
+  disposePrevious = undefined
+}

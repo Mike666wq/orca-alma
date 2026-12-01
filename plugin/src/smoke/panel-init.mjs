@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+// Regression for the HTML sidebar's dead composer.
+//
+// Orca's isolated-frame host wraps every plugin document with the frame shell and derives the frame
+// surface from the document's entry path (`je()` in the packaged main chunk): a path listed under
+// `contributes.customEditors` is served as `surface: 'editor'`. Because the panel and the custom
+// editor share `src/chat.html`, the sidebar frame is handed the editor document facade too, and
+// `orca.document.get()` there never settles (no editor document is ever delivered to a panel).
+//
+// `initialize()` must therefore never let that call gate the composer. This serves the real
+// `chat.html`/`chat.mjs` with a `window.orca` shim in that exact shape: settings and storage answer,
+// the worker does not, and the document facade hanging. After one pushed catalog event (the way a
+// panel learns it is online) the composer must come alive and a typed draft must reach plugin
+// storage. The same page without the document facade is the control. No Alma is contacted.
+//
+// Run from the plugin directory:
+//   node src/smoke/panel-init.mjs
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const deps = process.env.ALMA_SMOKE_DEPS || '/tmp/alma-orca-ui-deps/node_modules'
+const chrome = process.env.ALMA_SMOKE_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const srcDir = fileURLToPath(new URL('..', import.meta.url))
+const require = createRequire(import.meta.url)
+const { chromium } = require(join(deps, 'playwright'))
+
+const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }
+const assets = new Map([
+  ['/chat.css', 'chat.css'],
+  ['/chat.mjs', 'chat.mjs'],
+  ['/json.mjs', 'json.mjs'],
+  ['/vendor/marked.esm.js', 'vendor/marked.esm.js']
+])
+
+// The panel-side shape of `window.orca`: no worker to answer and live settings/storage. `mode` picks
+// the document facade: `panel` is the sidebar's real shape (the editor facade whose document never
+// arrives), `editor` resolves as in a custom editor, `none` has no facade at all (control).
+const shim = mode => `(() => {
+  const listeners = new Map()
+  const storage = new Map()
+  const calls = []
+  const never = () => new Promise(() => {})
+  window.__smoke = {
+    calls, storage,
+    pushCatalog: () => { for (const fn of listeners.get('alma.catalog.changed') || []) fn({ threads: [], workspaces: [] }) },
+    hadSettings: () => calls.some(([kind]) => kind === 'settings'),
+    askedForDocument: () => calls.some(([kind]) => kind === 'document')
+  }
+  window.orca = {
+    api: { major: 1, minor: 6 }, locale: 'zh-CN', on: () => ({ dispose() {} }),
+    plugin: {
+      request: never,
+      on: (name, listener) => {
+        if (!listeners.has(name)) listeners.set(name, new Set())
+        listeners.get(name).add(listener)
+        return { dispose() { listeners.get(name)?.delete(listener) } }
+      }
+    },
+    storage: {
+      get: async key => { calls.push(['get', key]); return storage.has(key) ? storage.get(key) : null },
+      set: async (key, value) => { calls.push(['set', key, value]); storage.set(key, value) },
+      delete: async key => { calls.push(['delete', key]); storage.delete(key) },
+      keys: async () => { calls.push(['keys']); return [...storage.keys()] },
+      onDidChange: () => ({ dispose() {} })
+    },
+    settings: { get: async () => { calls.push(['settings']); return {} } },
+    shell: { openExternal: async () => ({ opened: true }) },
+    ${mode === 'none' ? '' : `document: {
+      get: () => { calls.push(['document']); ${mode === 'editor'
+        ? `return Promise.resolve({ version: 1, readOnly: false, content: { kind: 'text', text: '' } })`
+        : 'return never()'} },
+      onDidChange: () => ({ dispose() {} }),
+      applyEdit: never,
+      session: () => { throw new Error('not an editor') }
+    }`}
+  }
+})()`
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url, 'http://127.0.0.1')
+  try {
+    if (url.pathname === '/' || url.pathname === '/chat.html') {
+      const mode = ['panel', 'editor', 'none'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
+      // The real panel is served with the frame shell in <head>; the shim plays that role here.
+      const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
+      response.writeHead(200, { 'content-type': mime['.html'] })
+      response.end(body)
+      return
+    }
+    const file = assets.get(url.pathname)
+    if (!file) { response.writeHead(404); response.end(); return }
+    const body = await readFile(join(srcDir, file))
+    response.writeHead(200, { 'content-type': mime[file.slice(file.lastIndexOf('.'))] || 'application/octet-stream' })
+    response.end(body)
+  } catch (error) {
+    response.writeHead(500, { 'content-type': 'text/plain' })
+    response.end(String(error))
+  }
+})
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+const origin = `http://127.0.0.1:${server.address().port}`
+
+const browser = await chromium.launch({ executablePath: chrome, headless: true })
+let failed = false
+const labels = {
+  panel: 'editor document facade that never settles (sidebar)',
+  editor: 'editor document facade that resolves (custom editor)',
+  none: 'no document facade (control)'
+}
+async function check(mode) {
+  const label = labels[mode]
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=${mode}`, { waitUntil: 'load' })
+    // A panel learns it is online from a pushed catalog; that render is what disables the composer
+    // when initialization never finished.
+    const disabled = await page.evaluate(() => { window.__smoke.pushCatalog(); return document.querySelector('#choose-model').disabled })
+    if (disabled) {
+      failed = true
+      console.error(`FAIL  ${label}: choose-model disabled after a catalog push`)
+      return
+    }
+    console.log(`ok    ${label}: composer initialized`)
+    const settings = await page.evaluate(() => window.__smoke.hadSettings())
+    if (!settings) {
+      failed = true
+      console.error(`FAIL  ${label}: initialize never read settings`)
+      return
+    }
+    if (mode !== 'none') {
+      const asked = await page.evaluate(() => window.__smoke.askedForDocument())
+      if (!asked) {
+        failed = true
+        console.error(`FAIL  ${label}: the editor subscription signal was never sent`)
+        return
+      }
+    }
+    await page.fill('#draft', 'smoke draft')
+    const saved = await page.waitForFunction(() => (window.__smoke?.calls || []).some(([kind, key, value]) =>
+      kind === 'set' && typeof key === 'string' && value && value.text === 'smoke draft'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!saved) {
+      failed = true
+      console.error(`FAIL  ${label}: the draft never reached plugin storage`)
+    } else {
+      console.log(`ok    ${label}: typed draft persisted to plugin storage`)
+    }
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+try {
+  await check('panel')
+  await check('editor')
+  await check('none')
+} finally {
+  await browser.close()
+  await new Promise(resolve => server.close(resolve))
+}
+process.exit(failed ? 1 : 0)
