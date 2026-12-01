@@ -18,9 +18,8 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.3.3 in this source tree; 0.3.2 is what is installed on the development Mac with
-Orca 1.4.284.** See [Status and roadmap](#status-and-roadmap) for the desktop verification
-record.
+**Status: 0.4.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
 
@@ -36,7 +35,7 @@ contain Alma; it only talks to it.
 | Custom editor **Alma 会话工作台** (`.alma-chat`) | Editor tab; view toggle beside *Source* | The full chat Workbench. [How to open it](#editor-workbench). |
 | New-file kind **Alma 会话工作台** | Tab-bar **+** menu and the Command Palette | Creates an untitled `.alma-chat` file in the active workspace, which opens in the editor above. |
 | Panel **Alma** (bot icon) | Right sidebar activity bar | The same UI as a sidebar panel: the [fallback](#right-panel-fallback) when you don't want an editor tab. |
-| Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 离线` when Alma cannot be reached. |
+| Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 离线` when Alma cannot be reached. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -170,6 +169,34 @@ the id as the single argument; only macOS registers the scheme, so elsewhere the
 with a message). **■ 停止** stops the running turn; it needs the live WebSocket and is
 disabled while offline.
 
+### Tool approvals
+
+Alma asks before it runs a shell command its analyzer flags, before an ACP provider's tool
+call, and before programmatic tool calling (`run_script`) — unless `security.autoApproveToolRequests`
+is on in Alma, the thread is a subagent, cron or channel thread, or an *always allow* grant
+already covers the command. When a request is waiting, the Workbench draws a card above the
+composer with Alma's own title and message (command, risk level, what it may modify) and three
+buttons:
+
+- **允许一次 / Allow** (`allow_once`) — this call only.
+- **始终允许** (`allow_always`) — also persists Alma's grant for that thread and command, so the
+  same call stops asking. This is the same grant Alma's desktop dialog writes.
+- **拒绝 / Deny** (`deny`) — the tool call fails with `Command denied by user.` and the turn
+  continues.
+
+A request from another thread is still listed, with its thread title as a button that switches
+to it. The status bar shows `Alma · 待批准 N` while anything waits, and the decision is posted
+back through Alma's own channel (`POST /api/handoff/tool-approvals`), so the request settles
+everywhere: answering in the Workbench closes Alma's desktop dialog, and the other way round.
+The worker follows `/ws/handoff/tool-approvals` for live requests and fetches the pending list
+when it connects, so requests raised while the panel was closed appear too. Requests time out
+in Alma after 12 minutes and are denied automatically; a card whose request is already settled
+says so and disappears. With `notifyOnApproval` on, a desktop notification named **Alma 等待批准**
+fires for each new request.
+
+The card is a decision surface, not a policy editor: Alma still decides *whether* to ask, and
+its settings and grants remain the source of truth.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -180,8 +207,10 @@ it up from a terminal: `orca plugin open <plugin-key> --panel alma`.
 ### Status bar and notifications
 
 The status bar item is updated by the worker every `pollSeconds` and shows `Alma · N` while
-N sessions run. With `notifyOnDone` on, a desktop notification named **Alma 会话完成** fires
-once for each session you started or waited on from this plugin when it finishes.
+N sessions run, or `Alma · 待批准 N` while N tool requests wait for a decision. With
+`notifyOnDone` on, a desktop notification named **Alma 会话完成** fires once for each session
+you started or waited on from this plugin when it finishes. With `notifyOnApproval` on,
+**Alma 等待批准** fires once for each new tool approval.
 
 ## Settings
 
@@ -194,6 +223,7 @@ Settings → Plugins → Alma Console. All are optional.
 | `defaultProject` | *(empty)* | Project selected when the panel opens. |
 | `defaultModel` | *(empty)* | Model preselected for new chats; existing chats keep their own model. |
 | `notifyOnDone` | `true` | Desktop notification when a tracked session completes. |
+| `notifyOnApproval` | `true` | Desktop notification when a tool request waits for approval. |
 
 The plugin's own storage (`storage:own`) holds only view state and unsent drafts, under
 separate keys so that the sidebar and an editor tab cannot overwrite each other: the selected
@@ -217,17 +247,20 @@ src/chat.html + src/chat.mjs        (sandboxed frame: panel or editor; no networ
         ▼
 src/worker.ts                       (trusted-worker: separate Node process on the Orca host)
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
+        │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
         │                                       stream into the transcript; stop_generation stops a turn)
+        │       /ws/handoff/tool-approvals    (tool requests waiting for allow/deny)
         ▼
 Alma                                (runs the model, its tools and its permissions itself)
 ```
 
 The UI never talks to Alma. It asks its own worker through `plugin.request`, and the worker
 calls Alma's local API with `fetch` and a `WebSocket`. Here **Alma executes**: it owns the
-model, the tools, the session state and any permission prompts. The plugin only displays and
-submits. This path needs nothing but Orca and a running Alma.
+model, the tools and the session state. The plugin displays the transcript and surfaces
+Alma's own approval requests, then submits the user's decision back to Alma, which remains
+the authority on whether a tool may run. This path needs nothing but Orca and a running Alma.
 
 ### Orca bot tool delegation — the optional MCP bridge
 
@@ -363,6 +396,29 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
+### 0.4.0 — tool approvals in the Workbench
+
+- A tool that Alma holds for approval now appears above the composer with Alma's own title,
+  message and risk type, and **拒绝 / 始终允许 / 允许一次** buttons. Decisions are posted to
+  Alma's approval channel (`POST /api/handoff/tool-approvals`), the same one its desktop
+  dialog and remote clients use, so a request settles everywhere.
+- The worker follows `/ws/handoff/tool-approvals` (`show` / `resolved`), fetches the pending
+  list on connect, and reports the wait in the status bar as `Alma · 待批准 N`; the new
+  `notifyOnApproval` setting (default on) adds a **Alma 等待批准** notification.
+- Alma writes a request's `message` verbatim into its JSON, and a message with a newline is
+  therefore invalid JSON. The worker repairs control characters inside strings before parsing,
+  so one pending request cannot hide the whole list.
+- Verified 2026-12-02: TypeScript reported zero errors; 30 plugin tests passed (four new:
+  request mapping with an unusable id, the raw-newline repair, socket `show`/`resolved` with
+  the status count and notification, and the respond/409 path); `orca plugin check` was clean;
+  all seven startup checks passed (the new one draws a pending request and posts a deny); and
+  the live browser smoke run passed all 14 checks. On the desktop, the installed 0.4.0 drew
+  the card for a real `touch /tmp/alma-orca-approval-1`: **Deny** left the tool failed with
+  `Command denied by user.` and no file; a second request for `...-approval-2` was **Allowed**,
+  the command ran with exit code 0, the file appeared, and the card cleared. The status bar
+  read `Alma · 待批准 1` while the request waited. Adding the setting made Orca ask for a new
+  approval on update (same source, one new settings key).
+
 ### 0.3.3 — streamed replies
 
 - Assistant replies now render incrementally while Alma generates. The worker forwards the
@@ -477,8 +533,6 @@ and is not migrated into 0.3.
 
 - Rich attachments in messages (images and files beyond today's name-only chips).
 - Branching and regeneration of a turn.
-- Permission prompts surfaced in the Workbench (today a turn that waits for approval in
-  Alma shows only as busy).
 - Alma-native agents and project settings (managed agent profiles, project card and run
   configuration) from the plugin.
 - Orca bot delegation. Driving Alma *through* an Orca bot as the plugin's backend is **not
@@ -523,9 +577,11 @@ What stays off GitHub and why:
 output; the classic Alma portrait used for local builds belongs to Alma and is **not**
 included in this repository — builds on other machines render the letter mark.
 
-## Publishing checklist (first release)
+## Publishing checklist
 
-Remaining steps beyond this push: tag `v0.3.3`; add the `orca-plugin` topic; optionally add
-`license`, `repository`, `homepage` and `author` to the manifest before a catalog listing;
-and print the catalog entry with `orca plugin release-entry plugin --json`. Screenshots for
-the plugin page are optional manifest fields; by policy none are kept in this repository.
+Released so far: `v0.3.2` and `v0.3.3`. For a new version: run the verification table above,
+bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
+and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
+optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
+catalog entry with `orca plugin release-entry plugin --json`. Screenshots for the plugin page
+are optional manifest fields; by policy none are kept in this repository.

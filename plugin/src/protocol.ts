@@ -39,6 +39,30 @@ export type AlmaSend = { model: string | null; steered: boolean }
 export type AlmaStreamDelta = { threadId: string; messageId: string; seq: number; partIndex: number; text: string }
 export type AlmaStreamAdded = { threadId: string; message: AlmaMessage }
 
+// One tool waiting for the user: Alma's `/api/handoff/tool-approvals` request, narrowed to what the
+// panel draws. `tool` is the best one-line label Alma offers (a tool name, a command, or the source).
+export type AlmaApproval = {
+  requestId: string
+  threadId: string | null
+  source: string
+  title: string
+  message: string
+  confirmLabel: string
+  cancelLabel: string
+  type: 'warning' | 'danger'
+  tool: string
+}
+
+export type AlmaApprovalAction = 'allow_once' | 'allow_always' | 'deny' | 'deny_with_reason'
+
+// What Alma broadcasts once a request is settled — in this panel, in Alma's own window, or by timeout.
+export type AlmaApprovalDecision = {
+  requestId: string
+  approved: boolean
+  action: string
+  reason?: string
+}
+
 export type AlmaRequests = {
   'alma.catalog': { input: Record<string, never>; output: AlmaCatalog }
   'alma.models': { input: Record<string, never>; output: AlmaModel[] }
@@ -50,6 +74,11 @@ export type AlmaRequests = {
   'alma.thread.update': { input: { threadId: string; title?: string; workspaceId?: string }; output: AlmaThread }
   'alma.thread.open': { input: { threadId: string }; output: { opened: boolean } }
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
+  'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
+  'alma.approval.respond': {
+    input: { requestId: string; action: AlmaApprovalAction; reason?: string }
+    output: { ok: boolean }
+  }
 }
 
 export type AlmaEvents = {
@@ -59,6 +88,9 @@ export type AlmaEvents = {
   'alma.model.changed': Record<string, never>
   'alma.stream.added': AlmaStreamAdded
   'alma.stream.delta': AlmaStreamDelta
+  'alma.approval.show': AlmaApproval
+  'alma.approval.resolved': AlmaApprovalDecision
+  'alma.approval.list': AlmaApproval[]
 }
 
 declare module 'orca' {

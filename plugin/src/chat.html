@@ -53,6 +53,7 @@
       <button type="button" id="latest" class="latest" hidden>↓ 跳到最新消息</button>
       <footer class="composer-region">
         <form id="composer" aria-label="发送消息">
+          <div id="approvals" class="approvals" role="region" aria-label="等待批准" aria-live="polite" hidden></div>
           <div id="feedback" class="feedback" role="status" hidden></div>
           <div class="composer">
             <textarea id="draft" aria-label="消息" rows="2" maxlength="100000" placeholder="给 Alma 发消息…"></textarea>

@@ -48,12 +48,20 @@ const shim = mode => `(() => {
     calls, storage,
     pushCatalog: () => { for (const fn of listeners.get('alma.catalog.changed') || []) fn({ threads: [], workspaces: [] }) },
     hadSettings: () => calls.some(([kind]) => kind === 'settings'),
-    askedForDocument: () => calls.some(([kind]) => kind === 'document')
+    askedForDocument: () => calls.some(([kind]) => kind === 'document'),
+    requests: () => calls.filter(([kind]) => kind === 'request').map(([, name, input]) => [name, input])
   }
   window.orca = {
     api: { major: 1, minor: 6 }, locale: 'zh-CN', on: () => ({ dispose() {} }),
     plugin: {
-      request: never,
+      // Only the approval calls answer; everything else (the catalog, models, history) hangs, which
+      // keeps the test independent of the worker and of Alma.
+      request: async (name, input) => {
+        calls.push(['request', name, input])
+        if (name === 'alma.approvals') return [{ requestId: 'tool-approval-smoke-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' }]
+        if (name === 'alma.approval.respond') return { ok: true }
+        return never()
+      },
       on: (name, listener) => {
         if (!listeners.has(name)) listeners.set(name, new Set())
         listeners.get(name).add(listener)
@@ -160,10 +168,58 @@ async function check(mode) {
     await page.close()
   }
 }
+// A pending tool approval is fetched at startup and drawn above the composer; the deny button must
+// post exactly one decision and remove the settled card.
+async function checkApprovals() {
+  const label = 'tool approvals'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`, { waitUntil: 'load' })
+    const shown = await page.waitForSelector('.approval', { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) {
+      failed = true
+      console.error(`FAIL  ${label}: a pending request did not render`)
+      return
+    }
+    const title = await page.textContent('.approval-title')
+    if (title !== 'Allow Bash Command?') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected title ${JSON.stringify(title)}`)
+      return
+    }
+    await page.click('.approval-deny')
+    const posted = await page.waitForFunction(() => (window.__smoke.requests() || [])
+      .some(([name, input]) => name === 'alma.approval.respond' && input?.action === 'deny'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!posted) {
+      failed = true
+      console.error(`FAIL  ${label}: deny was not posted to the worker`)
+      return
+    }
+    const gone = await page.waitForFunction(() => !document.querySelector('.approval'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!gone) {
+      failed = true
+      console.error(`FAIL  ${label}: the settled card stayed on screen`)
+      return
+    }
+    console.log(`ok    ${label}: a pending request renders and deny posts one decision`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
   await check('none')
+  await checkApprovals()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

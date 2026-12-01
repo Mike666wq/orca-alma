@@ -22,7 +22,8 @@ const state = {
   project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
-  historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null
+  historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
+  approvals: new Map(), approvalBusy: ''
 }
 
 // Every bridge call carries pure JSON: an `undefined` member would have the whole request refused.
@@ -331,6 +332,84 @@ function renderComposer() {
   feedback.dataset.tone = state.feedbackError || (!state.feedback && runError) ? 'error' : 'info'
 }
 
+// Approvals: Alma's own tool-approval channel, drawn above the composer. A request may belong to a
+// thread this frame is not showing; it is still listed, with a way to switch to it.
+function applyApprovalList(list) {
+  state.approvals = new Map((Array.isArray(list) ? list : [])
+    .filter(item => item && typeof item.requestId === 'string')
+    .map(item => [item.requestId, item]))
+  renderApprovals()
+}
+
+async function refreshApprovals() {
+  try {
+    applyApprovalList(await call('alma.approvals'))
+  } catch { /* Alma without the approval endpoint shows none; the rest of the panel still works. */ }
+}
+
+function approvalThread(approval) {
+  if (!approval.threadId) return null
+  if (state.current?.id === approval.threadId) return state.current
+  return state.catalog.threads.find(item => item.id === approval.threadId) || null
+}
+
+function renderApprovals() {
+  const container = $('approvals')
+  const list = [...state.approvals.values()]
+  if (!list.length) {
+    container.hidden = true
+    container.replaceChildren()
+    return
+  }
+  // The thread on screen first: its request is the one a send is waiting on.
+  list.sort((a, b) => Number(b.threadId === state.selected) - Number(a.threadId === state.selected))
+  container.hidden = false
+  container.replaceChildren(...list.map(approvalCard))
+}
+
+function approvalCard(approval) {
+  const card = make('div', '', `approval${approval.type === 'danger' ? ' danger' : ''}`)
+  const head = make('div', '', 'approval-head')
+  head.append(make('span', approval.type === 'danger' ? '高风险' : '需要批准', 'approval-badge'))
+  head.append(make('strong', approval.title, 'approval-title'))
+  if (approval.threadId && approval.threadId !== state.selected) {
+    const thread = approvalThread(approval)
+    const jump = button(thread?.title || '其他会话', 'approval-thread', () => { if (thread) chooseThread(thread) })
+    jump.title = '切换到等待批准的会话'
+    head.append(jump)
+  }
+  card.append(head)
+  if (approval.message) card.append(make('pre', approval.message, 'approval-message'))
+  const busy = state.approvalBusy === approval.requestId
+  const actions = make('div', '', 'approval-actions')
+  const deny = button(approval.cancelLabel || '拒绝', 'approval-deny', () => void respondApproval(approval, 'deny'))
+  const always = button('始终允许', 'approval-always', () => void respondApproval(approval, 'allow_always'))
+  const allow = button(approval.confirmLabel || '允许', 'send', () => void respondApproval(approval, 'allow_once'))
+  for (const item of [deny, always, allow]) item.disabled = busy
+  actions.append(deny, always, allow)
+  card.append(actions)
+  return card
+}
+
+async function respondApproval(approval, action) {
+  if (state.approvalBusy) return
+  state.approvalBusy = approval.requestId
+  renderApprovals()
+  try {
+    await call('alma.approval.respond', { requestId: approval.requestId, action })
+    state.approvals.delete(approval.requestId)
+    const done = action === 'deny' ? '已拒绝' : action === 'allow_always' ? '已始终允许' : '已允许'
+    showFeedback(`${done}：${approval.title}`)
+  } catch (error) {
+    showFeedback(errorText(error), true)
+    // Settled elsewhere (another window, or Alma's timeout): drop the stale card rather than retry it.
+    if (/已处理|已过期/.test(errorText(error))) state.approvals.delete(approval.requestId)
+  } finally {
+    state.approvalBusy = ''
+    renderApprovals()
+  }
+}
+
 const safeTags = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL'.split(' '))
 function renderMarkdown(text) {
   const source = document.createElement('template')
@@ -432,6 +511,7 @@ function showContext() {
   renderHeader()
   renderMessages('bottom')
   renderComposer()
+  renderApprovals()
 }
 
 // Deltas can arrive several per frame: each is applied at once, and the transcript is drawn at most
@@ -523,6 +603,7 @@ function applyCatalog(catalog) {
     queueSave()
   }
   renderNavigation()
+  renderApprovals()
   const next = selectedThread()
   if (state.selected && (!previous || !next || previous.updatedAt !== next.updatedAt || previous.busy !== next.busy || previous.model !== next.model)) void syncThread()
 }
@@ -758,7 +839,7 @@ async function initialize() {
   state.initialized = true
   state.historyLoading = !!state.selected
   showContext()
-  await Promise.all([refreshCatalog(), refreshModels(), syncThread()])
+  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals()])
 }
 
 $('show-explorer').onclick = () => setExplorer(true)
@@ -822,7 +903,7 @@ host.plugin.on('alma.connection', ({ online, error }) => {
   const reconnected = online && state.online === false
   setOnline(online)
   $('connection').title = online ? '' : error || ''
-  if (reconnected) void Promise.all([refreshModels(), syncThread()])
+  if (reconnected) void Promise.all([refreshModels(), syncThread(), refreshApprovals()])
 })
 host.plugin.on('alma.thread.changed', ({ threadId }) => { if (state.selected === threadId) void syncThread() })
 // A reply being generated in the selected thread: keep one overlay message and grow it from the
@@ -844,6 +925,18 @@ host.plugin.on('alma.stream.delta', delta => {
   renderStream()
 })
 host.plugin.on('alma.model.changed', () => void refreshModels())
+// Approvals reach every frame; each keeps its own map, so a request raised while this frame was
+// closed is recovered by `alma.approval.list` (the socket's snapshot) and by the initial fetch.
+host.plugin.on('alma.approval.show', approval => {
+  if (!approval?.requestId) return
+  state.approvals.set(approval.requestId, approval)
+  renderApprovals()
+})
+host.plugin.on('alma.approval.resolved', decision => {
+  if (!decision?.requestId) return
+  if (state.approvals.delete(decision.requestId)) renderApprovals()
+})
+host.plugin.on('alma.approval.list', list => applyApprovalList(list))
 host.storage.onDidChange?.(({ key }) => { if (key.startsWith(draftPrefix)) void host.storage.get(key).then(value => followDraft(key, value)).catch(() => {}) })
 const poll = setInterval(() => { if (!document.hidden && state.selected) void syncThread() }, 5000)
 // Closing writes only what this frame changed and has not written yet; never another frame's drafts.

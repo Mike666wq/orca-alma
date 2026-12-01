@@ -3,7 +3,9 @@ import { mkdir } from 'node:fs/promises'
 import { homedir, platform } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaThread, AlmaWorkspace } from './protocol'
+import type {
+  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaThread, AlmaWorkspace
+} from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
 const historySize = 35
@@ -19,6 +21,30 @@ function json<T>(value: T): T {
 }
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+// Alma's approval list is JSON except that a request's `message` may carry raw newlines, which JSON
+// forbids inside a string. Escape those control characters and parse again, so one pending approval
+// does not hide every other one. Valid JSON parses on the first try and never reaches the repair.
+function parseLoose(text: string): unknown {
+  try { return JSON.parse(text) } catch { /* Repair only what a strict parse refused. */ }
+  let repaired = ''
+  let inString = false
+  let escaped = false
+  for (const char of text) {
+    const code = char.charCodeAt(0)
+    if (inString) {
+      if (escaped) { repaired += char; escaped = false }
+      else if (char === '\\') { repaired += char; escaped = true }
+      else if (char === '"') { inString = false; repaired += char }
+      else if (code < 0x20) repaired += `\\u${code.toString(16).padStart(4, '0')}`
+      else repaired += char
+    } else {
+      if (char === '"') inString = true
+      repaired += char
+    }
+  }
+  return JSON.parse(repaired)
+}
 
 async function baseUrl(orca: OrcaWorkerApi): Promise<string> {
   const base = String((await orca.settings.get('baseUrl')) || defaultBase).trim().replace(/\/+$/, '')
@@ -51,7 +77,7 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object)
   const text = await response.text().catch(() => '')
   let result: unknown = null
   if (text) {
-    try { result = JSON.parse(text) } catch { result = null }
+    try { result = parseLoose(text) } catch { result = null }
   }
   const detail = (candidate: unknown): string => {
     if (!candidate || typeof candidate !== 'object') return ''
@@ -155,6 +181,42 @@ function mapMessages(rows: unknown): AlmaMessage[] {
   return rows.map(mapMessage).filter((message): message is AlmaMessage => message !== null)
 }
 
+// Approval ids Alma makes (`tool-approval-<ms>-<rand>`); nothing else may be echoed back to it.
+const approvalIdPattern = /^[A-Za-z0-9_-]{1,160}$/
+const approvalActions = new Set<AlmaApprovalAction>(['allow_once', 'allow_always', 'deny', 'deny_with_reason'])
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function mapApproval(request: any): AlmaApproval | null {
+  if (!request || typeof request !== 'object') return null
+  const requestId = text(request.requestId).trim()
+  if (!approvalIdPattern.test(requestId)) return null
+  const metadata = request.metadata && typeof request.metadata === 'object' ? request.metadata : {}
+  const threadId = text(request.threadId).trim()
+  const label = [metadata.toolName, metadata.kind, metadata.command].map(text).find(value => value.trim()) || text(request.source)
+  return {
+    requestId,
+    threadId: threadId || null,
+    source: text(request.source),
+    title: text(request.title).trim() || 'Alma 请求批准',
+    message: text(request.message),
+    confirmLabel: text(request.confirmLabel).trim() || '允许',
+    cancelLabel: text(request.cancelLabel).trim() || '拒绝',
+    type: request.type === 'danger' ? 'danger' : 'warning',
+    tool: label.trim().slice(0, 160)
+  }
+}
+
+function mapApprovalDecision(decision: any): AlmaApprovalDecision | null {
+  if (!decision || typeof decision !== 'object') return null
+  const requestId = text(decision.requestId).trim()
+  if (!approvalIdPattern.test(requestId)) return null
+  const reason = [decision.denyReason, decision.reason].map(text).find(value => value.trim())
+  return { requestId, approved: decision.approved === true, action: text(decision.action), ...(reason && { reason }) }
+}
+
 async function getWorkspaces(base: string): Promise<AlmaWorkspace[]> {
   const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true&includeArchived=true')
   if (!Array.isArray(rows)) throw new Error('Alma 返回的项目列表无法读取')
@@ -216,6 +278,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   disposePrevious?.()
   let socket: WebSocket | undefined
   let providers: WebSocket | undefined
+  let approvals: WebSocket | undefined
   // Resolves once the current socket opened, failed or timed out, and records which; it never rejects,
   // so a failure during a routine refresh (nobody waiting yet) cannot become an unhandled rejection.
   let socketOpen: Promise<void> = new Promise<void>(() => {})
@@ -225,19 +288,38 @@ export default function activate(orca: OrcaWorkerApi): void {
   let stopped = false
   let timer: ReturnType<typeof setInterval> | undefined
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let approvalReconnects = 0
+  let approvalReconnectTimer: ReturnType<typeof setTimeout> | undefined
   let pendingRefresh: ReturnType<typeof setTimeout> | undefined
   let pendingModels: ReturnType<typeof setTimeout> | undefined
   let catalogRefresh: Promise<AlmaCatalog> | undefined
   let catalogSignature = ''
   let online = false
   let statusText = ''
+  let runningCount = 0
   const tracked = new Set<string>()
+  const pendingApprovals = new Set<string>()
   const threadEvents = new Map<string, ReturnType<typeof setTimeout>>()
 
   function setStatus(text: string, tone: 'neutral' | 'accent' | 'danger', tooltip: string) {
     if (statusText === `${text}|${tooltip}`) return
     statusText = `${text}|${tooltip}`
     void orca.host.call('statusBar.update', { id: 'alma-status', text, tone, tooltip }).catch(() => {})
+  }
+
+  // Running sessions and tools waiting for the user share one status item: a pending approval blocks
+  // its turn until answered or timed out, so it outranks the run count.
+  function paintStatus() {
+    if (!online) return
+    const waiting = pendingApprovals.size
+    const text = waiting
+      ? `Alma · 待批准 ${waiting}`
+      : runningCount ? `Alma · ${runningCount}` : 'Alma'
+    const tooltip = [
+      runningCount ? `${runningCount} 个 Alma 会话运行中` : '',
+      waiting ? `${waiting} 个工具等待批准` : ''
+    ].filter(Boolean).join(' · ') || 'Alma Console'
+    setStatus(text, waiting ? 'danger' : runningCount ? 'accent' : 'neutral', tooltip)
   }
 
   function threadChanged(threadId: string) {
@@ -256,11 +338,77 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, 280)
   }
 
+  function approvalNotification(approval: AlmaApproval) {
+    void (async () => {
+      try {
+        if ((await orca.settings.get('notifyOnApproval')) === false) return
+        const detail = approval.message.split('\n').map(line => line.trim()).find(Boolean) || approval.tool
+        const body = [approval.title, detail].filter(Boolean).join(' · ').slice(0, 180)
+        await orca.host.call('notifications.show', { title: 'Alma 等待批准', body })
+      } catch { /* A missed notification does not affect the request. */ }
+    })()
+  }
+
+  // Requests already waiting when this socket connected (or reconnected) — the panel replaces its
+  // list with them, so an approval raised while the plugin was closed still appears.
+  function syncApprovals(base: string, current: WebSocket) {
+    void (async () => {
+      const rows = await api<unknown>(base, '/api/handoff/tool-approvals').catch(() => null)
+      if (stopped || approvals !== current || !Array.isArray(rows)) return
+      const list = rows.map(mapApproval).filter((approval): approval is AlmaApproval => approval !== null)
+      pendingApprovals.clear()
+      for (const approval of list) pendingApprovals.add(approval.requestId)
+      paintStatus()
+      orca.panels.post('alma.approval.list', json(list))
+    })()
+  }
+
+  // Alma's own approval channel (`/ws/handoff/tool-approvals`): the same one its desktop dialog and
+  // remote clients use, so a decision made here settles the request everywhere.
+  function connectApprovals(base: string) {
+    if (approvals && approvals.readyState <= WebSocket.OPEN) return
+    const current = new WebSocket(base.replace(/^http/, 'ws') + '/ws/handoff/tool-approvals')
+    approvals = current
+    current.addEventListener('open', () => { if (!stopped && approvals === current) syncApprovals(base, current) })
+    current.addEventListener('message', event => {
+      if (stopped || approvals !== current) return
+      try {
+        const frame = JSON.parse(String(event.data))
+        if (frame?.type === 'show') {
+          const approval = mapApproval(frame.request)
+          if (!approval) return
+          pendingApprovals.add(approval.requestId)
+          paintStatus()
+          orca.panels.post('alma.approval.show', json(approval))
+          approvalNotification(approval)
+        } else if (frame?.type === 'resolved') {
+          const decision = mapApprovalDecision(frame.decision)
+          if (!decision) return
+          pendingApprovals.delete(decision.requestId)
+          paintStatus()
+          orca.panels.post('alma.approval.resolved', json(decision))
+        }
+      } catch { /* A malformed frame does not interrupt the socket. */ }
+    })
+    current.addEventListener('close', () => {
+      // Alma restarting drops this socket like the thread one: come back with backoff.
+      if (stopped || approvals !== current) return
+      approvalReconnects = Math.min(approvalReconnects + 1, 4)
+      clearTimeout(approvalReconnectTimer)
+      approvalReconnectTimer = setTimeout(() => {
+        if (!stopped && approvals === current) connectApprovals(socketBase)
+      }, Math.min(15000, 1000 * 2 ** approvalReconnects))
+    })
+  }
+
   function connectThreadEvents(base: string) {
     if (socketBase !== base) {
       socket?.close()
       providers?.close()
-      socket = providers = undefined
+      approvals?.close()
+      socket = providers = approvals = undefined
+      clearTimeout(approvalReconnectTimer)
+      approvalReconnects = 0
       socketBase = base
       reconnects = 0
     }
@@ -332,6 +480,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }, 800)
       })
     }
+    connectApprovals(base)
   }
 
   async function openSocket(base: string): Promise<WebSocket> {
@@ -375,8 +524,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         catalogSignature = signature
         orca.panels.post('alma.catalog.changed', data)
       }
-      const count = running.size
-      setStatus(count ? `Alma · ${count}` : 'Alma', count ? 'accent' : 'neutral', count ? `${count} 个 Alma 会话运行中` : 'Alma Console')
+      runningCount = running.size
+      paintStatus()
       return data
     })().catch(error => {
       if (!stopped) {
@@ -499,6 +648,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     return workspace
   })
 
+  orca.panels.handle('alma.approvals', async () => {
+    const base = await baseUrl(orca)
+    const rows = await api<unknown>(base, '/api/handoff/tool-approvals')
+    if (!Array.isArray(rows)) throw new Error('Alma 返回的审批列表无法读取')
+    return rows.map(mapApproval).filter((approval): approval is AlmaApproval => approval !== null)
+  })
+  orca.panels.handle('alma.approval.respond', async ({ requestId, action, reason }) => {
+    const base = await baseUrl(orca)
+    const id = required(requestId, '审批 ')
+    if (!approvalIdPattern.test(id)) throw new Error('审批 ID 无效')
+    const choice = action as AlmaApprovalAction
+    if (!approvalActions.has(choice)) throw new Error('审批动作无效')
+    const note = optional(reason, '理由')
+    try {
+      // Alma reads `response.action`; `reason` only travels with deny_with_reason (it trims it itself).
+      const result = await api<{ ok?: boolean }>(base, '/api/handoff/tool-approvals', 'POST', {
+        requestId: id,
+        response: { action: choice, ...(note && { reason: note.slice(0, 800) }) }
+      })
+      if (result?.ok !== true) throw new Error('Alma 未确认这次审批')
+      return { ok: true }
+    } catch (error) {
+      if (conflict(error)) throw new Error('该审批已处理或已过期')
+      throw error
+    }
+  })
+
   orca.commands.register('alma.refresh', async () => {
     catalogSignature = ''
     await refreshCatalog()
@@ -523,12 +699,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     stopped = true
     clearInterval(timer)
     clearTimeout(reconnectTimer)
+    clearTimeout(approvalReconnectTimer)
     clearTimeout(pendingRefresh)
     clearTimeout(pendingModels)
     for (const pending of threadEvents.values()) clearTimeout(pending)
     threadEvents.clear()
     socket?.close()
     providers?.close()
+    approvals?.close()
   }
 }
 

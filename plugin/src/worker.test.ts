@@ -40,6 +40,8 @@ class FakeSocket extends EventTarget {
   send(data: string) { this.sent.push(data) }
   close() { this.readyState = 3; setTimeout(() => this.dispatchEvent(new Event('close')), 0) }
   emit(type: string, data: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, data }) })) }
+  // Approval sockets carry their payload at the top level (`{type:"show", request}`), not under `data`.
+  emitFrame(frame: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) })) }
 }
 
 type Handler = (body: any, url: URL) => Route | Promise<Route>
@@ -80,7 +82,10 @@ async function mount(routes: [RegExp, Handler][], settings: Record<string, unkno
     calls.push({ url: url.href, path: url.pathname + url.search, method, body })
     const route = routes.find(([matcher]) => matcher.test(`${method} ${url.pathname}`))
     const result = route ? await route[1](body, url) : { status: 404, body: { error: `no route for ${method} ${url.pathname}` } }
-    return new Response(JSON.stringify(result.body), { status: result.status ?? 200, headers: { 'content-type': 'application/json' } })
+    // A string body is sent verbatim: Alma's approval list can carry raw newlines, which is invalid
+    // JSON, and the test that covers that repair needs the bytes on the wire to stay as they are.
+    const payload = typeof result.body === 'string' ? result.body : JSON.stringify(result.body)
+    return new Response(payload, { status: result.status ?? 200, headers: { 'content-type': 'application/json' } })
   }) as typeof fetch
   const host = mockHost({ settings: { baseUrl: base, ...settings } })
   const worker = await mountWorker(main, { host })
@@ -100,6 +105,7 @@ const catalogRoutes = (): [RegExp, Handler][] => [
 ]
 // The newest thread-events socket: a reconnect makes a new one.
 const threadSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/threads').at(-1)!
+const approvalSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/handoff/tool-approvals').at(-1)!
 const posts = (entry: Mounted, event: string) => entry.worker.posts.filter(post => post.event === event).map(post => JSON.stringify(post.payload))
 
 test('alma.catalog maps workspaces and threads, and everything posted is JSON', async () => {
@@ -516,4 +522,86 @@ test('settings: baseUrl is validated, pollSeconds has a 1 s floor, and deactivat
   await worker.deactivate()
   await sleep(1100)
   assert.equal(polls(), 2)
+})
+
+test('alma.approvals maps pending tool requests, skipping ones whose id could not be echoed back', async () => {
+  const pending = [
+    { requestId: 'tool-approval-1-abc', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x\nCommand:\ntouch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', threadId: 't1', metadata: { toolCallId: 'c1', command: 'touch x' } },
+    { requestId: 'bad id!', source: 'acp', title: 'Ignored' },
+    { requestId: 'tool-approval-2-def', source: 'acp', title: 'Allow ACP Tool Permission?', message: 'run', threadId: 't2', metadata: { toolName: 'Read' }, type: 'danger' }
+  ]
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/handoff\/tool-approvals$/, () => ok(pending)]
+  ])
+  assert.deepEqual(await worker.request('alma.approvals', {}), [
+    { requestId: 'tool-approval-1-abc', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x\nCommand:\ntouch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' },
+    { requestId: 'tool-approval-2-def', threadId: 't2', source: 'acp', title: 'Allow ACP Tool Permission?', message: 'run', confirmLabel: '允许', cancelLabel: '拒绝', type: 'danger', tool: 'Read' }
+  ])
+  assert.equal(calls.filter(call => call.path === '/api/handoff/tool-approvals').length >= 1, true)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('a raw newline inside an approval message does not hide the rest of the list', async () => {
+  // Alma writes `message` verbatim into its JSON: literal newlines make the document invalid JSON.
+  const raw = '[{"requestId":"tool-approval-3-ghi","source":"bash","title":"Allow Bash Command?","message":"line one\nline two","threadId":"t1","metadata":{"command":"touch y"}}]'
+  const { worker } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/handoff\/tool-approvals$/, () => ({ status: 200, body: raw })]
+  ])
+  assert.deepEqual(await worker.request('alma.approvals', {}), [
+    { requestId: 'tool-approval-3-ghi', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'line one\nline two', confirmLabel: '允许', cancelLabel: '拒绝', type: 'warning', tool: 'touch y' }
+  ])
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('the approval socket forwards requests and decisions, and the status item counts the wait', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/handoff\/tool-approvals$/, () => ok([{ requestId: 'tool-approval-0-old', source: 'bash', title: 'Old', message: 'waiting', threadId: 't1' }])]
+  ])
+  await sleep(20)
+  const socket = approvalSocket()
+  assert.ok(socket, 'the approval socket connects with the catalog')
+  assert.ok(posts(entry, 'alma.approval.list').some(raw => raw.includes('tool-approval-0-old')))
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待批准 1'))
+
+  socket.emitFrame({ type: 'show', request: { requestId: 'tool-approval-1-abc', source: 'bash', title: 'Allow Bash Command?', message: 'touch x', threadId: 't1', type: 'danger', metadata: { command: 'touch x' } } })
+  await sleep(20)
+  assert.deepEqual(posts(entry, 'alma.approval.show'), [
+    '{"requestId":"tool-approval-1-abc","threadId":"t1","source":"bash","title":"Allow Bash Command?","message":"touch x","confirmLabel":"允许","cancelLabel":"拒绝","type":"danger","tool":"touch x"}'
+  ])
+  assert.deepEqual(entry.host.callsOf('notifications.show'), [{ title: 'Alma 等待批准', body: 'Allow Bash Command? · touch x' }])
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待批准 2'))
+
+  socket.emitFrame({ type: 'resolved', decision: { requestId: 'tool-approval-1-abc', approved: false, reason: 'rejected', action: 'deny' } })
+  socket.emitFrame({ type: 'resolved', decision: { requestId: 'bad id', approved: true } })
+  socket.emitFrame({ type: 'show', request: { title: 'No id' } })
+  socket.dispatchEvent(new MessageEvent('message', { data: '{not json' }))
+  await sleep(20)
+  assert.deepEqual(posts(entry, 'alma.approval.resolved'), ['{"requestId":"tool-approval-1-abc","approved":false,"action":"deny","reason":"rejected"}'])
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待批准 1'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.approval.respond posts the action Alma reads, and a settled request says so', async () => {
+  let settled = false
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/handoff\/tool-approvals$/, () => settled ? { status: 409, body: { ok: false } } : ok({ ok: true })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.approval.respond', { requestId: 'tool-approval-1-abc', action: 'allow_once' }), { ok: true })
+  assert.deepEqual(await entry.worker.request('alma.approval.respond', { requestId: 'tool-approval-1-abc', action: 'deny_with_reason', reason: 'not now' }), { ok: true })
+  assert.deepEqual(entry.calls.filter(call => call.method === 'POST').map(call => [call.path, call.body]), [
+    ['/api/handoff/tool-approvals', { requestId: 'tool-approval-1-abc', response: { action: 'allow_once' } }],
+    ['/api/handoff/tool-approvals', { requestId: 'tool-approval-1-abc', response: { action: 'deny_with_reason', reason: 'not now' } }]
+  ])
+  settled = true
+  assert.equal(await entry.worker.request('alma.approval.respond', { requestId: 'tool-approval-1-abc', action: 'deny' }).catch((error: Error) => error.message), '该审批已处理或已过期')
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.approval.respond', { requestId: 'bad id', action: 'deny' }).catch((error: Error) => error.message), '审批 ID 无效')
+  assert.equal(await entry.worker.request('alma.approval.respond', bad<{ requestId: string; action: 'deny' }>({ requestId: 'tool-approval-1-abc', action: 'maybe' })).catch((error: Error) => error.message), '审批动作无效')
+  assert.equal(await entry.worker.request('alma.approval.respond', { requestId: ' ', action: 'deny' }).catch((error: Error) => error.message), '审批 不能为空')
+  assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
 })
