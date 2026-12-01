@@ -4,7 +4,8 @@ import { homedir, platform } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaSearchHit, AlmaThread, AlmaWorkspace
+  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaQuestion, AlmaQuestionAction,
+  AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit, AlmaThread, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -241,6 +242,53 @@ function mapApprovalDecision(decision: any): AlmaApprovalDecision | null {
   return { requestId, approved: decision.approved === true, action: text(decision.action), ...(reason && { reason }) }
 }
 
+// User-question ids Alma makes (`user-question-<ms>-<rand>`); nothing else may be echoed back.
+const questionIdPattern = /^[A-Za-z0-9_-]{1,160}$/
+const questionActions = new Set<AlmaQuestionAction>(['accept', 'decline', 'cancel'])
+
+function mapQuestion(question: any): AlmaQuestion | null {
+  if (!question || typeof question !== 'object' || !text(question.question).trim()) return null
+  const options = Array.isArray(question.options)
+    ? question.options.flatMap((option: any) => option && typeof option.label === 'string' && option.label.trim()
+      ? [{ label: option.label, ...(typeof option.description === 'string' && option.description ? { description: option.description } : {}) }]
+      : [])
+    : []
+  return {
+    header: text(question.header).trim(),
+    question: question.question,
+    multiSelect: question.multiSelect === true,
+    allowCustom: question.allowCustomAnswer === true,
+    secret: question.isSecret === true,
+    options
+  }
+}
+
+function mapQuestionRequest(request: any): AlmaQuestionRequest | null {
+  if (!request || typeof request !== 'object') return null
+  const requestId = text(request.requestId).trim()
+  if (!questionIdPattern.test(requestId)) return null
+  const questions = Array.isArray(request.questions)
+    ? request.questions.map(mapQuestion).filter((question: AlmaQuestion | null): question is AlmaQuestion => question !== null)
+    : []
+  if (!questions.length) return null
+  const threadId = text(request.threadId).trim()
+  return {
+    requestId,
+    threadId: threadId || null,
+    source: text(request.source),
+    title: questions[0].header || 'Alma 需要你的回答',
+    questions
+  }
+}
+
+function mapQuestionDecision(decision: any): AlmaQuestionDecision | null {
+  if (!decision || typeof decision !== 'object') return null
+  const requestId = text(decision.requestId).trim()
+  if (!questionIdPattern.test(requestId)) return null
+  const reason = text(decision.reason).trim()
+  return { requestId, action: text(decision.action), ...(reason && { reason }) }
+}
+
 async function getWorkspaces(base: string): Promise<AlmaWorkspace[]> {
   const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true&includeArchived=true')
   if (!Array.isArray(rows)) throw new Error('Alma 返回的项目列表无法读取')
@@ -303,6 +351,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let socket: WebSocket | undefined
   let providers: WebSocket | undefined
   let approvals: WebSocket | undefined
+  let questions: WebSocket | undefined
   // Resolves once the current socket opened, failed or timed out, and records which; it never rejects,
   // so a failure during a routine refresh (nobody waiting yet) cannot become an unhandled rejection.
   let socketOpen: Promise<void> = new Promise<void>(() => {})
@@ -314,6 +363,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let approvalReconnects = 0
   let approvalReconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let questionReconnects = 0
+  let questionReconnectTimer: ReturnType<typeof setTimeout> | undefined
   let pendingRefresh: ReturnType<typeof setTimeout> | undefined
   let pendingModels: ReturnType<typeof setTimeout> | undefined
   let catalogRefresh: Promise<AlmaCatalog> | undefined
@@ -323,6 +374,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let runningCount = 0
   const tracked = new Set<string>()
   const pendingApprovals = new Set<string>()
+  const pendingQuestions = new Set<string>()
   const threadEvents = new Map<string, ReturnType<typeof setTimeout>>()
 
   function setStatus(text: string, tone: 'neutral' | 'accent' | 'danger', tooltip: string) {
@@ -331,17 +383,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     void orca.host.call('statusBar.update', { id: 'alma-status', text, tone, tooltip }).catch(() => {})
   }
 
-  // Running sessions and tools waiting for the user share one status item: a pending approval blocks
-  // its turn until answered or timed out, so it outranks the run count.
+  // Running sessions and anything waiting on the user share one status item: a pending approval or
+  // question blocks its turn until answered or timed out, so it outranks the run count.
   function paintStatus() {
     if (!online) return
-    const waiting = pendingApprovals.size
+    const waitingApprovals = pendingApprovals.size
+    const waitingQuestions = pendingQuestions.size
+    const waiting = waitingApprovals + waitingQuestions
+    const label = waitingApprovals && waitingQuestions ? '待处理' : waitingQuestions ? '待回答' : '待批准'
     const text = waiting
-      ? `Alma · 待批准 ${waiting}`
+      ? `Alma · ${label} ${waiting}`
       : runningCount ? `Alma · ${runningCount}` : 'Alma'
     const tooltip = [
       runningCount ? `${runningCount} 个 Alma 会话运行中` : '',
-      waiting ? `${waiting} 个工具等待批准` : ''
+      waitingApprovals ? `${waitingApprovals} 个工具等待批准` : '',
+      waitingQuestions ? `${waitingQuestions} 个问题等待回答` : ''
     ].filter(Boolean).join(' · ') || 'Alma Console'
     setStatus(text, waiting ? 'danger' : runningCount ? 'accent' : 'neutral', tooltip)
   }
@@ -425,14 +481,77 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
+  function questionNotification(request: AlmaQuestionRequest) {
+    void (async () => {
+      try {
+        if ((await orca.settings.get('notifyOnQuestion')) === false) return
+        const detail = request.questions[0]?.question || ''
+        const body = [request.title, detail].filter(Boolean).join(' · ').slice(0, 180)
+        await orca.host.call('notifications.show', { title: 'Alma 等待回答', body })
+      } catch { /* A missed notification does not affect the request. */ }
+    })()
+  }
+
+  // Questions already waiting when the socket connected: the panel replaces its list with them.
+  function syncQuestions(base: string, current: WebSocket) {
+    void (async () => {
+      const rows = await api<unknown>(base, '/api/handoff/user-questions').catch(() => null)
+      if (stopped || questions !== current || !Array.isArray(rows)) return
+      const list = rows.map(mapQuestionRequest).filter((request): request is AlmaQuestionRequest => request !== null)
+      pendingQuestions.clear()
+      for (const request of list) pendingQuestions.add(request.requestId)
+      paintStatus()
+      orca.panels.post('alma.question.list', json(list))
+    })()
+  }
+
+  // Alma's user-question channel (`/ws/handoff/user-questions`): the same one its desktop dialog uses.
+  function connectQuestions(base: string) {
+    if (questions && questions.readyState <= WebSocket.OPEN) return
+    const current = new WebSocket(base.replace(/^http/, 'ws') + '/ws/handoff/user-questions')
+    questions = current
+    current.addEventListener('open', () => { if (!stopped && questions === current) syncQuestions(base, current) })
+    current.addEventListener('message', event => {
+      if (stopped || questions !== current) return
+      try {
+        const frame = JSON.parse(String(event.data))
+        if (frame?.type === 'show') {
+          const request = mapQuestionRequest(frame.request)
+          if (!request) return
+          pendingQuestions.add(request.requestId)
+          paintStatus()
+          orca.panels.post('alma.question.show', json(request))
+          questionNotification(request)
+        } else if (frame?.type === 'resolved') {
+          const decision = mapQuestionDecision(frame.decision)
+          if (!decision) return
+          pendingQuestions.delete(decision.requestId)
+          paintStatus()
+          orca.panels.post('alma.question.resolved', json(decision))
+        }
+      } catch { /* A malformed frame does not interrupt the socket. */ }
+    })
+    current.addEventListener('close', () => {
+      if (stopped || questions !== current) return
+      questionReconnects = Math.min(questionReconnects + 1, 4)
+      clearTimeout(questionReconnectTimer)
+      questionReconnectTimer = setTimeout(() => {
+        if (!stopped && questions === current) connectQuestions(socketBase)
+      }, Math.min(15000, 1000 * 2 ** questionReconnects))
+    })
+  }
+
   function connectThreadEvents(base: string) {
     if (socketBase !== base) {
       socket?.close()
       providers?.close()
       approvals?.close()
-      socket = providers = approvals = undefined
+      questions?.close()
+      socket = providers = approvals = questions = undefined
       clearTimeout(approvalReconnectTimer)
+      clearTimeout(questionReconnectTimer)
       approvalReconnects = 0
+      questionReconnects = 0
       socketBase = base
       reconnects = 0
     }
@@ -505,6 +624,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
     }
     connectApprovals(base)
+    connectQuestions(base)
   }
 
   async function openSocket(base: string): Promise<WebSocket> {
@@ -753,6 +873,44 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('alma.questions', async () => {
+    const base = await baseUrl(orca)
+    const rows = await api<unknown>(base, '/api/handoff/user-questions')
+    if (!Array.isArray(rows)) throw new Error('Alma 返回的问题列表无法读取')
+    return rows.map(mapQuestionRequest).filter((request): request is AlmaQuestionRequest => request !== null)
+  })
+  orca.panels.handle('alma.question.respond', async ({ requestId, action, answers }) => {
+    const base = await baseUrl(orca)
+    const id = required(requestId, '问题 ')
+    if (!questionIdPattern.test(id)) throw new Error('问题 ID 无效')
+    const choice = action as AlmaQuestionAction
+    if (!questionActions.has(choice)) throw new Error('回答动作无效')
+    let list: AlmaQuestionAnswer[] | undefined
+    if (choice === 'accept') {
+      if (!Array.isArray(answers) || !answers.length) throw new Error('请先回答每个问题')
+      list = answers.map(answer => {
+        if (!answer || typeof answer !== 'object') throw new Error('回答格式无效')
+        const selected = Array.isArray(answer.selected)
+          ? answer.selected.filter((label): label is string => typeof label === 'string' && !!label.trim())
+          : []
+        const custom = typeof answer.custom === 'string' ? answer.custom.trim() : ''
+        if (!selected.length && !custom) throw new Error('请先回答每个问题')
+        return { selected, ...(custom && { custom: custom.slice(0, 2000) }) }
+      })
+    }
+    try {
+      // Alma normalizes answers by question index; a custom answer overrides the picked labels there.
+      const result = await api<{ ok?: boolean }>(base, '/api/handoff/user-questions', 'POST', {
+        requestId: id,
+        response: { action: choice, ...(list && { answers: list }) }
+      })
+      if (result?.ok !== true) throw new Error('Alma 未确认这次回答')
+      return { ok: true }
+    } catch (error) {
+      if (conflict(error)) throw new Error('该问题已处理或已过期')
+      throw error
+    }
+  })
   orca.commands.register('alma.refresh', async () => {
     catalogSignature = ''
     await refreshCatalog()
@@ -778,6 +936,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     clearInterval(timer)
     clearTimeout(reconnectTimer)
     clearTimeout(approvalReconnectTimer)
+    clearTimeout(questionReconnectTimer)
     clearTimeout(pendingRefresh)
     clearTimeout(pendingModels)
     for (const pending of threadEvents.values()) clearTimeout(pending)
@@ -785,6 +944,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     socket?.close()
     providers?.close()
     approvals?.close()
+    questions?.close()
   }
 }
 

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "alma-console",
   "name": "Alma Console",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Browse Alma projects, read and continue chats, choose models and track runs in an Orca sidebar or editor tab.",
   "engines": {
     "orca": ">=1.4.276"
@@ -94,6 +94,13 @@
         "key": "notifyOnApproval",
         "title": "等待批准时通知",
         "description": "Alma 的工具请求需要批准时发一条系统通知（面板里仍会出现允许/拒绝按钮）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "notifyOnQuestion",
+        "title": "等待回答时通知",
+        "description": "Alma 用 AskUserQuestion 提问时发一条系统通知（面板里仍会出现回答卡片）。",
         "type": "boolean",
         "default": true
       }

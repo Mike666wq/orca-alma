@@ -24,6 +24,7 @@ const state = {
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
   approvals: new Map(), approvalBusy: '',
+  questions: new Map(), questionBusy: '',
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -568,6 +569,144 @@ async function respondApproval(approval, action) {
   }
 }
 
+// Alma's `AskUserQuestion` channel: a turn waits until every question has a picked option or a
+// custom answer. Drafts live on the entry, so a catalog refresh or a re-render keeps them.
+function applyQuestionList(list) {
+  const previous = state.questions
+  state.questions = new Map((Array.isArray(list) ? list : [])
+    .filter(item => item && typeof item.requestId === 'string' && Array.isArray(item.questions) && item.questions.length)
+    .map(item => {
+      const old = previous.get(item.requestId)
+      const answers = old?.answers?.length === item.questions.length
+        ? old.answers
+        : item.questions.map(() => ({ selected: [], custom: '' }))
+      return [item.requestId, { request: item, answers }]
+    }))
+  renderQuestions()
+}
+
+async function refreshQuestions() {
+  try {
+    applyQuestionList(await call('alma.questions'))
+  } catch { /* Alma without the question endpoint shows none; the rest of the panel still works. */ }
+}
+
+function questionThread(request) {
+  if (!request.threadId) return null
+  if (state.current?.id === request.threadId) return state.current
+  return state.catalog.threads.find(item => item.id === request.threadId) || null
+}
+
+function renderQuestions() {
+  const container = $('questions')
+  const list = [...state.questions.values()]
+  if (!list.length) {
+    container.hidden = true
+    container.replaceChildren()
+    return
+  }
+  // The thread on screen first: its question is the one a send is waiting on.
+  list.sort((a, b) => Number(b.request.threadId === state.selected) - Number(a.request.threadId === state.selected))
+  container.hidden = false
+  container.replaceChildren(...list.map(questionCard))
+}
+
+const answersComplete = entry => entry.answers.every(answer => answer.selected.length > 0 || answer.custom.trim())
+
+function syncQuestionSubmit(entry) {
+  const submit = entry.element?.querySelector('.question-submit')
+  if (submit) submit.disabled = state.questionBusy === entry.request.requestId || !answersComplete(entry)
+}
+
+function questionCard(entry) {
+  const request = entry.request
+  const card = make('div', '', 'question')
+  const head = make('div', '', 'question-head')
+  head.append(make('span', '需要回答', 'question-badge'))
+  head.append(make('strong', request.title, 'question-title'))
+  if (request.threadId && request.threadId !== state.selected) {
+    const thread = questionThread(request)
+    const jump = button(thread?.title || '其他会话', 'question-thread', () => { if (thread) chooseThread(thread) })
+    jump.title = '切换到提问的会话'
+    head.append(jump)
+  }
+  card.append(head)
+  request.questions.forEach((question, index) => {
+    const block = make('div', '', 'question-block')
+    if (question.header && question.header !== request.title) block.append(make('div', question.header, 'question-header'))
+    block.append(make('div', question.question, 'question-text'))
+    if (question.options.length) {
+      const options = make('div', '', 'question-options')
+      for (const option of question.options) {
+        const chosen = entry.answers[index].selected.includes(option.label)
+        const item = button('', 'question-option', () => chooseQuestionOption(entry, index, option.label))
+        item.setAttribute('aria-pressed', String(chosen))
+        item.append(make('span', option.label))
+        if (option.description) item.append(make('small', option.description))
+        options.append(item)
+      }
+      block.append(options)
+    }
+    if (question.allowCustom) {
+      const input = make('input', '', 'question-custom')
+      input.type = question.secret ? 'password' : 'text'
+      input.placeholder = question.options.length ? '其他回答（可选）' : '输入回答'
+      input.value = entry.answers[index].custom
+      input.setAttribute('aria-label', `回答：${question.question}`)
+      input.addEventListener('input', () => {
+        entry.answers[index].custom = input.value
+        syncQuestionSubmit(entry)
+      })
+      block.append(input)
+    }
+    card.append(block)
+  })
+  const busy = state.questionBusy === request.requestId
+  const actions = make('div', '', 'question-actions')
+  const decline = button('拒绝回答', 'question-deny', () => void respondQuestion(entry, 'decline'))
+  const submit = button('提交回答', 'send question-submit', () => void respondQuestion(entry, 'accept'))
+  decline.disabled = busy
+  submit.disabled = busy || !answersComplete(entry)
+  actions.append(decline, submit)
+  card.append(actions)
+  entry.element = card
+  return card
+}
+
+function chooseQuestionOption(entry, index, label) {
+  const answer = entry.answers[index]
+  const question = entry.request.questions[index]
+  if (question.multiSelect) {
+    answer.selected = answer.selected.includes(label)
+      ? answer.selected.filter(item => item !== label)
+      : [...answer.selected, label]
+  } else {
+    answer.selected = answer.selected.includes(label) ? [] : [label]
+  }
+  renderQuestions()
+}
+
+async function respondQuestion(entry, action) {
+  if (state.questionBusy) return
+  const id = entry.request.requestId
+  state.questionBusy = id
+  renderQuestions()
+  try {
+    const answers = action === 'accept'
+      ? entry.answers.map(answer => ({ selected: answer.selected, ...(answer.custom.trim() && { custom: answer.custom.trim() }) }))
+      : undefined
+    await call('alma.question.respond', { requestId: id, action, ...(answers && { answers }) })
+    state.questions.delete(id)
+    showFeedback(action === 'accept' ? '已回答 Alma 的问题' : '已拒绝回答')
+  } catch (error) {
+    showFeedback(errorText(error), true)
+    if (/已处理|已过期/.test(errorText(error))) state.questions.delete(id)
+  } finally {
+    state.questionBusy = ''
+    renderQuestions()
+  }
+}
+
 const safeTags = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL'.split(' '))
 function renderMarkdown(text) {
   const source = document.createElement('template')
@@ -670,6 +809,7 @@ function showContext() {
   renderMessages('bottom')
   renderComposer()
   renderApprovals()
+  renderQuestions()
 }
 
 // Deltas can arrive several per frame: each is applied at once, and the transcript is drawn at most
@@ -771,6 +911,7 @@ function applyCatalog(catalog) {
   }
   renderNavigation()
   renderApprovals()
+  renderQuestions()
   const next = selectedThread()
   if (state.selected && (!previous || !next || previous.updatedAt !== next.updatedAt || previous.busy !== next.busy || previous.model !== next.model)) void syncThread()
 }
@@ -1006,7 +1147,7 @@ async function initialize() {
   state.initialized = true
   state.historyLoading = !!state.selected
   showContext()
-  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals()])
+  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals(), refreshQuestions()])
 }
 
 $('show-explorer').onclick = () => setExplorer(true)
@@ -1080,7 +1221,7 @@ host.plugin.on('alma.connection', ({ online, error }) => {
   const reconnected = online && state.online === false
   setOnline(online)
   $('connection').title = online ? '' : error || ''
-  if (reconnected) void Promise.all([refreshModels(), syncThread(), refreshApprovals()])
+  if (reconnected) void Promise.all([refreshModels(), syncThread(), refreshApprovals(), refreshQuestions()])
 })
 host.plugin.on('alma.thread.changed', ({ threadId }) => { if (state.selected === threadId) void syncThread() })
 // A reply being generated in the selected thread: keep one overlay message and grow it from the
@@ -1114,6 +1255,22 @@ host.plugin.on('alma.approval.resolved', decision => {
   if (state.approvals.delete(decision.requestId)) renderApprovals()
 })
 host.plugin.on('alma.approval.list', list => applyApprovalList(list))
+// Questions work the same way: `alma.question.list` is the socket's snapshot, so a frame opened after
+// the request was raised still draws it.
+host.plugin.on('alma.question.show', request => {
+  if (!request?.requestId || !Array.isArray(request.questions) || !request.questions.length) return
+  const old = state.questions.get(request.requestId)
+  const answers = old?.answers?.length === request.questions.length
+    ? old.answers
+    : request.questions.map(() => ({ selected: [], custom: '' }))
+  state.questions.set(request.requestId, { request, answers })
+  renderQuestions()
+})
+host.plugin.on('alma.question.resolved', decision => {
+  if (!decision?.requestId) return
+  if (state.questions.delete(decision.requestId)) renderQuestions()
+})
+host.plugin.on('alma.question.list', list => applyQuestionList(list))
 host.storage.onDidChange?.(({ key }) => { if (key.startsWith(draftPrefix)) void host.storage.get(key).then(value => followDraft(key, value)).catch(() => {}) })
 const poll = setInterval(() => { if (!document.hidden && state.selected) void syncThread() }, 5000)
 // Closing writes only what this frame changed and has not written yet; never another frame's drafts.

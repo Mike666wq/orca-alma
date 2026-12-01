@@ -60,6 +60,8 @@ const shim = mode => `(() => {
         calls.push(['request', name, input])
         if (name === 'alma.approvals') return [{ requestId: 'tool-approval-smoke-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' }]
         if (name === 'alma.approval.respond') return { ok: true }
+        if (name === 'alma.questions') return [{ requestId: 'user-question-smoke-1', threadId: 't-smoke', source: 'tool', title: 'Color', questions: [{ header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] }] }]
+        if (name === 'alma.question.respond') return { ok: true }
         if (name === 'alma.search') return [{ id: 't-smoke', title: 'Smoke thread', workspaceId: null, workspaceName: 'Smoke project', model: null, updatedAt: 0, busy: false, matchCount: 3, hits: [{ messageId: 'm1', role: 'assistant', snippet: 'found in a message' }] }]
         return never()
       },
@@ -317,11 +319,71 @@ async function checkFlags() {
   }
 }
 
+// A pending `AskUserQuestion` is drawn above the composer; submit stays disabled until the question
+// is answered, and the card disappears once the worker accepts the response.
+async function checkQuestions() {
+  const label = 'user questions'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`, { waitUntil: 'load' })
+    const shown = await page.waitForSelector('.question', { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) {
+      failed = true
+      console.error(`FAIL  ${label}: a pending question did not render`)
+      return
+    }
+    const text = await page.textContent('.question')
+    if (!text.includes('Color') || !text.includes('Which color?') || !text.includes('Blue')) {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected card text ${JSON.stringify(text)}`)
+      return
+    }
+    if (!(await page.isDisabled('.question-submit'))) {
+      failed = true
+      console.error(`FAIL  ${label}: submit was enabled before an answer`)
+      return
+    }
+    await page.click('.question-option')
+    const picked = await page.getAttribute('.question-option', 'aria-pressed')
+    if (picked !== 'true' || (await page.isDisabled('.question-submit'))) {
+      failed = true
+      console.error(`FAIL  ${label}: picking an option did not enable submit`)
+      return
+    }
+    await page.click('.question-submit')
+    const posted = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.question.respond' && input?.action === 'accept' && input?.answers?.[0]?.selected?.[0] === 'Red'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!posted) {
+      failed = true
+      console.error(`FAIL  ${label}: the answer was not posted to the worker`)
+      return
+    }
+    const gone = await page.waitForFunction(() => !document.querySelector('.question'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!gone) {
+      failed = true
+      console.error(`FAIL  ${label}: the answered card stayed on screen`)
+      return
+    }
+    console.log(`ok    ${label}: a pending question renders, gates submit, and posts the answer`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
   await check('none')
   await checkApprovals()
+  await checkQuestions()
   await checkSearch()
   await checkFlags()
 } finally {

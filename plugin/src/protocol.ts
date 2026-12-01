@@ -80,6 +80,28 @@ export type AlmaApprovalDecision = {
   reason?: string
 }
 
+// One `AskUserQuestion` request: Alma holds the turn until the user picks options and/or types a
+// custom answer. `answers` in a response line up with `questions` by index.
+export type AlmaQuestionOption = { label: string; description?: string }
+export type AlmaQuestion = {
+  header: string
+  question: string
+  multiSelect: boolean
+  allowCustom: boolean
+  secret: boolean
+  options: AlmaQuestionOption[]
+}
+export type AlmaQuestionRequest = {
+  requestId: string
+  threadId: string | null
+  source: string
+  title: string
+  questions: AlmaQuestion[]
+}
+export type AlmaQuestionAnswer = { selected: string[]; custom?: string }
+export type AlmaQuestionAction = 'accept' | 'decline' | 'cancel'
+export type AlmaQuestionDecision = { requestId: string; action: string; reason?: string }
+
 export type AlmaRequests = {
   'alma.catalog': { input: Record<string, never>; output: AlmaCatalog }
   'alma.models': { input: Record<string, never>; output: AlmaModel[] }
@@ -100,6 +122,11 @@ export type AlmaRequests = {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }
     output: { ok: boolean }
   }
+  'alma.questions': { input: Record<string, never>; output: AlmaQuestionRequest[] }
+  'alma.question.respond': {
+    input: { requestId: string; action: AlmaQuestionAction; answers?: AlmaQuestionAnswer[] }
+    output: { ok: boolean }
+  }
 }
 
 export type AlmaEvents = {
@@ -112,6 +139,9 @@ export type AlmaEvents = {
   'alma.approval.show': AlmaApproval
   'alma.approval.resolved': AlmaApprovalDecision
   'alma.approval.list': AlmaApproval[]
+  'alma.question.show': AlmaQuestionRequest
+  'alma.question.resolved': AlmaQuestionDecision
+  'alma.question.list': AlmaQuestionRequest[]
 }
 
 declare module 'orca' {

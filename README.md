@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.6.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.7.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -35,8 +35,9 @@ contain Alma; it only talks to it.
 | Custom editor **Alma 会话工作台** (`.alma-chat`) | Editor tab; view toggle beside *Source* | The full chat Workbench. [How to open it](#editor-workbench). |
 | New-file kind **Alma 会话工作台** | Tab-bar **+** menu and the Command Palette | Creates an untitled `.alma-chat` file in the active workspace, which opens in the editor above. |
 | Panel **Alma** (bot icon) | Right sidebar activity bar | The same UI as a sidebar panel: the [fallback](#right-panel-fallback) when you don't want an editor tab. |
-| Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 离线` when Alma cannot be reached. |
+| Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 待回答 N` while N questions wait for an answer, `Alma · 待处理 N` when both do, `Alma · 离线` when Alma cannot be reached. |
 | Search | Explorer search box | Filters listed titles as you type, then adds message matches from Alma's full-text index. |
+| Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
@@ -229,6 +230,32 @@ fires for each new request.
 The card is a decision surface, not a policy editor: Alma still decides *whether* to ask, and
 its settings and grants remain the source of truth.
 
+### Answering Alma's questions
+
+Alma's `AskUserQuestion` tool stops a turn until the user answers, and until 0.7.0 that prompt
+existed only in Alma's own window. The Workbench now follows Alma's user-question channel
+(`/api/handoff/user-questions` and `/ws/handoff/user-questions`) and draws each pending request
+above the composer:
+
+- Every question shows its header and text. Its options are buttons — one choice, or several
+  when Alma marks the question `multiSelect` — and an option's description is shown beneath its
+  label. A question that allows a custom answer gets a text box; a secret question masks it.
+- **提交回答** stays disabled until every question has a picked option or custom text. The
+  answer is posted as `{action: 'accept', answers: [...]}` with one entry per question, in
+  Alma's order; a custom answer overrides the picked labels there, exactly as in Alma's own UI.
+- **拒绝回答** posts `{action: 'decline'}` and the turn continues without an answer.
+
+A request from another thread is still listed, with its thread title as a button that switches
+to it. The status bar shows `Alma · 待回答 N` while anything waits (or `Alma · 待处理 N` when
+approvals and questions are both pending), and a decision made in Alma's window or by Alma's
+timeout removes the card here. The worker fetches the pending list when the socket connects, so
+questions raised while the panel was closed appear too. With `notifyOnQuestion` on, a desktop
+notification named **Alma 等待回答** fires for each new request.
+
+Alma still decides when to ask: subagent, cron and channel threads decline these prompts
+automatically, and the default timeout is 10 minutes (30 at most). The Workbench only displays
+the request and returns the answer.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -239,10 +266,12 @@ it up from a terminal: `orca plugin open <plugin-key> --panel alma`.
 ### Status bar and notifications
 
 The status bar item is updated by the worker every `pollSeconds` and shows `Alma · N` while
-N sessions run, or `Alma · 待批准 N` while N tool requests wait for a decision. With
+N sessions run, `Alma · 待批准 N` while N tool requests wait for a decision, or
+`Alma · 待回答 N` while N questions wait for an answer (`Alma · 待处理 N` when both do). With
 `notifyOnDone` on, a desktop notification named **Alma 会话完成** fires once for each session
 you started or waited on from this plugin when it finishes. With `notifyOnApproval` on,
-**Alma 等待批准** fires once for each new tool approval.
+**Alma 等待批准** fires once for each new tool approval; with `notifyOnQuestion` on,
+**Alma 等待回答** fires once for each new question.
 
 ## Settings
 
@@ -256,6 +285,7 @@ Settings → Plugins → Alma Console. All are optional.
 | `defaultModel` | *(empty)* | Model preselected for new chats; existing chats keep their own model. |
 | `notifyOnDone` | `true` | Desktop notification when a tracked session completes. |
 | `notifyOnApproval` | `true` | Desktop notification when a tool request waits for approval. |
+| `notifyOnQuestion` | `true` | Desktop notification when Alma asks a question. |
 
 The plugin's own storage (`storage:own`) holds only view state and unsent drafts, under
 separate keys so that the sidebar and an editor tab cannot overwrite each other: the selected
@@ -281,10 +311,12 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
+        │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
         │                                       stream into the transcript; stop_generation stops a turn)
         │       /ws/handoff/tool-approvals    (tool requests waiting for allow/deny)
+        │       /ws/handoff/user-questions    (questions waiting for an answer)
         ▼
 Alma                                (runs the model, its tools and its permissions itself)
 ```
@@ -428,6 +460,30 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.7.0 — answering Alma's questions
+
+- Alma's `AskUserQuestion` prompts now reach the Workbench instead of waiting only in Alma's
+  own window. A card above the composer shows each question's header, text and options (single
+  or multi-select, with descriptions), plus a custom-answer box when Alma allows one and a
+  masked field for secret questions. **提交回答** stays disabled until every question is
+  answered; **拒绝回答** declines.
+- The worker follows `/ws/handoff/user-questions`, fetches the pending list when the socket
+  connects, and posts answers to `POST /api/handoff/user-questions` with one entry per
+  question in Alma's order (a custom answer overrides the picked labels). The status bar shows
+  `Alma · 待回答 N` (`Alma · 待处理 N` when approvals and questions both wait), and the new
+  `notifyOnQuestion` setting (default on) adds an **Alma 等待回答** notification.
+- Verified 2026-12-02: TypeScript reported zero errors; 36 plugin tests passed (three new:
+  request mapping with unusable rows, the socket `show`/`resolved` with status and
+  notification, and answer posting with its invalid shapes); `orca plugin check` was clean;
+  all ten startup checks passed (the new one renders a question, gates submit, posts the answer
+  and clears the card); and the live browser smoke run passed all 14 checks. On the desktop,
+  the installed 0.7.0 panel showed a real `AskUserQuestion` from the **Question probe** thread
+  (`deepseek:deepseek-flash`) with `Alma · 待回答 1` in the status bar, `需要回答 · Color`, the
+  Red/Blue options and the custom box; **提交回答** was disabled until Blue was picked, and
+  submitting cleared the card, showed `已回答 Alma 的问题`, returned the status bar to `Alma`,
+  and Alma's tool output recorded `"Which color do you prefer?": "Blue"` with `skipped: false`.
+  The screenshot is `.local/desktop-questions-070.png` (ignored).
 
 ### 0.6.0 — pins and favorites
 
@@ -652,7 +708,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0` and `v0.5.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0` and `v0.6.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

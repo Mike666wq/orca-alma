@@ -106,6 +106,7 @@ const catalogRoutes = (): [RegExp, Handler][] => [
 // The newest thread-events socket: a reconnect makes a new one.
 const threadSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/threads').at(-1)!
 const approvalSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/handoff/tool-approvals').at(-1)!
+const questionSocket = () => FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/handoff/user-questions').at(-1)!
 const posts = (entry: Mounted, event: string) => entry.worker.posts.filter(post => post.event === event).map(post => JSON.stringify(post.payload))
 
 test('alma.catalog maps workspaces and threads, and everything posted is JSON', async () => {
@@ -672,6 +673,98 @@ test('alma.approval.respond posts the action Alma reads, and a settled request s
   assert.equal(await entry.worker.request('alma.approval.respond', { requestId: 'bad id', action: 'deny' }).catch((error: Error) => error.message), '审批 ID 无效')
   assert.equal(await entry.worker.request('alma.approval.respond', bad<{ requestId: string; action: 'deny' }>({ requestId: 'tool-approval-1-abc', action: 'maybe' })).catch((error: Error) => error.message), '审批动作无效')
   assert.equal(await entry.worker.request('alma.approval.respond', { requestId: ' ', action: 'deny' }).catch((error: Error) => error.message), '审批 不能为空')
+  assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.questions maps pending user questions, skipping ones that cannot be answered', async () => {
+  const pending = [
+    {
+      requestId: 'user-question-1-abc', source: 'ask_user_question', threadId: 't1',
+      questions: [
+        { header: 'Color', question: 'Which color?', multiSelect: false, allowCustomAnswer: true, isSecret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }, { nope: true }] },
+        { header: 'Notes', question: 'Anything else?', multiSelect: true, allowCustomAnswer: false, isSecret: true, options: [] }
+      ]
+    },
+    { requestId: 'bad id', questions: [{ question: 'x' }] },
+    { requestId: 'user-question-2-def', threadId: null, questions: [{ header: '', question: 'Pick', options: [] }] }
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/handoff\/user-questions$/, () => ok(pending)]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.questions', {}), [
+    {
+      requestId: 'user-question-1-abc', threadId: 't1', source: 'ask_user_question', title: 'Color',
+      questions: [
+        { header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] },
+        { header: 'Notes', question: 'Anything else?', multiSelect: true, allowCustom: false, secret: true, options: [] }
+      ]
+    },
+    {
+      requestId: 'user-question-2-def', threadId: null, source: '', title: 'Alma 需要你的回答',
+      questions: [{ header: '', question: 'Pick', multiSelect: false, allowCustom: false, secret: false, options: [] }]
+    }
+  ])
+  assert.ok(entry.calls.some(call => call.path === '/api/handoff/user-questions'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('the question socket forwards requests and decisions, and the status item counts the wait', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/handoff\/user-questions$/, () => ok([{ requestId: 'user-question-0-old', threadId: 't1', questions: [{ header: 'Old', question: 'Still there?' }] }])]
+  ])
+  await sleep(20)
+  const socket = questionSocket()
+  assert.ok(socket, 'the question socket connects with the catalog')
+  assert.ok(posts(entry, 'alma.question.list').some(raw => raw.includes('user-question-0-old')))
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待回答 1'))
+
+  socket.emitFrame({ type: 'show', request: { requestId: 'user-question-1-abc', threadId: 't1', source: 'ask_user_question', questions: [{ header: 'Color', question: 'Which color?', allowCustomAnswer: true, options: [{ label: 'Red' }] }] } })
+  await sleep(20)
+  assert.deepEqual(posts(entry, 'alma.question.show'), [
+    '{"requestId":"user-question-1-abc","threadId":"t1","source":"ask_user_question","title":"Color","questions":[{"header":"Color","question":"Which color?","multiSelect":false,"allowCustom":true,"secret":false,"options":[{"label":"Red"}]}]}'
+  ])
+  assert.deepEqual(entry.host.callsOf('notifications.show'), [{ title: 'Alma 等待回答', body: 'Color · Which color?' }])
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待回答 2'))
+
+  socket.emitFrame({ type: 'resolved', decision: { requestId: 'user-question-1-abc', action: 'accept', reason: 'answered' } })
+  socket.emitFrame({ type: 'resolved', decision: { requestId: 'bad id', action: 'accept' } })
+  socket.emitFrame({ type: 'show', request: { requestId: 'user-question-3-ghi', questions: [] } })
+  socket.dispatchEvent(new MessageEvent('message', { data: '{not json' }))
+  await sleep(20)
+  assert.deepEqual(posts(entry, 'alma.question.resolved'), ['{"requestId":"user-question-1-abc","action":"accept","reason":"answered"}'])
+  assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待回答 1'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.question.respond posts answers by question index and names a settled request', async () => {
+  let settled = false
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/handoff\/user-questions$/, () => settled ? { status: 409, body: { ok: false } } : ok({ ok: true })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.question.respond', {
+    requestId: 'user-question-1-abc', action: 'accept',
+    answers: [{ selected: ['Red'] }, { selected: [], custom: '  blue  ' }]
+  }), { ok: true })
+  assert.deepEqual(await entry.worker.request('alma.question.respond', { requestId: 'user-question-1-abc', action: 'decline' }), { ok: true })
+  assert.deepEqual(entry.calls.filter(call => call.method === 'POST').map(call => [call.path, call.body]), [
+    ['/api/handoff/user-questions', {
+      requestId: 'user-question-1-abc',
+      response: { action: 'accept', answers: [{ selected: ['Red'] }, { selected: [], custom: 'blue' }] }
+    }],
+    ['/api/handoff/user-questions', { requestId: 'user-question-1-abc', response: { action: 'decline' } }]
+  ])
+  settled = true
+  assert.equal(await entry.worker.request('alma.question.respond', { requestId: 'user-question-1-abc', action: 'decline' }).catch((error: Error) => error.message), '该问题已处理或已过期')
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.question.respond', { requestId: 'bad id', action: 'decline' }).catch((error: Error) => error.message), '问题 ID 无效')
+  assert.equal(await entry.worker.request('alma.question.respond', bad<{ requestId: string; action: 'accept' }>({ requestId: 'user-question-1-abc', action: 'maybe' })).catch((error: Error) => error.message), '回答动作无效')
+  assert.equal(await entry.worker.request('alma.question.respond', { requestId: 'user-question-1-abc', action: 'accept' }).catch((error: Error) => error.message), '请先回答每个问题')
+  assert.equal(await entry.worker.request('alma.question.respond', { requestId: 'user-question-1-abc', action: 'accept', answers: [{ selected: [] }] }).catch((error: Error) => error.message), '请先回答每个问题')
+  assert.equal(await entry.worker.request('alma.question.respond', { requestId: ' ', action: 'decline' }).catch((error: Error) => error.message), '问题 不能为空')
   assert.equal(entry.calls.length, before)
   assert.deepEqual(entry.worker.refusals, [])
 })
