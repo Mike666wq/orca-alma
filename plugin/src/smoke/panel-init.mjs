@@ -38,7 +38,9 @@ const assets = new Map([
 
 // The panel-side shape of `window.orca`: no worker to answer and live settings/storage. `mode` picks
 // the document facade: `panel` is the sidebar's real shape (the editor facade whose document never
-// arrives), `editor` resolves as in a custom editor, `none` has no facade at all (control).
+// arrives), `editor` resolves as in a custom editor, `none` has no facade at all (control). A fourth
+// mode, `messages`, keeps that facade and answers the calls the per-message actions need (history,
+// status, models, and the three message requests) so their wiring can be exercised without Alma.
 const shim = mode => `(() => {
   const listeners = new Map()
   const storage = new Map()
@@ -63,6 +65,28 @@ const shim = mode => `(() => {
         if (name === 'alma.questions') return [{ requestId: 'user-question-smoke-1', threadId: 't-smoke', source: 'tool', title: 'Color', questions: [{ header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] }] }]
         if (name === 'alma.question.respond') return { ok: true }
         if (name === 'alma.search') return [{ id: 't-smoke', title: 'Smoke thread', workspaceId: null, workspaceName: 'Smoke project', model: null, updatedAt: 0, busy: false, matchCount: 3, hits: [{ messageId: 'm1', role: 'assistant', snippet: 'found in a message' }] }]
+        ${mode === 'messages' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.thread.open') return { opened: true }
+        if (name === 'alma.history') {
+          // The branch is the copied prefix of its parent, as Alma's own branch endpoint returns it.
+          const branch = input?.threadId === 't-branch'
+          const id = branch ? 't-branch' : 't-msg'
+          return {
+            thread: { id, title: branch ? 'Branch of Message actions' : 'Message actions', workspaceId: null, busy: false, updatedAt: branch ? 6 : 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: branch ? 't-msg' : null },
+            before: null,
+            messages: [
+              { id: id + '--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'first question' }] },
+              { id: id + '--a1', role: 'assistant', at: 2, parts: [{ kind: 'text', text: 'first answer' }], ...(branch ? {} : { versionIndex: 1, versionCount: 3 }) },
+              ...(branch ? [] : [{ id: id + '--a2', role: 'assistant', at: 3, parts: [{ kind: 'text', text: 'second answer' }] }])
+            ]
+          }
+        }
+        if (name === 'alma.message.version') return { changed: true }
+        if (name === 'alma.message.regenerate') return { model: null, steered: false }
+        if (name === 'alma.message.branch') return { id: 't-branch', title: 'Branch of Message actions', workspaceId: null, busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: 't-msg' }
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -95,7 +119,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -121,7 +145,8 @@ let failed = false
 const labels = {
   panel: 'editor document facade that never settles (sidebar)',
   editor: 'editor document facade that resolves (custom editor)',
-  none: 'no document facade (control)'
+  none: 'no document facade (control)',
+  messages: 'per-message actions with a history-bearing worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -378,6 +403,91 @@ async function checkQuestions() {
   }
 }
 
+// Per-message actions: a message with alternatives draws version arrows, every user or assistant
+// message offers retry/regenerate and branch, and a branch lands in the sidebar marked with its
+// parent. The `messages` shim answers the calls these actions make, so the wiring is exercised here.
+async function checkMessages() {
+  const label = 'message actions'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  try {
+    await page.goto(`${origin}/chat.html?mode=messages`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't-msg', title: 'Message actions', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+      [{ id: 'w1', name: 'Smoke project', path: '', default: true, extra: false }]
+    ))
+    // At this width the sidebar is off-canvas; open the project group and pick the thread.
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.click('.project-threads .nav-item')
+    const drawn = await page.waitForFunction(() => document.querySelectorAll('.message').length === 3, null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!drawn) {
+      failed = true
+      console.error(`FAIL  ${label}: the thread's messages did not render`)
+      return
+    }
+    const versions = await page.textContent('.message[data-message-id="t-msg--a1"] .message-versions').catch(() => null)
+    if (versions !== '‹2/3›') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected version control ${JSON.stringify(versions)}`)
+      return
+    }
+    await page.locator('.message[data-message-id="t-msg--a1"] .message-versions .message-action').nth(1).click()
+    const switched = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.message.version' && input?.threadId === 't-msg' && input?.messageId === 't-msg--a1' && input?.direction === 'next'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!switched) {
+      failed = true
+      console.error(`FAIL  ${label}: the next-version arrow did not reach the worker`)
+      return
+    }
+    await page.locator('.message[data-message-id="t-msg--a2"] .message-action').last().click()
+    const branched = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.message.branch' && input?.threadId === 't-msg' && input?.messageId === 't-msg--a2'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!branched) {
+      failed = true
+      console.error(`FAIL  ${label}: the branch action did not reach the worker`)
+      return
+    }
+    const marked = await page.waitForFunction(() => {
+      const mark = document.querySelector('.branch-mark')
+      return mark && mark.title === '分支自：Message actions'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!marked) {
+      failed = true
+      console.error(`FAIL  ${label}: the new branch is not marked in the sidebar`)
+      return
+    }
+    // Branching switches to the new thread, so the regenerate is taken from the copy it holds.
+    await page.locator('.message[data-message-id="t-branch--a1"] .message-action').first().click()
+    const regenerated = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.message.regenerate' && input?.threadId === 't-branch' && input?.messageId === 't-branch--a1'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!regenerated) {
+      failed = true
+      console.error(`FAIL  ${label}: regenerate did not reach the worker`)
+      return
+    }
+    const extra = (await asked('alma.message.regenerate')).length
+    if (extra !== 1) {
+      failed = true
+      console.error(`FAIL  ${label}: regenerate was posted ${extra} times`)
+      return
+    }
+    console.log(`ok    ${label}: version arrows switch, branch marks the new thread, regenerate targets its message once`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -386,6 +496,7 @@ try {
   await checkQuestions()
   await checkSearch()
   await checkFlags()
+  await checkMessages()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

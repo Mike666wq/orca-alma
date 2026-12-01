@@ -53,6 +53,8 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .nav-item .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nav-item .meta { flex: none; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .nav-item .folder { flex: none; color: var(--muted); font-size: 11px; }
+/* A thread branched from another: a quiet glyph after its title. */
+.branch-mark { flex: none; color: var(--muted); font-size: 11px; line-height: 1; }
 .nav-item[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
 .nav-item[aria-current="true"] :is(.meta, .folder) { color: inherit; opacity: .8; }
 .all-threads { margin-bottom: 2px; }
@@ -116,6 +118,15 @@ h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; 
 .message.streaming .message-meta::after { content: '●'; color: var(--accent); font-size: 7px; animation: stream-pulse 1.2s ease-in-out infinite; }
 @keyframes stream-pulse { 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .message.streaming .message-meta::after { animation: none; } }
+/* Per-message actions: version arrows, regenerate/retry and branch, revealed on hover or focus. */
+.message-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; opacity: 0; transition: opacity .12s ease; }
+.message:hover .message-actions, .message:focus-within .message-actions { opacity: 1; }
+@media (hover: none) { .message-actions { opacity: 1; } }
+.message-action { padding: 1px 6px; border-radius: 5px; color: var(--muted); font-size: 10.5px; font-weight: 500; line-height: 1.5; }
+.message-action:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.message-versions { display: inline-flex; align-items: center; gap: 1px; margin-right: 2px; }
+.message-versions .message-action { padding-inline: 4px; font-size: 12px; }
+.message-version-count { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .message.user .message-meta { justify-content: flex-end; margin-bottom: 4px; }
 .message p { margin: 0 0 10px; }
 .message p:last-child, .message > :last-child { margin-bottom: 0; }

@@ -124,7 +124,8 @@ function mapThread(t: any): AlmaThread {
     favorite: !!t.isFavorited,
     favoritePinned: !!t.isFavoritePinned,
     favoriteOrder: Number.isFinite(t.favoritePinnedOrder) ? t.favoritePinnedOrder : null,
-    pinSlot: Number.isInteger(slot) && slot >= 1 && slot <= 3 ? slot : null
+    pinSlot: Number.isInteger(slot) && slot >= 1 && slot <= 3 ? slot : null,
+    parentId: typeof t.parentThreadId === 'string' && t.parentThreadId ? t.parentThreadId : null
   }
 }
 
@@ -163,6 +164,16 @@ function mapPart(part: any): AlmaMessage['parts'][number] | null {
   return null
 }
 
+// Alma annotates each history row with its version slot: `versionCount > 1` means regenerate, edit or
+// retry left alternatives behind, and `versionIndex` says which one is on the active path.
+function versionFields(metadata: any): Pick<AlmaMessage, 'versionIndex' | 'versionCount'> {
+  if (!metadata || typeof metadata !== 'object') return {}
+  const index = Number(metadata.versionIndex)
+  const count = Number(metadata.versionCount)
+  if (!Number.isInteger(index) || !Number.isInteger(count) || count < 1 || index < 0 || index >= count) return {}
+  return count > 1 ? { versionIndex: index, versionCount: count } : {}
+}
+
 function mapMessage(row: any): AlmaMessage | null {
   const message = row.message || {}
   const parts: AlmaMessage['parts'] = []
@@ -173,7 +184,9 @@ function mapMessage(row: any): AlmaMessage | null {
   for (const item of row.metadata?.endResources ?? []) {
     parts.push({ kind: 'attachment', text: item.filename || item.name || item.title || '附件' })
   }
-  return parts.length ? { id: row.id, role: message.role || 'system', parts, at: Date.parse(row.createdAt || row.timestamp) || 0 } : null
+  return parts.length
+    ? { id: row.id, role: message.role || 'system', parts, at: Date.parse(row.createdAt || row.timestamp) || 0, ...versionFields(row.metadata) }
+    : null
 }
 
 // `message_added` is the same shape with one difference: its `id` is `<threadId>--<messageId>`, while
@@ -191,7 +204,11 @@ function mapStreamMessage(threadId: string, data: any): AlmaMessage | null {
     const mapped = mapPart(raw[index])
     if (mapped) parts.push({ ...mapped, index })
   }
-  return { id, role: typeof message.role === 'string' ? message.role : 'assistant', parts, at: Date.parse(message.createdAt || data.createdAt) || 0 }
+  return {
+    id, role: typeof message.role === 'string' ? message.role : 'assistant', parts,
+    at: Date.parse(message.createdAt || data.createdAt) || 0,
+    ...versionFields(data?.metadata)
+  }
 }
 
 function rawMessageId(data: any): string {
@@ -208,6 +225,8 @@ function mapMessages(rows: unknown): AlmaMessage[] {
 
 // Approval ids Alma makes (`tool-approval-<ms>-<rand>`); nothing else may be echoed back to it.
 const approvalIdPattern = /^[A-Za-z0-9_-]{1,160}$/
+// A message id is `<threadId>--<messageId>`: both halves are Alma's generated ids.
+const messageIdPattern = /^[A-Za-z0-9_-]{1,200}$/
 const approvalActions = new Set<AlmaApprovalAction>(['allow_once', 'allow_always', 'deny', 'deny_with_reason'])
 
 function text(value: unknown): string {
@@ -817,6 +836,62 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.thread.open', async ({ threadId }) => {
     await openInAlma(required(threadId, '会话 '))
     return { opened: true }
+  })
+  // Branching copies the conversation up to and including the chosen message into a new thread.
+  // Alma answers 201 with the whole new thread, which is what the panel switches to.
+  orca.panels.handle('alma.message.branch', async ({ threadId, messageId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const target = required(messageId, '消息 ')
+    if (!messageIdPattern.test(target)) throw new Error('消息 ID 无效')
+    const created = await api<any>(base, threadPath(id) + '/branch', 'POST', { targetMessageId: target }).catch((error: unknown) => {
+      // Alma distinguishes a missing thread from a message that is not in it; keep both readable.
+      if (!missing(error)) throw error
+      throw new Error('这段会话或其消息已不存在，无法创建分支')
+    })
+    if (!created?.id) throw new Error('Alma 未返回新分支会话')
+    threadChanged(created.id)
+    scheduleRefresh()
+    return mapThread(created)
+  })
+  // Versions are alternatives inside one message slot (a regenerate, an edit or a retry). Switching
+  // moves the thread's active path; the panel re-reads the history it now shows.
+  orca.panels.handle('alma.message.version', async ({ threadId, messageId, direction }) => {
+    const base = await baseUrl(orca)
+    const thread = required(threadId, '会话 ')
+    const id = required(messageId, '消息 ')
+    if (!messageIdPattern.test(id)) throw new Error('消息 ID 无效')
+    if (direction !== 'prev' && direction !== 'next') throw new Error('切换方向无效')
+    await api<{ activePath?: unknown }>(base, `/api/messages/${encodeURIComponent(id)}/switch-version`, 'POST', { direction }).catch((error: unknown) => {
+      if (!missing(error)) throw error
+      throw new Error('这条消息已不存在，请刷新会话')
+    })
+    threadChanged(thread)
+    scheduleRefresh()
+    return { changed: true }
+  })
+  // Regenerating goes over the thread socket, the same channel Alma's own window uses. `tools` is
+  // required for an ordinary turn: without it Alma runs the turn with no tools at all, rather than
+  // falling back to the thread's stored selection, so the auto sentinel keeps the normal behavior.
+  orca.panels.handle('alma.message.regenerate', async ({ threadId, messageId, model }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const target = optional(messageId, '消息')
+    if (target && !messageIdPattern.test(target)) throw new Error('消息 ID 无效')
+    const pick = optional(model, '模型')
+    const current = await openSocket(base)
+    const data = {
+      threadId: id,
+      userMessage: null,
+      ...(target ? { retryOfMessageId: target } : { regenerate: true }),
+      tools: ['__auto__'],
+      ...(pick && { model: pick })
+    }
+    current.send(JSON.stringify({ type: 'generate_response', data }))
+    tracked.add(id)
+    threadChanged(id)
+    scheduleRefresh()
+    return { model: pick ?? null, steered: false }
   })
   orca.panels.handle('alma.project.create', async ({ name, path }) => {
     const base = await baseUrl(orca)

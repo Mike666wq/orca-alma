@@ -25,6 +25,7 @@ const state = {
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
   approvals: new Map(), approvalBusy: '',
   questions: new Map(), questionBusy: '',
+  messageBusy: '',
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -246,6 +247,18 @@ function runningDot(thread) {
   return dot
 }
 
+// A thread Alma branched from another: the sidebar marks it, and its title says which one.
+function markBranch(item, thread) {
+  if (!thread.parentId) return
+  const mark = make('span', '⑂', 'branch-mark')
+  mark.setAttribute('aria-hidden', 'true')
+  const source = state.catalog.threads.find(candidate => candidate.id === thread.parentId)
+  const note = source ? `分支自：${source.title}` : '这是一条分支会话'
+  mark.title = note
+  item.title = `${item.title} · ${note}`
+  item.append(mark)
+}
+
 function renderNavigation() {
   const query = $('thread-search').value
   const builtWithQuery = !!query
@@ -262,6 +275,7 @@ function renderNavigation() {
     const item = navigationItem(thread.title, thread.favorite ? '★' : '', '', thread.id === state.selected, () => chooseThread(thread))
     const dot = runningDot(thread)
     if (dot) item.prepend(dot)
+    markBranch(item, thread)
     return item
   }
   const flagItem = (thread, prefix) => {
@@ -269,6 +283,7 @@ function renderNavigation() {
     item.title = `${thread.title} · ${projectFor(thread.workspaceId)?.name || '未分类'}`
     const dot = runningDot(thread)
     if (dot) item.prepend(dot)
+    markBranch(item, thread)
     return item
   }
   const flagSection = (label, threads, prefix) => {
@@ -738,7 +753,10 @@ function renderMarkdown(text) {
 
 const messageViews = new Map()
 function messageView(message) {
-  const signature = JSON.stringify(message)
+  // The busy state is part of the signature: a regenerate, a version switch or a branch starts and
+  // ends, and the action row's disabled state has to follow without rebuilding the whole transcript.
+  const blocked = busy() || !!state.messageBusy
+  const signature = JSON.stringify([message, blocked, state.messageBusy === message.id])
   const existing = messageViews.get(message.id)
   if (existing?.signature === signature) return existing.element
   const role = message.role === 'user' ? 'user' : 'assistant'
@@ -752,6 +770,8 @@ function messageView(message) {
     time.title = date.toLocaleString()
     headline.append(time)
   }
+  const actions = messageActions(message)
+  if (actions) headline.append(actions)
   element.append(headline)
   const states = { 'output-available': '完成', 'output-error': '失败', 'input-available': '执行中', 'input-streaming': '准备中', 'approval-requested': '等待批准', 'output-denied': '已拒绝' }
   for (const part of message.parts) {
@@ -760,6 +780,105 @@ function messageView(message) {
   }
   messageViews.set(message.id, { signature, element })
   return element
+}
+
+// Alma's own per-message actions: version arrows for a message with alternatives, regenerate for a
+// reply, retry for a user message, and branch for either. They stay hidden until the message is
+// hovered (or focused), so the transcript reads the same as before.
+function messageActions(message) {
+  const streaming = !!message.streaming
+  const locked = streaming || busy() || !!state.messageBusy
+  const count = message.versionCount || 0
+  const index = message.versionIndex || 0
+  const row = make('div', '', 'message-actions')
+  if (count > 1) {
+    const versions = make('span', '', 'message-versions')
+    const prev = button('‹', 'message-action', () => void switchVersion(message, 'prev'))
+    const next = button('›', 'message-action', () => void switchVersion(message, 'next'))
+    for (const item of [prev, next]) item.disabled = locked
+    prev.title = '上一个版本'
+    next.title = '下一个版本'
+    prev.setAttribute('aria-label', `上一个版本，当前第 ${index + 1} 个，共 ${count} 个`)
+    next.setAttribute('aria-label', `下一个版本，当前第 ${index + 1} 个，共 ${count} 个`)
+    versions.append(prev, make('span', `${index + 1}/${count}`, 'message-version-count'), next)
+    row.append(versions)
+  }
+  if (message.role === 'user' || message.role === 'assistant') {
+    const label = message.role === 'user' ? '重试' : '重新生成'
+    const retry = button(label, 'message-action', () => void regenerate(message))
+    retry.disabled = locked
+    retry.title = message.role === 'user' ? '从这条消息重新生成回复' : '重新生成这条回复'
+    const branch = button('分支', 'message-action', () => void branchFrom(message))
+    branch.disabled = locked
+    branch.title = '从这条消息创建分支会话'
+    row.append(retry, branch)
+  }
+  return row.children.length ? row : null
+}
+
+// Versions of one message slot; Alma switches the thread's active path, so the transcript is re-read.
+async function switchVersion(message, direction) {
+  const id = state.selected
+  if (!id || state.messageBusy) return
+  state.messageBusy = message.id
+  renderMessages('auto')
+  try {
+    await call('alma.message.version', { threadId: id, messageId: message.id, direction })
+    if (state.selected === id) await syncThread()
+  } catch (error) {
+    if (state.selected === id) showFeedback(errorText(error), true)
+  } finally {
+    state.messageBusy = ''
+    if (state.selected === id) renderMessages('auto')
+  }
+}
+
+async function regenerate(message) {
+  const id = state.selected
+  if (!id || state.messageBusy || busy()) return
+  state.messageBusy = message.id
+  renderMessages('auto')
+  showFeedback()
+  try {
+    const model = activeDraft().model || undefined
+    // Both roles target the message itself: Alma replays the turn that produced it, so a reply is
+    // replaced in place rather than an extra answer being appended after the thread's last message.
+    const result = await call('alma.message.regenerate', {
+      threadId: id, messageId: message.id, ...(model && { model })
+    })
+    if (state.selected !== id) return
+    state.lastModel = result?.model || state.lastModel
+    state.run = { busy: true, state: 'running', optimistic: true }
+    state.sentAt = Date.now()
+    renderHeader()
+    jumpLatest()
+    void syncThread()
+  } catch (error) {
+    if (state.selected === id) showFeedback(errorText(error), true)
+  } finally {
+    state.messageBusy = ''
+    if (state.selected === id) renderMessages('auto')
+  }
+}
+
+// A branch is a new thread in the same project: list it, then open it the way a new chat opens.
+async function branchFrom(message) {
+  const id = state.selected
+  if (!id || state.messageBusy) return
+  state.messageBusy = message.id
+  renderMessages('auto')
+  showFeedback()
+  try {
+    const thread = await call('alma.message.branch', { threadId: id, messageId: message.id })
+    addThread(thread)
+    showFeedback(`已从这条消息创建分支：${thread.title}`)
+    chooseThread(thread)
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.messageBusy = ''
+    renderMessages('auto')
+  }
 }
 
 const nearBottom = () => transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 55

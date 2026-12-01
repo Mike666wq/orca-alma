@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.7.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.8.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -38,6 +38,7 @@ contain Alma; it only talks to it.
 | Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 待回答 N` while N questions wait for an answer, `Alma · 待处理 N` when both do, `Alma · 离线` when Alma cannot be reached. |
 | Search | Explorer search box | Filters listed titles as you type, then adds message matches from Alma's full-text index. |
 | Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
+| Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
@@ -256,6 +257,36 @@ Alma still decides when to ask: subagent, cron and channel threads decline these
 automatically, and the default timeout is 10 minutes (30 at most). The Workbench only displays
 the request and returns the answer.
 
+### Branches, versions and regeneration
+
+Each message in the transcript grows a small action row on hover (or on focus, and always on
+touch screens), matching what Alma's own window offers:
+
+- **Version arrows** — `‹ n/m ›` appears on a message Alma stores several alternatives for: a
+  regenerate, an edit or a retry keeps its version beside the original in the same slot, and
+  only one sits on the thread's active path. The arrows post
+  `POST /api/messages/:messageId/switch-version` with `{direction}`, and the worker then
+  re-reads the thread, so the transcript shows whichever version is now active. Alma leaves
+  the path untouched if the message it is asked about is not on the active path, so the arrows
+  are drawn only for messages the history returned.
+- **重新生成** on an assistant reply re-runs the turn that produced it, replacing that reply in
+  place even when it is not the thread's last message. **重试** on a user message re-runs from
+  that point: Alma treats a `retryOfMessageId` naming a message before the trailing one as a
+  fresh branch of the turn, and one naming the trailing user message as a plain regenerate.
+  Both go over the thread WebSocket as a `generate_response` frame — the same channel Alma's
+  own window uses — with the composer's chosen model when one is picked. The frame always
+  carries `tools: ['__auto__']`: without a `tools` array Alma runs the turn with **no** tools
+  rather than falling back to the thread's stored selection, so the auto sentinel is what keeps
+  a regenerate behaving like a normal turn.
+- **分支** copies the conversation up to and including the chosen message into a new thread
+  (`POST /api/threads/:id/branch` with `{targetMessageId}`). The worker maps the thread Alma
+  returns, the panel lists it and switches to it. A thread Alma reports a `parentThreadId` for
+  is drawn in the explorer with a `⑂` marker whose tooltip names its parent.
+
+Every action is disabled while a turn runs or another message action is in flight, so two
+writes cannot race. Alma's own window and this panel stay in step through the usual
+`thread_updated` broadcast and the panel's refresh.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -313,8 +344,10 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
+        │       POST /api/threads/:id/branch · /api/messages/:id/switch-version
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
-        │                                       stream into the transcript; stop_generation stops a turn)
+        │                                       stream into the transcript; stop_generation stops a turn;
+        │                                       generate_response regenerates or retries a turn)
         │       /ws/handoff/tool-approvals    (tool requests waiting for allow/deny)
         │       /ws/handoff/user-questions    (questions waiting for an answer)
         ▼
@@ -347,7 +380,7 @@ the launching client's normal permission model; the bridge adds no prompts of it
 | | Plugin (native API) | Bridge (bot delegation) |
 |---|---|---|
 | Who initiates | You, in the UI | An agent, as a tool call |
-| Surface | Projects, threads, messages, models, stop | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
+| Surface | Projects, threads, messages, models, stop, per-message versions/regenerate/branch | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
 | Needs `alma` CLI | No | Yes |
 | Needs Node on PATH | No (Orca's worker Node) | Yes (Orca starts `node bridge/server.mjs`) |
 | Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `deepseek:deepseek-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; no Orca-launched agent exercised it |
@@ -460,6 +493,38 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.8.0 — branches, versions and regeneration
+
+- Every transcript message now carries the actions Alma's own window offers, shown on hover
+  (or focus, and always on touch): version arrows `‹ n/m ›` for a message with alternatives
+  (a regenerate, edit or retry), **重新生成** on a reply and **重试** on a user message, and
+  **分支** on either. All of them are disabled while a turn runs or another action is in
+  flight, so two writes cannot race.
+- Version arrows post `POST /api/messages/:id/switch-version` and re-read the thread. Regenerate
+  and retry send a `generate_response` frame over `/ws/threads` — the channel Alma's own window
+  uses — and always include `tools: ['__auto__']`, because an omitted `tools` array makes Alma
+  run the turn with no tools at all instead of keeping the thread's selection. Branching posts
+  `POST /api/threads/:id/branch`, lists the thread Alma returns and switches to it; a thread
+  with a `parentThreadId` is drawn in the explorer with a `⑂` marker naming its parent.
+- Verified 2026-12-02: 42 plugin tests passed (six new: branch mapping and both 404 wordings,
+  version switching with its two refusals, the exact `generate_response` frames with no target,
+  a reply target and a user-message target with a model, and an unavailable socket); TypeScript
+  reported zero errors;
+  `orca plugin check` was clean; all eleven startup checks passed (the new one switches
+  versions, branches, proves the `⑂` marker and posts one regenerate from the branch); and the
+  live browser smoke run passed all 14 checks. On the desktop, the installed 0.8.0 panel showed
+  the action row on every message of a real smoke thread (`deepseek:deepseek-flash`); with
+  **DeepSeek V4.1 Flash** picked in the composer, **重新生成** on the first reply replaced it in
+  place — the thread's four messages became five, the reply gained `‹ 2/2 ›` and the arrows
+  switched it back to `1/2` and re-read the transcript, which matched Alma's API. **分支** on
+  that reply created a two-message branch (`parentThreadId` set to the source), opened it, and
+  the explorer drew it with the `⑂` marker; a branch taken from a user message held that one
+  message, as Alma copies up to and including the target. The screenshot is
+  `.local/desktop-messages-080.png` (ignored). One fix came out of the desktop pass: regenerate
+  used to send `regenerate: true` for a reply, which asks Alma to regenerate the thread's
+  *trailing* answer, so an older reply grew an extra answer at the end instead of being
+  replaced; both roles now target their message with `retryOfMessageId`.
 
 ### 0.7.0 — answering Alma's questions
 
@@ -661,7 +726,6 @@ and is not migrated into 0.3.
 ### Later
 
 - Rich attachments in messages (images and files beyond today's name-only chips).
-- Branching and regeneration of a turn.
 - Alma-native agents and project settings (managed agent profiles, project card and run
   configuration) from the plugin.
 - Orca bot delegation. Driving Alma *through* an Orca bot as the plugin's backend is **not
@@ -708,7 +772,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0` and `v0.7.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0` and `v0.8.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

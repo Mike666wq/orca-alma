@@ -17,6 +17,8 @@ export type AlmaThread = {
   favoritePinned: boolean
   favoriteOrder: number | null
   pinSlot: number | null
+  // The thread this one was branched from, when it was: the sidebar marks it.
+  parentId: string | null
 }
 
 export type AlmaPart = {
@@ -28,7 +30,17 @@ export type AlmaPart = {
   index?: number
 }
 
-export type AlmaMessage = { id: string; role: string; parts: AlmaPart[]; at: number }
+// `versionIndex`/`versionCount` describe Alma's version slot for the message: a regenerate, an edit or
+// a retry stores the alternative beside the original, and only one of them sits on the active path.
+// They are present only when Alma supplies them (history rows and streamed `message_added` frames do).
+export type AlmaMessage = {
+  id: string
+  role: string
+  parts: AlmaPart[]
+  at: number
+  versionIndex?: number
+  versionCount?: number
+}
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -116,6 +128,20 @@ export type AlmaRequests = {
   'alma.thread.favoritePin': { input: { threadId: string; pinned: boolean; order: number | null }; output: AlmaThread }
   'alma.thread.sidebarPin': { input: { threadId: string; slot: number | null }; output: AlmaThread }
   'alma.thread.open': { input: { threadId: string }; output: { opened: boolean } }
+  // Branch a thread at a message: Alma copies the conversation up to and including it into a new
+  // thread, and that thread is the reply.
+  'alma.message.branch': { input: { threadId: string; messageId: string }; output: AlmaThread }
+  // Move along the versions of one message slot; Alma answers with the thread's new active path.
+  'alma.message.version': {
+    input: { threadId: string; messageId: string; direction: 'prev' | 'next' }
+    output: { changed: boolean }
+  }
+  // Replay the turn that produced a message: Alma replaces that reply (or retries from a user
+  // message) in place. Without a message the thread's trailing reply is regenerated.
+  'alma.message.regenerate': {
+    input: { threadId: string; messageId?: string; model?: string }
+    output: AlmaSend
+  }
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {

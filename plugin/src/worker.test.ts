@@ -300,7 +300,7 @@ test('alma.thread.create sends only the given scope and model, and verifies the 
     ['GET', '/api/workspaces/w1', undefined],
     ['POST', '/api/threads', { title: 'Hi', workspaceId: 'w1', model: 'p:m1' }]
   ])
-  assert.deepEqual(thread, { id: 't9', title: 'Hi', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-04-04T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null })
+  assert.deepEqual(thread, { id: 't9', title: 'Hi', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-04-04T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null })
   // No scope, no model: exactly the title, so Alma's own defaults apply (no undefined, no null).
   calls.length = 0
   await worker.request('alma.thread.create', bad<{ title: string; workspaceId?: string; model?: string }>({ title: 'Loose', workspaceId: null, model: null }))
@@ -457,7 +457,7 @@ test('alma.thread.update sends only what changed', async () => {
 
 test('thread flags: favorite, favorite pin and sidebar pin write the fields Alma uses', async () => {
   const listed = { id: 't1', title: 'First', workspaceId: 'w1', updatedAt: '2026-02-02T00:00:00.000Z', model: 'p:m1' }
-  const mapped = { id: 't1', title: 'First', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-02-02T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null }
+  const mapped = { id: 't1', title: 'First', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-02-02T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }
   const { worker, calls } = await mount([
     ...catalogRoutes(),
     [/^PUT \/api\/threads\/t1$/, body => ok({ ...listed, ...body })],
@@ -767,4 +767,102 @@ test('alma.question.respond posts answers by question index and names a settled 
   assert.equal(await entry.worker.request('alma.question.respond', { requestId: ' ', action: 'decline' }).catch((error: Error) => error.message), '问题 不能为空')
   assert.equal(entry.calls.length, before)
   assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.message.branch posts the target message and returns the new thread Alma created', async () => {
+  const branch = {
+    id: 'b1', title: 'Branch of First - list', workspaceId: 'w1', parentThreadId: 't1', updatedAt: '2026-05-05T00:00:00.000Z', model: 'p:m1'
+  }
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/branch$/, body => ok({ ...branch, title: `${branch.title} ${body.targetMessageId}` }, 201)]
+  ])
+  assert.deepEqual(await worker.request('alma.message.branch', { threadId: 't1', messageId: 't1--m7' }), {
+    id: 'b1', title: 'Branch of First - list t1--m7', workspaceId: 'w1', busy: false,
+    updatedAt: Date.parse('2026-05-05T00:00:00.000Z'), model: 'p:m1',
+    favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: 't1'
+  })
+  assert.deepEqual(calls.at(-1)!.body, { targetMessageId: 't1--m7' })
+  // Nothing reaches Alma for an invalid shape, and a missing thread or message reads as such.
+  const before = calls.length
+  assert.equal(await worker.request('alma.message.branch', { threadId: 't1', messageId: ' ' }).catch((error: Error) => error.message), '消息 不能为空')
+  assert.equal(await worker.request('alma.message.branch', { threadId: 't1', messageId: '../m7' }).catch((error: Error) => error.message), '消息 ID 无效')
+  assert.equal(calls.length, before)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.message.branch names a thread or message Alma no longer has', async () => {
+  const { worker } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/branch$/, () => ({ status: 404, body: { error: 'Target message not found in source thread' } })],
+    [/^POST \/api\/threads\/t2\/branch$/, () => ({ status: 404, body: { error: 'Source thread not found' } })],
+    [/^POST \/api\/threads\/t3\/branch$/, () => ({ status: 500, body: { error: 'Failed to branch thread: disk full' } })]
+  ])
+  assert.equal(await worker.request('alma.message.branch', { threadId: 't1', messageId: 't1--gone' }).catch((error: Error) => error.message), '这段会话或其消息已不存在，无法创建分支')
+  assert.equal(await worker.request('alma.message.branch', { threadId: 't2', messageId: 't2--m1' }).catch((error: Error) => error.message), '这段会话或其消息已不存在，无法创建分支')
+  // Anything else keeps Alma's own wording.
+  assert.equal(await worker.request('alma.message.branch', { threadId: 't3', messageId: 't3--m1' }).catch((error: Error) => error.message), 'Failed to branch thread: disk full')
+})
+
+test('alma.message.version moves along a message slot and refreshes the thread it names', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/messages\/t1--m7\/switch-version$/, body => ok({ activePath: ['t1--m6', body.direction === 'prev' ? 't1--m7a' : 't1--m7'] })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.message.version', { threadId: 't1', messageId: 't1--m7', direction: 'prev' }), { changed: true })
+  assert.deepEqual(entry.calls.at(-1)!.body, { direction: 'prev' })
+  assert.deepEqual(await entry.worker.request('alma.message.version', { threadId: 't1', messageId: 't1--m7', direction: 'next' }), { changed: true })
+  assert.deepEqual(entry.calls.at(-1)!.body, { direction: 'next' })
+  await sleep(250)
+  assert.ok(posts(entry, 'alma.thread.changed').includes('{"threadId":"t1"}'))
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.message.version', { threadId: 't1', messageId: 't1--m7', direction: bad<'prev'>('sideways') }).catch((error: Error) => error.message), '切换方向无效')
+  assert.equal(await entry.worker.request('alma.message.version', { threadId: 't1', messageId: 'bad id', direction: 'prev' }).catch((error: Error) => error.message), '消息 ID 无效')
+  assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.message.version names a message Alma no longer has', async () => {
+  const { worker } = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/messages\/t1--gone\/switch-version$/, () => ({ status: 404, body: { error: 'Message not found' } })]
+  ])
+  assert.equal(await worker.request('alma.message.version', { threadId: 't1', messageId: 't1--gone', direction: 'prev' }).catch((error: Error) => error.message), '这条消息已不存在，请刷新会话')
+})
+
+test('alma.message.regenerate sends one generate_response frame that keeps automatic tool selection', async () => {
+  const entry = await mount(catalogRoutes())
+  await sleep(10)
+  const socket = threadSocket()
+  // The last reply: regenerate it in place.
+  assert.deepEqual(await entry.worker.request('alma.message.regenerate', { threadId: 't1' }), { model: null, steered: false })
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!), {
+    type: 'generate_response',
+    data: { threadId: 't1', userMessage: null, regenerate: true, tools: ['__auto__'] }
+  })
+  // An older reply: target it, so Alma replaces that reply rather than appending another answer.
+  await entry.worker.request('alma.message.regenerate', { threadId: 't1', messageId: 't1--a2' })
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!), {
+    type: 'generate_response',
+    data: { threadId: 't1', userMessage: null, retryOfMessageId: 't1--a2', tools: ['__auto__'] }
+  })
+  // A user message: retry from there, with a model when one was chosen.
+  await entry.worker.request('alma.message.regenerate', { threadId: 't1', messageId: 't1--m9', model: 'p:m1' })
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!), {
+    type: 'generate_response',
+    data: { threadId: 't1', userMessage: null, retryOfMessageId: 't1--m9', tools: ['__auto__'], model: 'p:m1' }
+  })
+  // `tools` is not optional: without it Alma runs the turn with no tools at all.
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)!).data.tools, ['__auto__'])
+  const before = socket.sent.length
+  assert.equal(await entry.worker.request('alma.message.regenerate', { threadId: 't1', messageId: '../m9' }).catch((error: Error) => error.message), '消息 ID 无效')
+  assert.equal(await entry.worker.request('alma.message.regenerate', { threadId: ' ' }).catch((error: Error) => error.message), '会话 不能为空')
+  assert.equal(socket.sent.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.message.regenerate refuses when the thread socket cannot be established', async () => {
+  const { worker } = await mount(catalogRoutes(), {}, { failSocket: true })
+  assert.equal(await worker.request('alma.message.regenerate', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 实时连接未建立，请稍后重试')
+  assert.deepEqual(worker.refusals, [])
 })
