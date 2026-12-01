@@ -217,6 +217,46 @@ test('alma.history ends the paging cursor and names a thread Alma no longer has'
   assert.equal(await worker.request('alma.history', { threadId: ' ' }).catch((error: Error) => error.message), '会话 不能为空')
 })
 
+test("alma.search asks Alma's index for metadata and snippets, and maps only usable rows", async () => {
+  const found = [
+    { id: 't1', title: 'First', workspaceId: 'w1', workspaceName: 'Orca Smoke', model: 'p:m1', isGenerating: true, updatedAt: '2026-02-02T00:00:00.000Z', matchCount: 4, hits: [
+      { messageId: 'm1', role: 'user', snippet: 'hello there' },
+      { messageId: 'm2', role: 'assistant', snippet: 'hi' },
+      { messageId: 3, snippet: 'no message id' }
+    ] },
+    { id: 't2', title: '', workspaceId: null, updatedAt: '2026-03-03T00:00:00.000Z', hits: 'not a list' },
+    { title: 'no id' }
+  ]
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/search\/threads$/, () => ok(found)]
+  ])
+  assert.deepEqual(await worker.request('alma.search', { query: '  hello  ' }), [
+    {
+      id: 't1', title: 'First', workspaceId: 'w1', workspaceName: 'Orca Smoke', model: 'p:m1',
+      updatedAt: Date.parse('2026-02-02T00:00:00.000Z'), busy: true, matchCount: 4,
+      hits: [{ messageId: 'm1', role: 'user', snippet: 'hello there' }, { messageId: 'm2', role: 'assistant', snippet: 'hi' }]
+    },
+    {
+      id: 't2', title: '未命名会话', workspaceId: null, workspaceName: null, model: null,
+      updatedAt: Date.parse('2026-03-03T00:00:00.000Z'), busy: false, matchCount: 1, hits: []
+    }
+  ])
+  assert.equal(calls.at(-1)!.path, '/api/search/threads?q=hello&limit=20&hits=2&metadataOnly=1')
+  await worker.request('alma.search', { query: 'hello', limit: 5, workspaceId: 'w1' })
+  assert.equal(calls.at(-1)!.path, '/api/search/threads?q=hello&limit=5&hits=2&metadataOnly=1&workspaceId=w1')
+  await worker.request('alma.search', bad<{ query: string; limit?: number }>({ query: 'hello', limit: 999 }))
+  assert.match(calls.at(-1)!.path, /limit=50/)
+  assert.equal(await worker.request('alma.search', { query: '   ' }).catch((error: Error) => error.message), '搜索词不能为空')
+  assert.equal(await worker.request('alma.search', { query: 'x'.repeat(201) }).catch((error: Error) => error.message), '搜索词过长（最多 200 个字符）')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.search names an Alma too old for the endpoint', async () => {
+  const { worker } = await mount(catalogRoutes())
+  assert.equal(await worker.request('alma.search', { query: 'hello' }).catch((error: Error) => error.message), '这个 Alma 版本不支持会话搜索')
+})
+
 test('alma.status and alma.stop need a live socket, and stop sends one frame for that thread', async () => {
   const entry = await mount([...catalogRoutes(), [/^GET \/api\/threads\/t1\/run-status$/, () => ok({ busy: true, state: 'running' })]])
   assert.deepEqual(await entry.worker.request('alma.status', { threadId: 't1' }), { busy: true, state: 'running' })

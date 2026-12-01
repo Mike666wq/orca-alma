@@ -4,7 +4,7 @@ import { homedir, platform } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaThread, AlmaWorkspace
+  AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaCatalog, AlmaMessage, AlmaModel, AlmaRun, AlmaSearchHit, AlmaThread, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -120,6 +120,26 @@ function mapThread(t: any): AlmaThread {
     updatedAt: Date.parse(t.updatedAt || t.createdAt) || 0,
     model: t.model || null,
     favorite: !!t.isFavorited
+  }
+}
+
+function mapSearchHit(t: any): AlmaSearchHit | null {
+  if (!t || typeof t.id !== 'string' || !t.id) return null
+  const hits = Array.isArray(t.hits)
+    ? t.hits.flatMap((hit: any) => hit && typeof hit.messageId === 'string' && typeof hit.snippet === 'string'
+      ? [{ messageId: hit.messageId, role: typeof hit.role === 'string' ? hit.role : 'unknown', snippet: hit.snippet }]
+      : [])
+    : []
+  return {
+    id: t.id,
+    title: typeof t.title === 'string' && t.title ? t.title : '未命名会话',
+    workspaceId: typeof t.workspaceId === 'string' && t.workspaceId ? t.workspaceId : null,
+    workspaceName: typeof t.workspaceName === 'string' && t.workspaceName ? t.workspaceName : null,
+    model: typeof t.model === 'string' && t.model ? t.model : null,
+    updatedAt: Date.parse(t.updatedAt || t.createdAt) || 0,
+    busy: !!t.isGenerating,
+    matchCount: Number.isFinite(t.matchCount) && t.matchCount > 0 ? t.matchCount : 1,
+    hits
   }
 }
 
@@ -556,6 +576,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       messages: mapMessages(rows),
       before: typeof data.messagesOffset === 'number' && data.messagesOffset > 0 && rows[0] ? String(rows[0].id) : null
     }
+  })
+  orca.panels.handle('alma.search', async ({ query, limit, workspaceId }) => {
+    const base = await baseUrl(orca)
+    const text = required(query, '搜索词').trim()
+    if (text.length > 200) throw new Error('搜索词过长（最多 200 个字符）')
+    // Alma caps the result list itself; asking for metadata and two snippets keeps the reply small.
+    const count = Math.min(50, Math.max(1, Math.trunc(Number(limit)) || 20))
+    const scope = optional(workspaceId, '项目')
+    const params = new URLSearchParams({ q: text, limit: String(count), hits: '2', metadataOnly: '1' })
+    if (scope) params.set('workspaceId', scope)
+    const rows = await api<unknown>(base, `/api/search/threads?${params}`).catch((error: unknown) => {
+      throw missing(error) ? new Error('这个 Alma 版本不支持会话搜索') : error
+    })
+    if (!Array.isArray(rows)) throw new Error('Alma 返回的搜索结果无法读取')
+    return rows.map(mapSearchHit).filter((hit): hit is AlmaSearchHit => hit !== null)
   })
   orca.panels.handle('alma.status', async ({ threadId }) => getStatus(await baseUrl(orca), required(threadId, '会话 ')))
   orca.panels.handle('alma.thread.create', async ({ title, workspaceId, model }) => {

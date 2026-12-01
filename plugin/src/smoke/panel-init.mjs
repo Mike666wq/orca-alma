@@ -54,12 +54,13 @@ const shim = mode => `(() => {
   window.orca = {
     api: { major: 1, minor: 6 }, locale: 'zh-CN', on: () => ({ dispose() {} }),
     plugin: {
-      // Only the approval calls answer; everything else (the catalog, models, history) hangs, which
-      // keeps the test independent of the worker and of Alma.
+      // Only the approval and search calls answer; everything else (the catalog, models, history)
+      // hangs, which keeps the test independent of the worker and of Alma.
       request: async (name, input) => {
         calls.push(['request', name, input])
         if (name === 'alma.approvals') return [{ requestId: 'tool-approval-smoke-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' }]
         if (name === 'alma.approval.respond') return { ok: true }
+        if (name === 'alma.search') return [{ id: 't-smoke', title: 'Smoke thread', workspaceId: null, workspaceName: 'Smoke project', model: null, updatedAt: 0, busy: false, matchCount: 3, hits: [{ messageId: 'm1', role: 'assistant', snippet: 'found in a message' }] }]
         return never()
       },
       on: (name, listener) => {
@@ -215,11 +216,71 @@ async function checkApprovals() {
   }
 }
 
+// The search box filters titles locally, then asks the worker for message matches; a hit opens its
+// thread even when the catalog has not listed it.
+async function checkSearch() {
+  const label = 'message search'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`, { waitUntil: 'load' })
+    // At this width the sidebar is off-canvas: open it before typing into its search box.
+    await page.click('#show-explorer')
+    await page.fill('#thread-search', 'found')
+    const shown = await page.waitForSelector('.search-hit', { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) {
+      failed = true
+      console.error(`FAIL  ${label}: a message match did not render`)
+      return
+    }
+    const text = await page.textContent('.search-hit')
+    if (!text.includes('Smoke thread') || !text.includes('found in a message')) {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected hit text ${JSON.stringify(text)}`)
+      return
+    }
+    const asked = await page.evaluate(() => (window.__smoke.requests() || []).some(([name, input]) => name === 'alma.search' && input?.query === 'found'))
+    if (!asked) {
+      failed = true
+      console.error(`FAIL  ${label}: the worker was not asked to search`)
+      return
+    }
+    await page.click('.search-hit')
+    const opened = await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'Smoke thread', null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!opened) {
+      failed = true
+      console.error(`FAIL  ${label}: the hit did not open its thread`)
+      return
+    }
+    // Clearing the box must also drop the matches, not leave them under an empty query. Choosing a
+    // thread closed the drawer at this width, so open it again first.
+    await page.click('#show-explorer')
+    await page.fill('#thread-search', '')
+    const cleared = await page.waitForFunction(() => !document.querySelector('.search-results'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!cleared) {
+      failed = true
+      console.error(`FAIL  ${label}: cleared query left its results on screen`)
+      return
+    }
+    console.log(`ok    ${label}: a hit renders, reaches the worker, opens its thread, and clears with the query`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
   await check('none')
   await checkApprovals()
+  await checkSearch()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

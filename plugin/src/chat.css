@@ -72,6 +72,14 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .extra-row { color: var(--muted); font-size: 11.5px; }
 .extra-row:hover { color: var(--ink); }
 .nav-empty { padding: 5px 8px; color: var(--muted); font-size: 11.5px; }
+/* Message matches from Alma's index, above the project list while a query is active. */
+.search-results { display: grid; gap: 1px; margin: 0 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.search-hit { flex-direction: column; align-items: stretch; gap: 1px; }
+.search-hit-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.search-hit-project { color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-hit-snippet { color: var(--muted); font-size: 11px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.search-hit[aria-current="true"] :is(.search-hit-project, .search-hit-snippet) { color: inherit; opacity: .8; }
+.search-error { color: var(--danger); }
 .connection { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .dot[data-state="online"] { background: var(--good); }

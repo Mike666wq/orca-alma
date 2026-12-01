@@ -36,6 +36,20 @@ export type AlmaRun = {
 export type AlmaCatalog = { workspaces: AlmaWorkspace[]; threads: AlmaThread[] }
 export type AlmaHistory = { thread: AlmaThread; messages: AlmaMessage[]; before: string | null }
 export type AlmaSend = { model: string | null; steered: boolean }
+
+// One thread Alma's full-text index matched, narrowed to what the sidebar draws: metadata, how many
+// messages matched, and up to a few short snippets around the best matches.
+export type AlmaSearchHit = {
+  id: string
+  title: string
+  workspaceId: string | null
+  workspaceName: string | null
+  model: string | null
+  updatedAt: number
+  busy: boolean
+  matchCount: number
+  hits: { messageId: string; role: string; snippet: string }[]
+}
 export type AlmaStreamDelta = { threadId: string; messageId: string; seq: number; partIndex: number; text: string }
 export type AlmaStreamAdded = { threadId: string; message: AlmaMessage }
 
@@ -67,6 +81,7 @@ export type AlmaRequests = {
   'alma.catalog': { input: Record<string, never>; output: AlmaCatalog }
   'alma.models': { input: Record<string, never>; output: AlmaModel[] }
   'alma.history': { input: { threadId: string; before?: string }; output: AlmaHistory }
+  'alma.search': { input: { query: string; limit?: number; workspaceId?: string }; output: AlmaSearchHit[] }
   'alma.status': { input: { threadId: string }; output: AlmaRun }
   'alma.thread.create': { input: { title: string; workspaceId?: string; model?: string }; output: AlmaThread }
   'alma.send': { input: { threadId: string; prompt: string; model?: string }; output: AlmaSend }

@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.4.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.5.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -36,6 +36,7 @@ contain Alma; it only talks to it.
 | New-file kind **Alma 会话工作台** | Tab-bar **+** menu and the Command Palette | Creates an untitled `.alma-chat` file in the active workspace, which opens in the editor above. |
 | Panel **Alma** (bot icon) | Right sidebar activity bar | The same UI as a sidebar panel: the [fallback](#right-panel-fallback) when you don't want an editor tab. |
 | Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 离线` when Alma cannot be reached. |
+| Search | Explorer search box | Filters listed titles as you type, then adds message matches from Alma's full-text index. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -169,6 +170,18 @@ the id as the single argument; only macOS registers the scheme, so elsewhere the
 with a message). **■ 停止** stops the running turn; it needs the live WebSocket and is
 disabled while offline.
 
+### Searching messages
+
+The explorer's search box does two things. As you type it filters the listed threads by
+title, without asking Alma. After a quarter-second pause it also asks Alma's full-text index
+(`GET /api/search/threads`) and draws a **消息匹配** section above the projects: each row is a
+thread whose messages matched, with its project, how many messages matched, and the first
+snippet. **Enter** opens the first match, and a row opens its thread even when the catalog
+has not listed it. A query shorter than two characters stays local; a failed search (an Alma
+too old for the endpoint, or a query the server refuses) is shown in the section instead of
+results, and the title filter keeps working. The worker asks for metadata only
+(`metadataOnly=1`) plus two snippets per thread, so the reply stays small.
+
 ### Tool approvals
 
 Alma asks before it runs a shell command its analyzer flags, before an ACP provider's tool
@@ -247,6 +260,7 @@ src/chat.html + src/chat.mjs        (sandboxed frame: panel or editor; no networ
         ▼
 src/worker.ts                       (trusted-worker: separate Node process on the Orca host)
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
+        │       GET  /api/search/threads
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
@@ -395,6 +409,26 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.5.0 — search across sessions
+
+- The explorer's search box now searches message text, not only titles. A query of two
+  characters or more is sent to Alma's full-text index (`GET /api/search/threads`, metadata
+  and two snippets per thread), and the sidebar draws a **消息匹配** section above the
+  projects: thread title, how many messages matched, project name and the first snippet.
+- **Enter** opens the first match. A row opens its thread even when the catalog has not listed
+  it. The title filter keeps working instantly while the server query waits for a pause in
+  typing, and a late reply for an old query is dropped.
+- Clearing the box (or shortening the query below two characters) removes the matches with
+  it. That last case was a bug the desktop run caught: the state was reset but the sidebar was
+  not redrawn until the next render, so stale rows stayed under an empty box.
+- Verified 2026-12-02: TypeScript reported zero errors; 32 plugin tests passed (two new:
+  mapping with unusable rows and the older-Alma 404); `orca plugin check` was clean; all eight
+  startup checks passed (the new one searches, opens a hit and clears the query); and the live
+  browser smoke run passed all 14 checks. On the desktop, the installed 0.5.0 panel answered
+  `ORCA-SMOKE-OK-1` with `消息匹配 · 13`, each row showing `2 条`, its project and the snippet;
+  clicking the first opened that thread and its transcript; shortening the query to one
+  character removed the section.
 
 ### 0.4.0 — tool approvals in the Workbench
 
@@ -579,7 +613,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2` and `v0.3.3`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3` and `v0.4.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

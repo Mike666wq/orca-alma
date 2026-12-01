@@ -23,7 +23,8 @@ const state = {
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
-  approvals: new Map(), approvalBusy: ''
+  approvals: new Map(), approvalBusy: '',
+  search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
 // Every bridge call carries pure JSON: an `undefined` member would have the whole request refused.
@@ -164,6 +165,77 @@ function navigationItem(label, prefix, meta, current, action) {
 const projectOpen = new Map()
 let extraOpen
 
+// The search box filters titles locally as you type; Alma's full-text index is asked only once the
+// typing pauses, so the sidebar stays instant while message matches arrive a moment later. A reply
+// that comes back after the query moved on is dropped.
+const searchDelay = 250
+let searchTimer = 0
+function scheduleSearch() {
+  clearTimeout(searchTimer)
+  const query = $('thread-search').value.trim()
+  if (query.length < 2) {
+    state.search = { query: '', results: [], loading: false, error: '', seq: state.search.seq + 1 }
+    renderNavigation()
+    return
+  }
+  state.search = { query, results: [], loading: true, error: '', seq: state.search.seq }
+  renderNavigation()
+  searchTimer = setTimeout(() => void runSearch(query), searchDelay)
+}
+
+async function runSearch(query) {
+  const seq = ++state.search.seq
+  try {
+    const results = await call('alma.search', { query })
+    if (seq !== state.search.seq) return
+    state.search.results = Array.isArray(results) ? results : []
+  } catch (error) {
+    if (seq !== state.search.seq) return
+    state.search.error = `搜索失败：${errorText(error)}`
+  } finally {
+    if (seq === state.search.seq) {
+      state.search.loading = false
+      renderNavigation()
+    }
+  }
+}
+
+function searchSection() {
+  const search = state.search
+  if (!search.query) return null
+  const box = make('div', '', 'search-results')
+  const head = make('div', '', 'section-title')
+  head.append(make('span', search.loading ? '搜索消息…' : search.results.length ? `消息匹配 · ${search.results.length}` : '消息匹配'))
+  box.append(head)
+  if (search.error) box.append(make('div', search.error, 'nav-empty search-error'))
+  else if (!search.loading && !search.results.length) box.append(make('div', '没有匹配的消息', 'nav-empty'))
+  for (const hit of search.results) {
+    const item = button('', 'nav-item search-hit', () => openSearchHit(hit))
+    item.title = hit.title
+    item.setAttribute('aria-current', String(hit.id === state.selected))
+    const line = make('div', '', 'search-hit-head')
+    line.append(make('span', hit.title, 'label'))
+    if (hit.matchCount > 1) line.append(make('span', `${hit.matchCount} 条`, 'meta'))
+    item.append(line)
+    const where = hit.workspaceName || projectFor(hit.workspaceId)?.name
+    if (where) item.append(make('span', where, 'search-hit-project'))
+    const snippet = hit.hits[0]?.snippet
+    if (snippet) item.append(make('span', snippet.replace(/\s+/g, ' '), 'search-hit-snippet'))
+    box.append(item)
+  }
+  return box
+}
+
+// A match may name a thread the catalog has not listed yet (a new chat, or a thread outside the
+// loaded list): the search row carries enough to open it and let the history fetch confirm it.
+function openSearchHit(hit) {
+  const known = state.catalog.threads.find(thread => thread.id === hit.id)
+  chooseThread(known || {
+    id: hit.id, title: hit.title, workspaceId: hit.workspaceId, busy: hit.busy,
+    updatedAt: hit.updatedAt, model: hit.model, favorite: false
+  })
+}
+
 function renderNavigation() {
   const query = $('thread-search').value
   const builtWithQuery = !!query
@@ -220,6 +292,8 @@ function renderNavigation() {
     return group
   }
   const fragment = document.createDocumentFragment()
+  const results = searchSection()
+  if (results) fragment.append(results)
   const all = navigationItem('全部会话', '', String(matched.length), !state.project, () => chooseProject(''))
   all.classList.add('all-threads')
   fragment.append(all)
@@ -243,7 +317,7 @@ function renderNavigation() {
   }
   const loose = byProject.get('') || []
   if (loose.length) fragment.append(projectGroup('', '未分类', '', loose))
-  if (!state.catalog.workspaces.length && !matched.length) fragment.append(make('div', '暂无项目', 'nav-empty'))
+  if (!state.catalog.workspaces.length && !matched.length && !state.search.query) fragment.append(make('div', '暂无项目', 'nav-empty'))
   $('threads').replaceChildren(fragment)
 }
 
@@ -845,7 +919,14 @@ async function initialize() {
 $('show-explorer').onclick = () => setExplorer(true)
 $('hide-explorer').onclick = $('scrim').onclick = () => setExplorer(false)
 $('new-chat').onclick = $('new-chat-quick').onclick = newChat
-$('thread-search').oninput = renderNavigation
+$('thread-search').oninput = () => { renderNavigation(); scheduleSearch() }
+$('thread-search').addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return
+  const first = state.search.results[0]
+  if (!first) return
+  event.preventDefault()
+  openSearchHit(first)
+})
 $('model-search').oninput = renderModels
 $('choose-model').onclick = () => togglePicker($('model-picker').hidden)
 $('thread-actions').onclick = () => toggleThreadMenu($('thread-menu').hidden)
