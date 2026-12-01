@@ -6,8 +6,9 @@
 // prompt that needs no tools or files, wait for the reply, compare the model Alma reports with the one
 // requested (a fallback is reported) → follow-up in the same thread → first send of a new thread made
 // to fail (draft and thread kept), retry into that thread → an older page through the `before` cursor
-// → Alma's address taken away and restored → stop a running generation → hostile HTML in a message →
-// reload and find the draft again. Any request refused for carrying `undefined` fails the run.
+// → Alma's address taken away and restored → stop a running generation (its reply must already be
+// drawn from streamed deltas before it ends) → hostile HTML in a message → reload and find the draft
+// again. Any request refused for carrying `undefined` fails the run.
 //
 // Run from the plugin directory (needs a running Alma, and Playwright somewhere on disk):
 //   node src/smoke/run.mjs
@@ -293,6 +294,10 @@ try {
     await send(prompts.stop)
     await waitRunning()
     await page.waitForFunction(() => (document.querySelector('article.message.assistant')?.innerText.length || 0) > 40, null, { timeout: 120000 })
+    // Streaming: the reply is already drawn from deltas while the turn runs, not only after a poll.
+    const streamed = await page.evaluate(() => document.querySelector('article.message.assistant.streaming')?.innerText.length || 0)
+    assert(streamed > 40, `no streaming assistant message while the turn runs (length ${streamed})`)
+    await page.waitForFunction(length => (document.querySelector('article.message.assistant.streaming')?.innerText.length || 0) > length, streamed, { timeout: 15000 })
     await page.waitForSelector('#stop', { state: 'visible' })
     await shot('06-running')
     await page.click('#stop')
@@ -306,7 +311,7 @@ try {
     const last = statuses.at(-1)?.result
     await sleep(1500)
     const after = (await since('alma.status', id)).at(-1)?.result
-    report.replies.stop = { lastStateBefore: last?.state, stateAfter: after?.state, busyAfter: after?.busy, replyLength: (await lastAssistant()).length }
+    report.replies.stop = { lastStateBefore: last?.state, stateAfter: after?.state, busyAfter: after?.busy, streamedFrom: streamed, replyLength: (await lastAssistant()).length }
     assert(after && !after.busy, `thread still busy after stop: ${JSON.stringify(after)}`)
     await shot('07-stopped')
     return report.replies.stop

@@ -32,6 +32,7 @@ const assets = new Map([
   ['/chat.css', 'chat.css'],
   ['/chat.mjs', 'chat.mjs'],
   ['/json.mjs', 'json.mjs'],
+  ['/stream.mjs', 'stream.mjs'],
   ['/vendor/marked.esm.js', 'vendor/marked.esm.js']
 ])
 

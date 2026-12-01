@@ -1,5 +1,6 @@
 import { marked } from './vendor/marked.esm.js'
 import { json } from './json.mjs'
+import { applyDelta, overlayMessage, startOverlay } from './stream.mjs'
 
 const host = window.orca
 const $ = id => document.getElementById(id)
@@ -21,7 +22,7 @@ const state = {
   project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
-  historyLoading: false, historyError: '', saving: false, olderLoading: false
+  historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null
 }
 
 // Every bridge call carries pure JSON: an `undefined` member would have the whole request refused.
@@ -365,7 +366,7 @@ function messageView(message) {
   const existing = messageViews.get(message.id)
   if (existing?.signature === signature) return existing.element
   const role = message.role === 'user' ? 'user' : 'assistant'
-  const element = make('article', '', `message ${role}`)
+  const element = make('article', '', `message ${role}${message.streaming ? ' streaming' : ''}`)
   element.dataset.messageId = message.id
   const headline = make('div', message.role === 'user' ? '你' : message.role === 'assistant' ? 'Alma' : message.role === 'tool' ? '工具' : '系统', 'message-meta')
   if (message.at) {
@@ -395,13 +396,17 @@ function renderMessages(scroll = 'auto') {
   $('older').disabled = state.olderLoading
   $('older').textContent = state.olderLoading ? '加载中…' : '加载更早消息'
   const root = $('messages')
-  if (state.history.length) {
-    const ids = new Set(state.history.map(message => message.id))
+  // The streamed reply is drawn where history will put it: if HTTP already carries a partial copy of
+  // the same message, the overlay replaces that copy rather than duplicating it.
+  const streamed = overlayMessage(state.stream)
+  const messages = streamed ? [...state.history.filter(message => message.id !== streamed.id), streamed] : state.history
+  if (messages.length) {
+    const ids = new Set(messages.map(message => message.id))
     for (const id of messageViews.keys()) if (!ids.has(id)) messageViews.delete(id)
-    state.history.map(messageView).forEach((element, index) => {
+    messages.map(messageView).forEach((element, index) => {
       if (root.children[index] !== element) root.insertBefore(element, root.children[index] || null)
     })
-    while (root.children.length > state.history.length) root.lastElementChild.remove()
+    while (root.children.length > messages.length) root.lastElementChild.remove()
   } else {
     messageViews.clear()
     const title = state.historyLoading ? '正在读取会话…' : state.historyError ? '无法读取会话' : state.selected ? '这段会话还没有消息' : '开始新对话'
@@ -429,6 +434,15 @@ function showContext() {
   renderComposer()
 }
 
+// Deltas can arrive several per frame: each is applied at once, and the transcript is drawn at most
+// once per frame.
+let streamFrame = 0
+function renderStream() {
+  if (streamFrame) return
+  const draw = () => { streamFrame = 0; renderMessages('auto') }
+  streamFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(draw) : setTimeout(draw, 16)
+}
+
 function switchContext(project, id = '', thread = null) {
   state.selectionVersion++
   state.project = project
@@ -437,6 +451,7 @@ function switchContext(project, id = '', thread = null) {
   state.history = []
   state.before = null
   state.run = null
+  state.stream = null
   state.lastModel = ''
   state.historyError = ''
   state.historyLoading = !!id
@@ -573,6 +588,13 @@ function syncThread() {
     if (run.status === 'fulfilled') {
       if (run.value.busy || !state.run?.optimistic || Date.now() - state.sentAt > 2500) state.run = run.value
     } else if (state.run?.optimistic) state.run = null
+    // History now carries the reply the overlay was showing, and the turn is over: history owns it.
+    // While the turn still runs the overlay stays, so a poll with a partial copy cannot stall it.
+    // An overlay that ended up with nothing to show is dropped too, rather than linger as an empty reply.
+    if (state.stream && !busy()) {
+      const shown = overlayMessage(state.stream)
+      if (!shown?.parts.length || state.history.some(message => message.id === state.stream.id)) state.stream = null
+    }
     renderHeader()
     renderMessages(first ? 'bottom' : 'auto')
     renderComposer()
@@ -803,6 +825,24 @@ host.plugin.on('alma.connection', ({ online, error }) => {
   if (reconnected) void Promise.all([refreshModels(), syncThread()])
 })
 host.plugin.on('alma.thread.changed', ({ threadId }) => { if (state.selected === threadId) void syncThread() })
+// A reply being generated in the selected thread: keep one overlay message and grow it from the
+// chunks. Events reach every frame; a frame applies only what belongs to the thread it shows.
+host.plugin.on('alma.stream.added', ({ threadId, message }) => {
+  if (!state.selected || threadId !== state.selected || !message?.id || message.role !== 'assistant') return
+  if (state.stream?.id === message.id || state.history.some(item => item.id === message.id)) return
+  state.stream = startOverlay(threadId, message)
+  renderStream()
+})
+host.plugin.on('alma.stream.delta', delta => {
+  if (!state.selected || !delta || delta.threadId !== state.selected || typeof delta.messageId !== 'string') return
+  if (state.stream?.id !== delta.messageId) {
+    // A chunk for a message history already has is a replay, not a new reply.
+    if (state.history.some(message => message.id === delta.messageId)) return
+    state.stream = startOverlay(delta.threadId, { id: delta.messageId, role: 'assistant', parts: [] })
+  }
+  if (!applyDelta(state.stream, delta)) return
+  renderStream()
+})
 host.plugin.on('alma.model.changed', () => void refreshModels())
 host.storage.onDidChange?.(({ key }) => { if (key.startsWith(draftPrefix)) void host.storage.get(key).then(value => followDraft(key, value)).catch(() => {}) })
 const poll = setInterval(() => { if (!document.hidden && state.selected) void syncThread() }, 5000)

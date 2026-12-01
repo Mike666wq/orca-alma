@@ -102,6 +102,9 @@ h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; 
 .message-meta { display: flex; align-items: center; gap: 7px; margin: 0 0 5px; color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .01em; }
 .message-meta time { font-weight: 400; opacity: .85; }
 .message.assistant .message-meta { margin-bottom: 6px; }
+.message.streaming .message-meta::after { content: '●'; color: var(--accent); font-size: 7px; animation: stream-pulse 1.2s ease-in-out infinite; }
+@keyframes stream-pulse { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .message.streaming .message-meta::after { animation: none; } }
 .message.user .message-meta { justify-content: flex-end; margin-bottom: 4px; }
 .message p { margin: 0 0 10px; }
 .message p:last-child, .message > :last-child { margin-bottom: 0; }

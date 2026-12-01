@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url'
 
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.md': 'text/plain; charset=utf-8' }
 const assets = new Map([
-  ['/', 'chat.html'], ['/chat.html', 'chat.html'], ['/chat.css', 'chat.css'], ['/chat.mjs', 'chat.mjs'], ['/json.mjs', 'json.mjs'],
+  ['/', 'chat.html'], ['/chat.html', 'chat.html'], ['/chat.css', 'chat.css'], ['/chat.mjs', 'chat.mjs'], ['/json.mjs', 'json.mjs'], ['/stream.mjs', 'stream.mjs'],
   ['/vendor/marked.esm.js', 'vendor/marked.esm.js'], ['/vendor/marked.LICENSE.md', 'vendor/marked.LICENSE.md']
 ])
 const controls = new Set([

@@ -344,6 +344,61 @@ test('socket events refresh the named thread and the catalog; unrelated or malfo
   assert.deepEqual(worker.refusals, [])
 })
 
+test('streamed deltas and added messages reach the panel as JSON, without a refresh per chunk', async () => {
+  const entry = await mount(catalogRoutes())
+  const { worker, calls } = entry
+  await sleep(10)
+  const socket = threadSocket()
+  const before = calls.length
+  socket.emit('message_delta', {
+    messageId: 't1--m1',
+    threadId: 't1',
+    deltas: [
+      { type: 'text_append', messageId: 'm1', threadId: 't1', seq: 1, partIndex: 0, partType: 'text', text: 'Hel' },
+      // A chunk may leave its message id out: the event's own prefixed id names the message.
+      { type: 'text_append', seq: 2, partIndex: 0, partType: 'text', text: 'lo' },
+      { type: 'text_append', messageId: 'm1', seq: 3, partIndex: 1, partType: 'text', text: ' ' },
+      // Not text, not a number, not an index, or nothing to append: never forwarded.
+      { type: 'reasoning', messageId: 'm1', seq: 4, partIndex: 0, text: 'hidden' },
+      { type: 'text_append', messageId: 'm1', seq: 'later', partIndex: 0, text: 'no' },
+      { type: 'text_append', messageId: 'm1', seq: 5, partIndex: -1, text: 'no' },
+      { type: 'text_append', messageId: 'm1', seq: 6, partIndex: 0, text: '' }
+    ]
+  })
+  socket.emit('message_delta', { deltas: [] })
+  await sleep(300)
+  assert.deepEqual(posts(entry, 'alma.stream.delta'), [
+    '{"threadId":"t1","messageId":"m1","seq":1,"partIndex":0,"text":"Hel"}',
+    '{"threadId":"t1","messageId":"m1","seq":2,"partIndex":0,"text":"lo"}',
+    '{"threadId":"t1","messageId":"m1","seq":3,"partIndex":1,"text":" "}'
+  ])
+  assert.equal(calls.length, before, 'a delta chunk must not cause an HTTP refresh')
+  assert.deepEqual(posts(entry, 'alma.thread.changed'), [], 'a delta chunk is not a thread change')
+
+  socket.emit('message_added', {
+    id: 't1--m1', threadId: 't1', parentId: null, slotId: 'slot', depth: 1, parentToolCallId: null,
+    message: { id: 'm1', role: 'assistant', parts: [
+      { type: 'step-start' },
+      { type: 'tool-Read', state: 'output-available', toolName: 'Read' },
+      { type: 'text', text: 'done' }
+    ] }
+  })
+  await sleep(300)
+  // Parts keep their raw index so the panel can put later chunks on the part they belong to.
+  assert.deepEqual(posts(entry, 'alma.stream.added').map(post => JSON.parse(post)), [{
+    threadId: 't1',
+    message: {
+      id: 'm1', role: 'assistant', at: 0,
+      parts: [
+        { kind: 'tool', text: 'Read', state: 'output-available', index: 1 },
+        { kind: 'text', text: 'done', index: 2 }
+      ]
+    }
+  }])
+  assert.deepEqual(posts(entry, 'alma.thread.changed'), ['{"threadId":"t1"}'])
+  assert.deepEqual(worker.refusals, [])
+})
+
 test('alma.thread.update sends only what changed', async () => {
   const { worker, calls } = await mount([...catalogRoutes(), [/^PUT \/api\/threads\/t1$/, body => ok({ ...threads[0], ...body })]])
   assert.equal((await worker.request('alma.thread.update', { threadId: 't1', title: 'Renamed' }) as { title: string }).title, 'Renamed')

@@ -20,6 +20,9 @@ export type AlmaPart = {
   kind: 'text' | 'tool' | 'attachment'
   text: string
   state?: string
+  // Position in Alma's raw `parts` array; only streamed messages carry it, so the panel can match a
+  // `text_append` chunk's `partIndex` to the part it belongs to.
+  index?: number
 }
 
 export type AlmaMessage = { id: string; role: string; parts: AlmaPart[]; at: number }
@@ -33,6 +36,8 @@ export type AlmaRun = {
 export type AlmaCatalog = { workspaces: AlmaWorkspace[]; threads: AlmaThread[] }
 export type AlmaHistory = { thread: AlmaThread; messages: AlmaMessage[]; before: string | null }
 export type AlmaSend = { model: string | null; steered: boolean }
+export type AlmaStreamDelta = { threadId: string; messageId: string; seq: number; partIndex: number; text: string }
+export type AlmaStreamAdded = { threadId: string; message: AlmaMessage }
 
 export type AlmaRequests = {
   'alma.catalog': { input: Record<string, never>; output: AlmaCatalog }
@@ -52,6 +57,8 @@ export type AlmaEvents = {
   'alma.connection': { online: boolean; error?: string }
   'alma.thread.changed': { threadId: string }
   'alma.model.changed': Record<string, never>
+  'alma.stream.added': AlmaStreamAdded
+  'alma.stream.delta': AlmaStreamDelta
 }
 
 declare module 'orca' {

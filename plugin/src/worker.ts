@@ -97,23 +97,57 @@ function mapThread(t: any): AlmaThread {
   }
 }
 
+function mapPart(part: any): AlmaMessage['parts'][number] | null {
+  if (!part || typeof part !== 'object') return null
+  if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+    return { kind: 'text', text: part.text }
+  }
+  if (part.type === 'dynamic-tool' || part.type?.startsWith('tool-')) {
+    const text = part.toolName || part.name || (part.type === 'dynamic-tool' ? '工具' : part.type.slice(5))
+    return { kind: 'tool', text, ...(part.state && { state: String(part.state) }) }
+  }
+  if (['image', 'file', 'attachment'].includes(part.type)) {
+    return { kind: 'attachment', text: part.filename || part.name || (part.type === 'image' ? '图片' : '附件') }
+  }
+  return null
+}
+
 function mapMessage(row: any): AlmaMessage | null {
   const message = row.message || {}
   const parts: AlmaMessage['parts'] = []
   for (const part of message.parts ?? []) {
-    if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-      parts.push({ kind: 'text', text: part.text })
-    } else if (part.type === 'dynamic-tool' || part.type?.startsWith('tool-')) {
-      const text = part.toolName || part.name || (part.type === 'dynamic-tool' ? '工具' : part.type.slice(5))
-      parts.push({ kind: 'tool', text, ...(part.state && { state: String(part.state) }) })
-    } else if (['image', 'file', 'attachment'].includes(part.type)) {
-      parts.push({ kind: 'attachment', text: part.filename || part.name || (part.type === 'image' ? '图片' : '附件') })
-    }
+    const mapped = mapPart(part)
+    if (mapped) parts.push(mapped)
   }
   for (const item of row.metadata?.endResources ?? []) {
     parts.push({ kind: 'attachment', text: item.filename || item.name || item.title || '附件' })
   }
   return parts.length ? { id: row.id, role: message.role || 'system', parts, at: Date.parse(row.createdAt || row.timestamp) || 0 } : null
+}
+
+// `message_added` is the same shape with one difference: its `id` is `<threadId>--<messageId>`, while
+// the message's own id is unprefixed. Parts keep their raw index so a later `text_append` chunk, which
+// names a `partIndex`, lands on the part it belongs to.
+function mapStreamMessage(threadId: string, data: any): AlmaMessage | null {
+  const message = data?.message
+  if (!message || typeof message !== 'object') return null
+  const id = typeof message.id === 'string' && message.id ? message.id
+    : typeof data?.id === 'string' && data.id.startsWith(`${threadId}--`) ? data.id.slice(threadId.length + 2) : ''
+  if (!id) return null
+  const parts: AlmaMessage['parts'] = []
+  const raw = Array.isArray(message.parts) ? message.parts : []
+  for (let index = 0; index < raw.length; index++) {
+    const mapped = mapPart(raw[index])
+    if (mapped) parts.push({ ...mapped, index })
+  }
+  return { id, role: typeof message.role === 'string' ? message.role : 'assistant', parts, at: Date.parse(message.createdAt || data.createdAt) || 0 }
+}
+
+function rawMessageId(data: any): string {
+  const threadId = typeof data?.threadId === 'string' ? data.threadId : ''
+  // `message_delta` names the message in `messageId`; `message_added`/`message_updated` in `id`.
+  const prefixed = typeof data?.messageId === 'string' ? data.messageId : typeof data?.id === 'string' ? data.id : ''
+  return threadId && prefixed.startsWith(`${threadId}--`) ? prefixed.slice(threadId.length + 2) : ''
 }
 
 function mapMessages(rows: unknown): AlmaMessage[] {
@@ -253,7 +287,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         try {
           const { type, data } = JSON.parse(String(event.data))
           if (typeof type !== 'string') return
+          // A delta is a text chunk for the open transcript, not a state change: forward it as is and
+          // skip the refresh below, so a stream does not turn into an HTTP poll per chunk.
+          if (type === 'message_delta') {
+            const threadId = typeof data?.threadId === 'string' ? data.threadId : ''
+            for (const delta of Array.isArray(data?.deltas) ? data.deltas : []) {
+              if (!threadId || delta?.type !== 'text_append' || typeof delta.text !== 'string' || !delta.text) continue
+              const seq = Number(delta.seq)
+              const partIndex = Number(delta.partIndex)
+              if (!Number.isFinite(seq) || !Number.isInteger(partIndex) || partIndex < 0) continue
+              const messageId = typeof delta.messageId === 'string' && delta.messageId ? delta.messageId : rawMessageId(data)
+              if (!messageId) continue
+              orca.panels.post('alma.stream.delta', { threadId, messageId, seq, partIndex, text: delta.text })
+            }
+            return
+          }
           const id = typeof data?.threadId === 'string' ? data.threadId : typeof data?.id === 'string' && /^thread_/.test(type) ? data.id : null
+          // The message as Alma added it (often before any text exists), for the panel's overlay.
+          if (type === 'message_added' && id) {
+            const message = mapStreamMessage(id, data)
+            if (message) orca.panels.post('alma.stream.added', json({ threadId: id, message }))
+          }
           if (id && /^(message_|generation_|thread_(generating|updated|workspace_set|deleted)$)/.test(type)) threadChanged(id)
           if (/^(thread_|workspace_|generation_(completed|stopped|error)$|title_generated)/.test(type)) scheduleRefresh()
           if (type === 'generation_completed' && id && tracked.delete(id)) void notifyDone(id, socketBase)

@@ -9,7 +9,8 @@ panel. An **optional** MCP bridge exposes the same Alma to the agents Orca launc
 orca-alma/
 ├── plugin/            the Orca plugin (installs on its own, no other prerequisites)
 │   ├── orca-plugin.json
-│   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs), shared types
+│   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs),
+│                      streamed-reply overlay (src/stream.mjs), shared types
 ├── bridge/            optional MCP server: 75 tools that drive the alma CLI (needs Node + alma)
 ├── scripts/
 │   ├── build-local.mjs      generates .local/alma-console/, the install bundle (plugin + this checkout's bridge)
@@ -17,8 +18,9 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.3.2, installed on the development Mac with Orca 1.4.284.**
-See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
+**Status: 0.3.3 in this source tree; 0.3.2 is what is installed on the development Mac with
+Orca 1.4.284.** See [Status and roadmap](#status-and-roadmap) for the desktop verification
+record.
 
 ## What Alma is
 
@@ -158,7 +160,10 @@ leave out team and cron threads, and a project's thread counter can be higher th
 of threads listed under it.
 
 Composer: **Enter** sends, **Shift+Enter** is a newline. The model button on the left picks
-the model for the next message (*Alma 默认模型* leaves the choice to Alma). The `···` menu
+the model for the next message (*Alma 默认模型* leaves the choice to Alma). While Alma
+generates, the reply is drawn into the transcript as text chunks arrive over the WebSocket,
+and replaced by Alma's stored message when the turn ends; an Alma that sends no chunks falls
+back to the event-driven and 5-second refresh. The `···` menu
 renames a thread, moves it to another project, or opens it in the Alma app
 (**在 Alma 中打开**: the worker runs `/usr/bin/open alma://thread/<id>` on that click, with
 the id as the single argument; only macOS registers the scheme, so elsewhere the item fails
@@ -213,7 +218,8 @@ src/chat.html + src/chat.mjs        (sandboxed frame: panel or editor; no networ
 src/worker.ts                       (trusted-worker: separate Node process on the Orca host)
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id
-        │  WS    /ws/threads  /ws/providers   (events refresh the catalog; stop_generation stops a turn)
+        │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
+        │                                       stream into the transcript; stop_generation stops a turn)
         ▼
 Alma                                (runs the model, its tools and its permissions itself)
 ```
@@ -356,6 +362,21 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.3.3 — streamed replies
+
+- Assistant replies now render incrementally while Alma generates. The worker forwards the
+  `/ws/threads` `message_delta` text chunks as `alma.stream.delta` and `message_added` as
+  `alma.stream.added`; the panel keeps one overlay for the selected thread, applies chunks by
+  `partIndex` and monotonic `seq` (stale or replayed chunks are ignored), and replaces the
+  overlay with Alma's stored message once HTTP history carries it and the turn is over.
+  Switching threads discards it. Deltas cause no HTTP refresh of their own.
+- With an Alma that sends no chunks, 0.3.2 behaviour stands: the 5-second poll and the
+  existing thread events refresh the transcript.
+- Verified 2026-12-01: TypeScript reported zero errors; 26 plugin tests passed (three new:
+  the worker's stream-event mapping and two overlay-merge units); `orca plugin check` was
+  clean; all six startup checks passed; and the live browser smoke run, against the real
+  Alma, saw a running reply already drawn from deltas before it ended.
 
 ### 0.3.2 — tab and menu portrait
 
@@ -504,7 +525,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist (first release)
 
-Remaining steps beyond this push: tag `v0.3.2`; add the `orca-plugin` topic; optionally add
+Remaining steps beyond this push: tag `v0.3.3`; add the `orca-plugin` topic; optionally add
 `license`, `repository`, `homepage` and `author` to the manifest before a catalog listing;
 and print the catalog entry with `orca plugin release-entry plugin --json`. Screenshots for
 the plugin page are optional manifest fields; by policy none are kept in this repository.
