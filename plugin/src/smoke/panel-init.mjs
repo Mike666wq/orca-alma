@@ -46,7 +46,7 @@ const shim = mode => `(() => {
   const never = () => new Promise(() => {})
   window.__smoke = {
     calls, storage,
-    pushCatalog: () => { for (const fn of listeners.get('alma.catalog.changed') || []) fn({ threads: [], workspaces: [] }) },
+    pushCatalog: (threads = [], workspaces = []) => { for (const fn of listeners.get('alma.catalog.changed') || []) fn({ threads, workspaces }) },
     hadSettings: () => calls.some(([kind]) => kind === 'settings'),
     askedForDocument: () => calls.some(([kind]) => kind === 'document'),
     requests: () => calls.filter(([kind]) => kind === 'request').map(([, name, input]) => [name, input])
@@ -275,12 +275,55 @@ async function checkSearch() {
   }
 }
 
+// A pushed catalog draws the sidebar-pin and favorite sections above the projects, without
+// repeating a pinned thread among the favorites.
+async function checkFlags() {
+  const label = 'pins and favorites'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([
+      { id: 't-pin', title: 'Pinned chat', workspaceId: null, busy: false, updatedAt: 3, model: null, favorite: true, favoritePinned: true, favoriteOrder: 1, pinSlot: 1 },
+      { id: 't-fav', title: 'Favorite chat', workspaceId: null, busy: false, updatedAt: 2, model: null, favorite: true, favoritePinned: false, favoriteOrder: null, pinSlot: null }
+    ]))
+    const sections = await page.waitForFunction(() => {
+      const found = [...document.querySelectorAll('.flag-section')].map(section => section.textContent)
+      return found.length === 2 ? found : null
+    }, null, { timeout: 5000 }).then(handle => handle.jsonValue(), () => null)
+    if (!sections) {
+      failed = true
+      console.error(`FAIL  ${label}: the pinned and favorite sections did not render`)
+      return
+    }
+    if (!sections[0].includes('已固定') || !sections[0].includes('Pinned chat')) {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected pinned section ${JSON.stringify(sections[0])}`)
+      return
+    }
+    if (!sections[1].includes('收藏') || !sections[1].includes('Favorite chat') || sections[1].includes('Pinned chat')) {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected favorite section ${JSON.stringify(sections[1])}`)
+      return
+    }
+    console.log(`ok    ${label}: pinned and favorite sections render, pinned not repeated`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
   await check('none')
   await checkApprovals()
   await checkSearch()
+  await checkFlags()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

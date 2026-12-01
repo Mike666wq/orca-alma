@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.5.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.6.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -37,6 +37,7 @@ contain Alma; it only talks to it.
 | Panel **Alma** (bot icon) | Right sidebar activity bar | The same UI as a sidebar panel: the [fallback](#right-panel-fallback) when you don't want an editor tab. |
 | Status bar item **Alma** | Status bar | `Alma` normally, `Alma · N` with N sessions running, `Alma · 待批准 N` while N tools wait for a decision, `Alma · 离线` when Alma cannot be reached. |
 | Search | Explorer search box | Filters listed titles as you type, then adds message matches from Alma's full-text index. |
+| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma. |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -164,7 +165,8 @@ the model for the next message (*Alma 默认模型* leaves the choice to Alma). 
 generates, the reply is drawn into the transcript as text chunks arrive over the WebSocket,
 and replaced by Alma's stored message when the turn ends; an Alma that sends no chunks falls
 back to the event-driven and 5-second refresh. The `···` menu
-renames a thread, moves it to another project, or opens it in the Alma app
+renames a thread, moves it to another project, favorites it (and pins that favorite to the top
+of the favorites list), pins it to one of Alma's three sidebar slots, or opens it in the Alma app
 (**在 Alma 中打开**: the worker runs `/usr/bin/open alma://thread/<id>` on that click, with
 the id as the single argument; only macOS registers the scheme, so elsewhere the item fails
 with a message). **■ 停止** stops the running turn; it needs the live WebSocket and is
@@ -181,6 +183,23 @@ has not listed it. A query shorter than two characters stays local; a failed sea
 too old for the endpoint, or a query the server refuses) is shown in the section instead of
 results, and the title filter keeps working. The worker asks for metadata only
 (`metadataOnly=1`) plus two snippets per thread, so the reply stays small.
+
+### Pins and favorites
+
+The `···` menu writes the same flags Alma's own sidebar writes. **收藏** sets `isFavorited`
+(and unfavoriting also clears the favorite's pin, as Alma does); **置顶收藏** sets
+`isFavoritePinned` with the next `favoritePinnedOrder`; **固定到侧栏** uses the first free of
+Alma's three `sidebarPinSlot` slots, or clears the thread's slot. All of these go through
+`PUT /api/threads/:id` (favorites) or `PUT /api/threads/:id/sidebar-pin` (slots) with
+`skipUpdatedAt`, so favoriting does not push a thread to the top of a recency list.
+
+The explorer draws **已固定** for the threads in the three slots (in slot order) and **收藏**
+for the other favorites (pinned favorites first, then by recency), above **全部会话** and the
+projects; the project lists still mark favorites with a star. A thread can be in both a slot
+and the favorites list — it is shown once, in **已固定**. If all three slots are taken, the
+Workbench asks you to unpin one rather than silently replacing another thread; Alma's own
+window offers a slot picker for that case. The worker refreshes the catalog after each write,
+and Alma's `thread_updated` broadcast keeps its window and this panel in step.
 
 ### Tool approvals
 
@@ -262,7 +281,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
-        │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id
+        │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
         │  WS    /ws/threads  /ws/providers   (events refresh the catalog; message_delta text chunks
         │                                       stream into the transcript; stop_generation stops a turn)
         │       /ws/handoff/tool-approvals    (tool requests waiting for allow/deny)
@@ -409,6 +428,26 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.6.0 — pins and favorites
+
+- The `···` menu now favorites a thread, pins that favorite to the top of the favorites list, and
+  pins a thread to one of Alma's three sidebar slots. These are the flags and endpoints Alma's
+  own sidebar writes (`PUT /api/threads/:id` for favorites, `PUT /api/threads/:id/sidebar-pin`
+  for slots), with `skipUpdatedAt` so a favorite does not jump the recency list. Unfavoriting
+  clears the favorite's pin, as Alma does.
+- The explorer draws **已固定** (slot order) and **收藏** (pinned favorites first, then recency)
+  above **全部会话**. A thread in a slot is shown once, in **已固定**; project lists still mark
+  favorites with a star. With all three slots taken, the Workbench asks you to unpin one first
+  (Alma's own window offers a slot picker instead).
+- Verified 2026-12-02: 33 plugin tests passed (one new: the three writes and their invalid
+  shapes); TypeScript reported zero errors; `orca plugin check` was clean; all nine startup
+  checks passed (the new one draws both sections and proves a pinned thread is not repeated);
+  and the live browser smoke run passed all 14 checks. On the desktop, the installed 0.6.0
+  panel favorited the selected thread (feedback plus a **收藏** section), pinned the favorite
+  (`favoritePinnedOrder: 1`), and pinned it to a sidebar slot (**已固定** appeared and the
+  thread left **收藏**); each field read back through Alma's API, and all three actions were
+  undone afterwards to leave the test thread as it was.
 
 ### 0.5.0 — search across sessions
 
@@ -613,7 +652,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3` and `v0.4.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0` and `v0.5.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

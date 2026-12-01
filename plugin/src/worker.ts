@@ -112,6 +112,7 @@ function mapWorkspace(w: any): AlmaWorkspace {
 }
 
 function mapThread(t: any): AlmaThread {
+  const slot = t.sidebarPinSlot
   return {
     id: t.id,
     title: t.title || '未命名会话',
@@ -119,7 +120,10 @@ function mapThread(t: any): AlmaThread {
     busy: !!t.isGenerating,
     updatedAt: Date.parse(t.updatedAt || t.createdAt) || 0,
     model: t.model || null,
-    favorite: !!t.isFavorited
+    favorite: !!t.isFavorited,
+    favoritePinned: !!t.isFavoritePinned,
+    favoriteOrder: Number.isFinite(t.favoritePinnedOrder) ? t.favoritePinnedOrder : null,
+    pinSlot: Number.isInteger(slot) && slot >= 1 && slot <= 3 ? slot : null
   }
 }
 
@@ -650,6 +654,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     const data = mapThread(await api(base, threadPath(id), 'PUT', { ...(name && { title: name }), ...(scope && { workspaceId: scope }) }))
     scheduleRefresh()
     return data
+  })
+  // Flags on the thread, the same writes Alma's own sidebar makes. `skipUpdatedAt` keeps a favorite
+  // or a pin from jumping to the top of a recency list; unfavoriting also drops its favorite pin.
+  orca.panels.handle('alma.thread.favorite', async ({ threadId, favorite }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    if (typeof favorite !== 'boolean') throw new Error('收藏状态无效')
+    const body = favorite
+      ? { isFavorited: true }
+      : { isFavorited: false, isFavoritePinned: false, favoritePinnedOrder: null }
+    const data = mapThread(await api(base, threadPath(id), 'PUT', { ...body, skipUpdatedAt: true }))
+    scheduleRefresh()
+    return data
+  })
+  orca.panels.handle('alma.thread.favoritePin', async ({ threadId, pinned, order }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    if (typeof pinned !== 'boolean') throw new Error('置顶状态无效')
+    let favoriteOrder: number | null = null
+    if (pinned) {
+      if (typeof order !== 'number' || !Number.isInteger(order) || order < 1) throw new Error('置顶顺序无效')
+      favoriteOrder = order
+    }
+    const data = mapThread(await api(base, threadPath(id), 'PUT', {
+      isFavoritePinned: pinned, favoritePinnedOrder: favoriteOrder, skipUpdatedAt: true
+    }))
+    scheduleRefresh()
+    return data
+  })
+  orca.panels.handle('alma.thread.sidebarPin', async ({ threadId, slot }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    const target = slot === null ? null : Number(slot)
+    if (target !== null && (!Number.isInteger(target) || target < 1 || target > 3)) throw new Error('固定位置无效')
+    // Alma answers { thread, replacedThreadId? }: replacing a full slot unpins the thread that held it.
+    const data = await api<any>(base, threadPath(id) + '/sidebar-pin', 'PUT', { slot: target })
+    const thread = mapThread(data?.thread || data)
+    scheduleRefresh()
+    return thread
   })
   orca.panels.handle('alma.thread.open', async ({ threadId }) => {
     await openInAlma(required(threadId, '会话 '))

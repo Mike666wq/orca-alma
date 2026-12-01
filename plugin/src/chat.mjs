@@ -232,8 +232,17 @@ function openSearchHit(hit) {
   const known = state.catalog.threads.find(thread => thread.id === hit.id)
   chooseThread(known || {
     id: hit.id, title: hit.title, workspaceId: hit.workspaceId, busy: hit.busy,
-    updatedAt: hit.updatedAt, model: hit.model, favorite: false
+    updatedAt: hit.updatedAt, model: hit.model, favorite: false,
+    favoritePinned: false, favoriteOrder: null, pinSlot: null
   })
+}
+
+function runningDot(thread) {
+  if (!thread.busy) return null
+  const dot = make('span', '', 'dot running')
+  dot.setAttribute('aria-label', '运行中')
+  dot.title = '运行中'
+  return dot
 }
 
 function renderNavigation() {
@@ -250,13 +259,23 @@ function renderNavigation() {
   }
   const threadItem = thread => {
     const item = navigationItem(thread.title, thread.favorite ? '★' : '', '', thread.id === state.selected, () => chooseThread(thread))
-    if (thread.busy) {
-      const dot = make('span', '', 'dot running')
-      dot.setAttribute('aria-label', '运行中')
-      dot.title = '运行中'
-      item.prepend(dot)
-    }
+    const dot = runningDot(thread)
+    if (dot) item.prepend(dot)
     return item
+  }
+  const flagItem = (thread, prefix) => {
+    const item = navigationItem(thread.title, prefix, '', thread.id === state.selected, () => chooseThread(thread))
+    item.title = `${thread.title} · ${projectFor(thread.workspaceId)?.name || '未分类'}`
+    const dot = runningDot(thread)
+    if (dot) item.prepend(dot)
+    return item
+  }
+  const flagSection = (label, threads, prefix) => {
+    if (!threads.length) return null
+    const box = make('div', '', 'flag-section')
+    box.append(make('div', label, 'section-title'))
+    for (const thread of threads) box.append(flagItem(thread, prefix(thread)))
+    return box
   }
   const projectGroup = (id, name, path, threads) => {
     const key = id || '__unclassified'
@@ -294,6 +313,22 @@ function renderNavigation() {
   const fragment = document.createDocumentFragment()
   const results = searchSection()
   if (results) fragment.append(results)
+  // While a query is active the search results and the filtered projects are the view; the flag
+  // sections would repeat the same threads above them.
+  if (!builtWithQuery) {
+    const pinnedThreads = state.catalog.threads
+      .filter(thread => thread.pinSlot)
+      .sort((a, b) => a.pinSlot - b.pinSlot)
+    const pinned = flagSection('已固定', pinnedThreads, () => '📌')
+    if (pinned) fragment.append(pinned)
+    const favorites = state.catalog.threads
+      .filter(thread => thread.favorite && !thread.pinSlot)
+      .sort((a, b) => Number(b.favoritePinned) - Number(a.favoritePinned)
+        || (b.favoriteOrder || 0) - (a.favoriteOrder || 0)
+        || b.updatedAt - a.updatedAt)
+    const stars = flagSection('收藏', favorites, thread => thread.favoritePinned ? '★' : '☆')
+    if (stars) fragment.append(stars)
+  }
   const all = navigationItem('全部会话', '', String(matched.length), !state.project, () => chooseProject(''))
   all.classList.add('all-threads')
   fragment.append(all)
@@ -337,6 +372,10 @@ function renderHeader() {
   label.dataset.state = busy() ? 'running' : status || ''
   label.title = state.run?.error || ''
   $('thread-actions').hidden = !thread
+  $('favorite').textContent = thread?.favorite ? '取消收藏' : '收藏'
+  $('pin-favorite').hidden = !thread?.favorite
+  $('pin-favorite').textContent = thread?.favoritePinned ? '取消置顶收藏' : '置顶收藏'
+  $('pin-sidebar').textContent = thread?.pinSlot ? '取消侧栏固定' : '固定到侧栏'
   $('new-chat-quick').hidden = !thread
 }
 
@@ -382,6 +421,51 @@ function togglePicker(open) {
 function toggleThreadMenu(open) {
   $('thread-menu').hidden = !open
   $('thread-actions').setAttribute('aria-expanded', String(open))
+}
+
+// Alma's own thread flags. Favorites and their pins are written through PUT /api/threads/:id; the
+// three sidebar slots through PUT /api/threads/:id/sidebar-pin. Both keep `updatedAt` untouched.
+async function toggleFavorite() {
+  const thread = selectedThread()
+  if (!thread) return
+  toggleThreadMenu(false)
+  try {
+    const updated = await call('alma.thread.favorite', { threadId: thread.id, favorite: !thread.favorite })
+    replaceThread(updated)
+    showFeedback(updated.favorite ? `已收藏：${updated.title}` : `已取消收藏：${updated.title}`)
+  } catch (error) { showFeedback(errorText(error), true) }
+}
+
+async function toggleFavoritePin() {
+  const thread = selectedThread()
+  if (!thread) return
+  toggleThreadMenu(false)
+  const pinned = !thread.favoritePinned
+  const order = pinned ? state.catalog.threads.reduce((max, item) =>
+    item.favorite && item.favoritePinned ? Math.max(max, item.favoriteOrder || 0) : max, 0) + 1 : null
+  try {
+    const updated = await call('alma.thread.favoritePin', { threadId: thread.id, pinned, order })
+    replaceThread(updated)
+    showFeedback(pinned ? `已置顶收藏：${updated.title}` : `已取消置顶收藏：${updated.title}`)
+  } catch (error) { showFeedback(errorText(error), true) }
+}
+
+async function toggleSidebarPin() {
+  const thread = selectedThread()
+  if (!thread) return
+  toggleThreadMenu(false)
+  try {
+    let slot = null
+    if (!thread.pinSlot) {
+      const used = new Set(state.catalog.threads.filter(item => item.pinSlot).map(item => item.pinSlot))
+      slot = [1, 2, 3].find(value => !used.has(value))
+      // Alma offers a slot picker when all three are taken; the Workbench asks to unpin one first.
+      if (!slot) throw new Error('侧栏已固定 3 个会话，请先取消一个')
+    }
+    const updated = await call('alma.thread.sidebarPin', { threadId: thread.id, slot })
+    replaceThread(updated)
+    showFeedback(updated.pinSlot ? `已固定到侧栏：${updated.title}` : `已取消侧栏固定：${updated.title}`)
+  } catch (error) { showFeedback(errorText(error), true) }
 }
 
 function fitDraft() {
@@ -663,6 +747,15 @@ function addThread(thread) {
   renderNavigation()
 }
 
+// A flag changed on a thread already listed: replace it in place, so favoriting does not reorder the
+// recency list. The catalog refresh that follows confirms the write.
+function replaceThread(thread) {
+  state.catalog.threads = state.catalog.threads.map(item => item.id === thread.id ? thread : item)
+  if (state.current?.id === thread.id) state.current = { ...state.current, ...thread }
+  renderNavigation()
+  renderHeader()
+}
+
 function applyCatalog(catalog) {
   const previous = selectedThread()
   state.catalog = catalog
@@ -937,6 +1030,9 @@ transcript.onscroll = () => { $('latest').hidden = nearBottom() }
 $('new-project').onclick = () => openEditor('project')
 $('rename').onclick = () => openEditor('rename')
 $('move').onclick = () => openEditor('move')
+$('favorite').onclick = () => void toggleFavorite()
+$('pin-favorite').onclick = () => void toggleFavoritePin()
+$('pin-sidebar').onclick = () => void toggleSidebarPin()
 $('cancel-edit').onclick = () => dialog.close()
 $('edit-form').onsubmit = event => { event.preventDefault(); void submitEditor() }
 dialog.addEventListener('cancel', event => { if (state.saving) event.preventDefault() })

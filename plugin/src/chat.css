@@ -72,6 +72,9 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .extra-row { color: var(--muted); font-size: 11.5px; }
 .extra-row:hover { color: var(--ink); }
 .nav-empty { padding: 5px 8px; color: var(--muted); font-size: 11.5px; }
+/* Sidebar pins and favorites above the project list. */
+.flag-section { display: grid; gap: 1px; margin: 0 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.flag-section .nav-item .folder { color: var(--accent); }
 /* Message matches from Alma's index, above the project list while a query is active. */
 .search-results { display: grid; gap: 1px; margin: 0 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
 .search-hit { flex-direction: column; align-items: stretch; gap: 1px; }

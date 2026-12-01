@@ -14,6 +14,9 @@ export type AlmaThread = {
   updatedAt: number
   model: string | null
   favorite: boolean
+  favoritePinned: boolean
+  favoriteOrder: number | null
+  pinSlot: number | null
 }
 
 export type AlmaPart = {
@@ -87,6 +90,9 @@ export type AlmaRequests = {
   'alma.send': { input: { threadId: string; prompt: string; model?: string }; output: AlmaSend }
   'alma.stop': { input: { threadId: string }; output: { accepted: boolean } }
   'alma.thread.update': { input: { threadId: string; title?: string; workspaceId?: string }; output: AlmaThread }
+  'alma.thread.favorite': { input: { threadId: string; favorite: boolean }; output: AlmaThread }
+  'alma.thread.favoritePin': { input: { threadId: string; pinned: boolean; order: number | null }; output: AlmaThread }
+  'alma.thread.sidebarPin': { input: { threadId: string; slot: number | null }; output: AlmaThread }
   'alma.thread.open': { input: { threadId: string }; output: { opened: boolean } }
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }

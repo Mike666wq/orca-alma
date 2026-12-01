@@ -299,7 +299,7 @@ test('alma.thread.create sends only the given scope and model, and verifies the 
     ['GET', '/api/workspaces/w1', undefined],
     ['POST', '/api/threads', { title: 'Hi', workspaceId: 'w1', model: 'p:m1' }]
   ])
-  assert.deepEqual(thread, { id: 't9', title: 'Hi', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-04-04T00:00:00.000Z'), model: 'p:m1', favorite: false })
+  assert.deepEqual(thread, { id: 't9', title: 'Hi', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-04-04T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null })
   // No scope, no model: exactly the title, so Alma's own defaults apply (no undefined, no null).
   calls.length = 0
   await worker.request('alma.thread.create', bad<{ title: string; workspaceId?: string; model?: string }>({ title: 'Loose', workspaceId: null, model: null }))
@@ -452,6 +452,36 @@ test('alma.thread.update sends only what changed', async () => {
   await worker.request('alma.thread.update', bad<{ threadId: string; workspaceId?: string; title?: string }>({ threadId: 't1', workspaceId: 'w2', title: null }))
   assert.deepEqual(calls.at(-1)!.body, { workspaceId: 'w2' })
   assert.equal(await worker.request('alma.thread.update', { threadId: 't1' }).catch((error: Error) => error.message), '没有要保存的更改')
+})
+
+test('thread flags: favorite, favorite pin and sidebar pin write the fields Alma uses', async () => {
+  const listed = { id: 't1', title: 'First', workspaceId: 'w1', updatedAt: '2026-02-02T00:00:00.000Z', model: 'p:m1' }
+  const mapped = { id: 't1', title: 'First', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-02-02T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null }
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^PUT \/api\/threads\/t1$/, body => ok({ ...listed, ...body })],
+    [/^PUT \/api\/threads\/t1\/sidebar-pin$/, body => ok({ thread: { ...listed, sidebarPinSlot: body.slot }, ...(body.slot === 2 ? { replacedThreadId: 't2' } : {}) })]
+  ])
+  assert.deepEqual(await worker.request('alma.thread.favorite', { threadId: 't1', favorite: true }), { ...mapped, favorite: true })
+  assert.deepEqual(calls.at(-1)!.body, { isFavorited: true, skipUpdatedAt: true })
+  // Unfavoriting also clears the favorite pin, as Alma's own sidebar does.
+  await worker.request('alma.thread.favorite', { threadId: 't1', favorite: false })
+  assert.deepEqual(calls.at(-1)!.body, { isFavorited: false, isFavoritePinned: false, favoritePinnedOrder: null, skipUpdatedAt: true })
+  assert.deepEqual(await worker.request('alma.thread.favoritePin', { threadId: 't1', pinned: true, order: 4 }), { ...mapped, favoritePinned: true, favoriteOrder: 4 })
+  assert.deepEqual(calls.at(-1)!.body, { isFavoritePinned: true, favoritePinnedOrder: 4, skipUpdatedAt: true })
+  await worker.request('alma.thread.favoritePin', { threadId: 't1', pinned: false, order: null })
+  assert.deepEqual(calls.at(-1)!.body, { isFavoritePinned: false, favoritePinnedOrder: null, skipUpdatedAt: true })
+  assert.deepEqual(await worker.request('alma.thread.sidebarPin', { threadId: 't1', slot: 2 }), { ...mapped, pinSlot: 2 })
+  assert.deepEqual(calls.at(-1)!.body, { slot: 2 })
+  await worker.request('alma.thread.sidebarPin', { threadId: 't1', slot: null })
+  assert.deepEqual(calls.at(-1)!.body, { slot: null })
+  // Invalid shapes never reach Alma.
+  const before = calls.length
+  assert.equal(await worker.request('alma.thread.favorite', bad<{ threadId: string; favorite: boolean }>({ threadId: 't1', favorite: 'yes' })).catch((error: Error) => error.message), '收藏状态无效')
+  assert.equal(await worker.request('alma.thread.favoritePin', { threadId: 't1', pinned: true, order: 0 }).catch((error: Error) => error.message), '置顶顺序无效')
+  assert.equal(await worker.request('alma.thread.sidebarPin', { threadId: 't1', slot: 4 }).catch((error: Error) => error.message), '固定位置无效')
+  assert.equal(calls.length, before)
+  assert.deepEqual(worker.refusals, [])
 })
 
 test('alma.thread.open validates the id and is macOS only', async () => {
