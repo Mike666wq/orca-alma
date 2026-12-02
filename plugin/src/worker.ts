@@ -5,7 +5,8 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
-  AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
+  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
+  AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -931,6 +932,96 @@ async function getRoutineRuns(base: string, id: string, limit?: number): Promise
   return rows.map(mapRoutineRun).filter((run: AlmaRoutineRun | null): run is AlmaRoutineRun => run !== null)
 }
 
+// Alma boards are read-only here: the panel lists them with Alma's own counts, then reads one
+// board's cards. No mutating board route is ever built, so a dropped field is simply null.
+const boardColumnNames = new Set(['todo', 'doing', 'review', 'done'])
+const boardText = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null
+
+function mapBoardCounts(value: any): AlmaBoardCounts {
+  const counts = value && typeof value === 'object' ? value : {}
+  // A count is a non-negative integer; anything else (a negative, a fraction, a string Alma meant as
+  // text) reads as zero rather than reaching the frame as a surprising number.
+  return {
+    todo: count(counts.todo),
+    doing: count(counts.doing),
+    review: count(counts.review),
+    done: count(counts.done),
+    needsYou: count(counts.needsYou)
+  }
+}
+
+function mapBoard(item: any): AlmaBoard | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  const name = text(item.name).trim()
+  if (!id || !name) return null
+  return {
+    id,
+    name,
+    parallel: count(item.parallel),
+    // Only an explicit `true` turns follow mode on; a missing field is off.
+    follow: item.follow === true,
+    agent: boardText(item.agent),
+    workspace: boardText(item.workspace),
+    updatedAt: boardText(item.updatedAt),
+    counts: mapBoardCounts(item.counts)
+  }
+}
+
+async function getBoards(base: string): Promise<AlmaBoards> {
+  const result = await api<any>(base, '/api/boards')
+  if (!Array.isArray(result?.boards)) throw new Error('Alma 返回的看板列表无法读取')
+  const boards = result.boards
+    .map(mapBoard)
+    .filter((board: AlmaBoard | null): board is AlmaBoard => board !== null)
+    // By name, then id: a stable order the panel's focus keys rely on.
+    .sort((a: AlmaBoard, b: AlmaBoard) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  return { boards }
+}
+
+function mapBoardCardChat(value: any): AlmaBoardCardChat | null {
+  if (!value || typeof value !== 'object') return null
+  const paneId = text(value.paneId).trim()
+  // Without a pane there is no chat to point at, so the card reads as having none.
+  if (!paneId) return null
+  return {
+    paneId,
+    agent: text(value.agent).trim(),
+    status: text(value.status).trim() || 'unknown',
+    title: boardText(value.title)
+  }
+}
+
+function mapBoardCard(item: any): AlmaBoardCard | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  const title = text(item.title).trim()
+  if (!id || !title) return null
+  const column = text(item.column).trim()
+  return {
+    id,
+    title,
+    body: text(item.body),
+    // Alma names four columns; anything else is drawn as the first so a card never disappears.
+    column: boardColumnNames.has(column) ? column : 'todo',
+    order: count(item.order),
+    agent: boardText(item.agent),
+    needsYou: item.needsYou === true,
+    error: boardText(item.error),
+    chat: mapBoardCardChat(item.chat)
+  }
+}
+
+async function getBoardCards(base: string, boardId: string): Promise<AlmaBoardCard[]> {
+  const id = required(boardId, '看板 ID ').trim()
+  const result = await api<any>(base, `/api/boards/${encodeURIComponent(id)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('看板不存在或已被删除') : error
+  })
+  if (!Array.isArray(result?.cards)) throw new Error('Alma 返回的看板卡片无法读取')
+  return result.cards.map(mapBoardCard).filter((card: AlmaBoardCard | null): card is AlmaBoardCard => card !== null)
+}
+
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
 // so a project made here is indistinguishable from one made in a terminal.
 function projectPath(name: string, given?: string): string {
@@ -1823,6 +1914,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.routine.runs', async ({ id, limit }) => {
     const base = await baseUrl(orca)
     return getRoutineRuns(base, required(id, '例行任务 ID '), limit)
+  })
+  // Alma's task boards, read-only: the list with counts, then one board's cards.
+  orca.panels.handle('alma.boards', async () => {
+    const base = await baseUrl(orca)
+    return getBoards(base)
+  })
+  orca.panels.handle('alma.board.cards', async ({ boardId }) => {
+    const base = await baseUrl(orca)
+    return getBoardCards(base, boardId)
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.
