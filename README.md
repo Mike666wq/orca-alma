@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.33.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.34.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -46,7 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
-| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
@@ -608,6 +608,17 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
   (20000 characters at most) and an empty one never leaves the panel. When Alma has to restart the
   card and cannot, it still answers with the card; the reason stays in the form with the text so
   nothing is lost.
+- **编辑** changes a card's title and body. It opens an inline form prefilled from the card and
+  saves with `PATCH /api/boards/cards/:id` (`alma.board.edit`), carrying only the fields the person
+  actually changed — never `column`, `index`, `workspace`, `cwd`, `agent` or an attach field, because
+  a column change can start the card; moving stays the picker's own write. The title is trimmed,
+  must be non-empty and is at most 200 characters; the body is trimmed, may be emptied to clear it,
+  and is at most 20000. An unchanged form is refused in the panel (`没有要保存的更改`) and an empty
+  title reads `先写下卡片标题`, so neither leaves the panel. The returned card replaces the cached
+  one and the boards reload for fresh counts; a failed save keeps the form and what was typed and
+  shows why. Only one edit form is open at a time, and opening it closes the send form. Collapsing
+  a board keeps an unsaved edit draft, so reopening the cached cards draws the form again; cancelling
+  or closing the dialog drops it.
 - **删除** removes a card from its board. It takes two clicks like **运行** — the first arms the
   card for five seconds, the second sends `DELETE /api/boards/cards/:id` (`alma.board.remove`).
   The card leaves its column at once and the boards reload for fresh counts. Alma keeps the card's
@@ -622,13 +633,14 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
-- **Nothing else writes**: there is no edit button, and the worker builds no other board route.
-  A board without an id or name is dropped, counts are clamped to non-negative integers, an
-  unknown column reads as `todo`, and a card without an id or title is dropped.
-  Moving to a column Alma does not know reads
+- **Only these writes**: the list and card reads, **＋ 加卡片**, the column picker, **运行**,
+  **发送**, **编辑** and **删除**; the worker builds no other board route. A board without an id or
+  name is dropped, counts are clamped to non-negative integers, an unknown column reads as `todo`,
+  and a card without an id or title is dropped. Moving to a column Alma does not know reads
   `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`, and a
   deleted board reads the same for adding a card. A 502 on sending reads
-  `Herdr 离线，无法把任务交给这张卡片`.
+  `Herdr 离线，无法把任务交给这张卡片`; a 400 on editing keeps Alma's own explanation (or reads
+  `Alma 认为这个更改无效`), and an answer without a card reads `Alma 返回的看板卡片无法读取`.
 
 ### Swarms and herdr (蜂群)
 
@@ -1041,6 +1053,53 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.34.0 — editing a board card's title and body
+
+- Every card now offers **编辑**. It opens an inline form prefilled with the card's title and body
+  and saves with `PATCH /api/boards/cards/:id` through the new `alma.board.edit` request. The
+  request carries only the fields the person actually changed — never `column`, `index`,
+  `workspace`, `cwd`, `agent` or an attach field, because a column change can start the card.
+  Moving a card stays the column picker's own separate write.
+- The worker trims the title, requires it to be non-empty and limits it to 200 characters; it
+  trims the body, allows it to be empty (which clears the card's body) and limits it to 20000. An
+  update with neither field reads `没有要保存的更改`; a non-text field reads
+  `卡片标题必须是文本` / `卡片内容必须是文本`. Alma's card is mapped back exactly as a move's card
+  is, so the panel can replace its cached copy.
+- A 404 reads `卡片不存在或已被删除`; a 400 keeps Alma's own explanation, or reads
+  `Alma 认为这个更改无效` when Alma sent none; a 200 with an error object shows Alma's message (or
+  `Alma 无法保存这张卡片`); an answer without a usable card reads
+  `Alma 返回的看板卡片无法读取`.
+- The form closes the send form when it opens, and opening a send form closes it, so a card never
+  shows two inline forms. Only one edit form is open at a time; opening another card's replaces it
+  and drops the first draft. **取消** discards the draft without a request. Collapsing a board keeps
+  an unsaved edit draft and reopening its cached cards draws the form again; closing the dialog
+  drops it. An unchanged form is refused in the panel (`没有要保存的更改`) and an empty title reads
+  `先写下卡片标题`, so neither leaves the panel. While saving, the form's fields and every card
+  action are disabled; a failed save keeps the form and what was typed and shows why. A successful
+  save replaces the cached card, shows `已保存「…」` and reloads the boards for fresh counts. Editing
+  works on a card with an agent but no chat: it never needs a live chat.
+- Verified 2026-12-02 from this tree with local sources, mock hosts and fixtures only:
+  - `orca plugin test plugin --json`: **129 tests passed**, none failed or skipped. Two are new:
+    only-title, only-body, both and a cleared body send exactly those fields (the body never
+    contains a column or agent) and map Alma's card; and the missing id, empty update, empty or
+    long title, long body, non-text fields, 404, both kinds of 400, an error-object refusal and an
+    unreadable answer.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.34.0.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 25 startup checks passed**. The board check opens
+    **编辑** on the agent card while it still has no live chat (it prefills and cancels without a
+    request); after **发送** gives that card a chat, its form prefills the current title and body;
+    opening another card's form leaves exactly one form and prefills the other card; **取消** sends
+    nothing and reopens from the card; an unchanged save is refused locally; a title-only save sends
+    exactly `{cardId:'c2', title:'写文档（修订）'}` (no body), redraws the cached card, closes the
+    form and reloads the board counts; a refused save keeps the form and the typed title and shows
+    Alma's reason; and an unsaved draft survives collapsing and reopening the board before it is
+    cancelled.
+  - The live browser smoke (`run.mjs`) was not run against a real Alma. Its board step now only
+    asserts that every drawn card has a visible **编辑** button; it never opens the form and never
+    submits an edit. No real board was written to, and no card was edited, moved, started, sent to
+    or deleted outside the mock fixtures.
 
 ### 0.33.0 — typing keys and running a line from a chat's screen
 
@@ -2060,7 +2119,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0` and `v0.32.1`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1` and `v0.33.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

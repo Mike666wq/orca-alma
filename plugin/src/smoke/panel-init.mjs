@@ -374,6 +374,23 @@ const shim = mode => `(() => {
           if (input?.cardId !== 'c2') throw new Error('卡片不存在')
           return { card: { id: 'c2', title: '写文档', body: '继续写', column: 'doing', order: 0, agent: 'claude', needsYou: false, error: null, chat: { paneId: 'p2', agent: 'claude', status: 'working', title: '写文档' } }, error: null }
         }
+        window.__smoke.boardEdits ||= []
+        if (name === 'alma.board.edit') {
+          window.__smoke.boardEdits.push(input)
+          if (input?.cardId === 'c3') throw new Error('Alma 拒绝保存这张卡片')
+          // A card with an agent but no chat (c2 before 发送) is editable too; the returned card is
+          // what the panel caches. The boards list changes so the reload after saving is observable.
+          const base = input?.cardId === 'c2'
+            ? { id: 'c2', title: '写文档', body: '继续写', column: 'doing', order: 0, agent: 'claude', needsYou: false, error: null, chat: { paneId: 'p2', agent: 'claude', status: 'working', title: '写文档' } }
+            : null
+          if (!base) throw new Error('卡片不存在')
+          window.__smoke.boards[0].counts.todo = 9
+          return {
+            ...base,
+            ...(input.title !== undefined && { title: input.title }),
+            ...(input.body !== undefined && { body: input.body })
+          }
+        }
         if (name === 'alma.board.remove') {
           window.__smoke.boardRemoves.push(input)
           if (input?.cardId !== 'c3') throw new Error('卡片不存在')
@@ -1928,6 +1945,13 @@ async function checkBoards() {
     if (movedCall?.cardId !== 'c2' || movedCall?.column !== 'review') return fail(`move sent ${JSON.stringify(movedCall)}`)
     const reviewText = (await row.locator('.board-column[data-column="review"]').textContent()) || ''
     if (!reviewText.includes('写文档')) return fail('the moved card did not redraw in its new column')
+    // A card with an agent but no live chat is still editable: its form opens and prefills.
+    await row.locator('.board-card', { hasText: '写文档' }).locator('.board-card-edit').click()
+    await page.waitForSelector('.board-edit-form', { state: 'visible', timeout: 5000 })
+    if ((await page.inputValue('.board-edit-title')) !== '写文档') return fail('the no-chat card did not prefill its edit form')
+    await page.click('.board-edit-cancel')
+    if (await page.locator('.board-edit-form').count()) return fail('the no-chat edit form did not close')
+    if ((await page.evaluate(() => (window.__smoke.boardEdits || []).length)) !== 0) return fail('cancelling the no-chat edit sent a request')
     // Running a card takes two clicks: the first only arms it, the second asks Alma to start it.
     await page.waitForFunction(() => !document.querySelector('#boards-list .board-card.busy'), null, { timeout: 5000 })
     const runButton = doing.locator('.board-card-run')
@@ -1985,6 +2009,68 @@ async function checkBoards() {
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!returned) return fail('the sent card did not return to 进行')
     if (await page.locator('.board-send-form').count()) return fail('the send form did not close')
+    // 编辑 opens an inline form prefilled from the card; a card with an agent but no chat still
+    // edits. Only one edit form is open at a time, and 取消 discards its draft without a request.
+    await c2Card.locator('.board-card-edit').click()
+    await page.waitForSelector('.board-edit-form', { state: 'visible', timeout: 5000 })
+    const prefill = await page.evaluate(() => {
+      const form = document.querySelector('.board-edit-form')
+      return [form?.querySelector('.board-edit-title')?.value, form?.querySelector('.board-edit-body')?.value]
+    })
+    if (prefill.join('\u0000') !== '写文档\u0000继续写') return fail(`the edit form prefilled ${JSON.stringify(prefill)}`)
+    await row.locator('.board-card', { hasText: '修复登录' }).locator('.board-card-edit').click()
+    if ((await page.locator('.board-edit-form').count()) !== 1) return fail('more than one edit form opened')
+    if ((await page.inputValue('.board-edit-title')) !== '修复登录') return fail('the second edit form did not prefill its own card')
+    await page.fill('.board-edit-title', '不会保存')
+    await page.click('.board-edit-cancel')
+    if (await page.locator('.board-edit-form').count()) return fail('the edit form did not close on 取消')
+    if ((await page.evaluate(() => (window.__smoke.boardEdits || []).length)) !== 0) return fail('取消 sent an edit')
+    await c2Card.locator('.board-card-edit').click()
+    await page.waitForSelector('.board-edit-form', { state: 'visible', timeout: 5000 })
+    if ((await page.inputValue('.board-edit-title')) !== '写文档') return fail('取消 kept the abandoned draft')
+    // An unchanged save is refused locally; only the changed title then reaches the worker.
+    await page.click('.board-edit-submit')
+    if (!((await page.textContent('.board-edit-form .dialog-error')) || '').includes('没有要保存的更改')) return fail('an unchanged save was accepted')
+    if ((await page.evaluate(() => (window.__smoke.boardEdits || []).length)) !== 0) return fail('an unchanged save reached the worker')
+    await page.fill('.board-edit-title', '  写文档（修订）  ')
+    await page.click('.board-edit-submit')
+    const editedSeen = await page.waitForFunction(() => (window.__smoke.boardEdits || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!editedSeen) return fail('the edit did not reach the worker')
+    const editCall = (await page.evaluate(() => window.__smoke.boardEdits || []))[0]
+    if (editCall?.cardId !== 'c2' || editCall?.title !== '写文档（修订）' || 'body' in editCall) return fail(`edit sent ${JSON.stringify(editCall)}`)
+    const editedCardSeen = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelector('.board-column[data-column="doing"]')?.textContent.includes('写文档（修订）')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!editedCardSeen) return fail('the edited title did not redraw')
+    if (await page.locator('.board-edit-form').count()) return fail('the edit form did not close after saving')
+    // Saving reloads the boards: a count that changed in Alma lands without another card read.
+    const countsUpdated = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelector('.board-count[data-kind="todo"]')?.textContent.trim() === '待办 9'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!countsUpdated) return fail('saving did not reload the board counts')
+    // A refused save keeps the form and the typed title and shows Alma's reason.
+    const c3Card = row.locator('.board-card', { hasText: '发布 0.18.0' })
+    await c3Card.locator('.board-card-edit').click()
+    await page.fill('.board-edit-title', '改不动')
+    await page.click('.board-edit-submit')
+    const refused = await page.waitForFunction(() => {
+      const error = document.querySelector('.board-edit-form .dialog-error')
+      return !error?.hidden && error.textContent.includes('Alma 拒绝保存这张卡片')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refused) return fail('a refused save did not show its reason')
+    if ((await page.inputValue('.board-edit-title')) !== '改不动') return fail('a refused save dropped the typed title')
+    if ((await page.locator('.board-edit-form').count()) !== 1) return fail('a refused save closed the form')
+    await page.click('.board-edit-cancel')
+    if ((await page.evaluate(() => (window.__smoke.boardEdits || []).length)) !== 2) return fail('the refused save was not sent exactly once')
+    const editedCard = row.locator('.board-card', { hasText: '写文档（修订）' })
+    // Collapsing keeps an unsaved edit draft; reopening the cached cards draws it again.
+    await editedCard.locator('.board-card-edit').click()
+    await page.waitForSelector('.board-edit-form', { state: 'visible', timeout: 5000 })
+    await page.fill('.board-edit-title', '折叠中的草稿')
     const first = await page.evaluate(() => window.__smoke.boardCardRequests)
     if (first !== 1) return fail(`opening asked for the cards ${first} times`)
     // Collapsing keeps the loaded cards; reopening them asks Alma for nothing.
@@ -2002,6 +2088,9 @@ async function checkBoards() {
       return item?.querySelectorAll('.board-card').length === 4
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!reopened) return fail('the cached cards did not reopen')
+    if ((await page.inputValue('.board-edit-title')) !== '折叠中的草稿') return fail('collapsing dropped the edit draft')
+    await page.click('.board-edit-cancel')
+    if (await page.locator('.board-edit-form').count()) return fail('the preserved edit form did not close')
     if ((await page.evaluate(() => window.__smoke.boardCardRequests)) !== first) return fail('reopening asked Alma for the cards again')
     // 删除 takes two clicks: the first arms the card, the second removes it from its column.
     const doneCard = row.locator('.board-card', { hasText: '发布 0.18.0' })
@@ -2027,18 +2116,19 @@ async function checkBoards() {
     // Only the board reads, the three writes and the one card screen went out; nothing else moved.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const boardRoutes = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
-    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.move,alma.board.remove,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
+    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.edit,alma.board.move,alma.board.remove,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
     if (requests.filter(name => name === 'alma.board.move').length !== 1) return fail('the card was not moved exactly once')
     if (requests.filter(name => name === 'alma.board.run').length !== 1) return fail('the card was not started exactly once')
     if (requests.filter(name => name === 'alma.board.add').length !== 1) return fail('the card was not added exactly once')
     if (requests.filter(name => name === 'alma.board.send').length !== 1) return fail('the card was not sent work exactly once')
+    if (requests.filter(name => name === 'alma.board.edit').length !== 2) return fail('the card was not edited exactly twice')
     if (requests.filter(name => name === 'alma.board.remove').length !== 1) return fail('the card was not deleted exactly once')
     if (requests.filter(name => name === 'alma.herdr.read').length !== 1) return fail('the card screen was not read exactly once')
     const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
     if (mutating.length) return fail(`an unexpected write was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send, one two-click delete and cached collapse`)
+    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send, one edit and one refused save with the draft kept across collapse, one two-click delete and cached collapse`)
   } finally {
     if (errors.length) {
       failed = true

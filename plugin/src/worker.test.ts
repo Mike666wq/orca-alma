@@ -2354,6 +2354,81 @@ test('alma.board.remove names a missing card, a deleted one, Alma\'s refusal and
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.board.edit sends only the changed fields and maps the card Alma returns', async () => {
+  const bodies: any[] = []
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^PATCH \/api\/boards\/cards\/c1$/, body => {
+      bodies.push(body)
+      return ok({
+        card: {
+          id: 'c1',
+          title: body.title ?? '修复登录',
+          body: body.body ?? '复现并修复',
+          column: 'review',
+          order: 2,
+          agent: 'claude',
+          needsYou: true,
+          error: null,
+          chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: body.title ?? '修复登录' }
+        }
+      })
+    }]
+  ])
+  const titleOnly = await entry.worker.request('alma.board.edit', { cardId: '  c1 ', title: '  新的标题  ' })
+  // Only the title is on the wire: no column, index, workspace, cwd, agent or attach field.
+  assert.deepEqual(bodies[0], { title: '新的标题' })
+  assert.deepEqual(Object.keys(bodies[0]), ['title'])
+  assert.deepEqual(titleOnly, {
+    id: 'c1', title: '新的标题', body: '复现并修复', column: 'review', order: 2, agent: 'claude',
+    needsYou: true, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: '新的标题' }
+  })
+
+  const bodyOnly = await entry.worker.request('alma.board.edit', { cardId: 'c1', body: '  新的内容  ' })
+  assert.deepEqual(bodies[1], { body: '新的内容' })
+  assert.equal(bodyOnly.title, '修复登录')
+  assert.equal(bodyOnly.body, '新的内容')
+
+  await entry.worker.request('alma.board.edit', { cardId: 'c1', title: ' 两处 ', body: ' 都改 ' })
+  assert.deepEqual(bodies[2], { title: '两处', body: '都改' })
+  assert.ok(!('column' in bodies[2]))
+  assert.ok(!('agent' in bodies[2]))
+
+  // An empty body is a real change: it clears the card's body.
+  const cleared = await entry.worker.request('alma.board.edit', { cardId: 'c1', body: '   ' })
+  assert.deepEqual(bodies[3], { body: '' })
+  assert.equal(cleared.body, '')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.edit refuses an empty or long edit and names a missing card, Alma\'s 400, a refusal and an unreadable answer', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.edit', { cardId: '  ', title: 'x' }).catch((error: Error) => error.message), '卡片 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.board.edit', { cardId: 'c1' }).catch((error: Error) => error.message), '没有要保存的更改')
+  assert.equal(await entry.worker.request('alma.board.edit', { cardId: 'c1', title: '   ' }).catch((error: Error) => error.message), '卡片标题不能为空')
+  assert.equal(await entry.worker.request('alma.board.edit', { cardId: 'c1', title: 'x'.repeat(201) }).catch((error: Error) => error.message), '卡片标题太长了')
+  assert.equal(await entry.worker.request('alma.board.edit', { cardId: 'c1', body: 'y'.repeat(20001) }).catch((error: Error) => error.message), '卡片内容太长了')
+  assert.equal(await entry.worker.request('alma.board.edit', bad<{ cardId: string; title?: string }>({ cardId: 'c1', title: 7 })).catch((error: Error) => error.message), '卡片标题必须是文本')
+  assert.equal(await entry.worker.request('alma.board.edit', bad<{ cardId: string; body?: string }>({ cardId: 'c1', body: 7 })).catch((error: Error) => error.message), '卡片内容必须是文本')
+
+  const gone = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/cards\/gone$/, () => ({ status: 404, body: { error: 'Card not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.edit', { cardId: 'gone', title: 'x' }).catch((error: Error) => error.message), '卡片不存在或已被删除')
+
+  // Alma's 400 keeps its own explanation; a bare 400 gets a Chinese one.
+  const invalid = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/cards\/c1$/, () => ({ status: 400, body: { error: 'title too long' } })]])
+  assert.equal(await invalid.worker.request('alma.board.edit', { cardId: 'c1', title: 'x' }).catch((error: Error) => error.message), 'title too long')
+  const bare = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/cards\/c1$/, () => ({ status: 400, body: {} })]])
+  assert.equal(await bare.worker.request('alma.board.edit', { cardId: 'c1', title: 'x' }).catch((error: Error) => error.message), 'Alma 认为这个更改无效')
+
+  // A 200 with an error object is Alma refusing the edit; one without a card cannot be shown.
+  const refused = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/cards\/c1$/, () => ok({ error: { code: 'bad_request', message: ' the card is running ' } })]])
+  assert.equal(await refused.worker.request('alma.board.edit', { cardId: 'c1', title: 'x' }).catch((error: Error) => error.message), 'the card is running')
+
+  const silent = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/cards\/c1$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.edit', { cardId: 'c1', title: 'x' }).catch((error: Error) => error.message), 'Alma 返回的看板卡片无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
   const entry = await mount([
     ...catalogRoutes(),

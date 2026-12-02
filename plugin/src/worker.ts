@@ -938,8 +938,9 @@ async function getRoutineRuns(base: string, id: string, limit?: number): Promise
   return rows.map(mapRoutineRun).filter((run: AlmaRoutineRun | null): run is AlmaRoutineRun => run !== null)
 }
 
-// Alma boards are read-only here: the panel lists them with Alma's own counts, then reads one
-// board's cards. No mutating board route is ever built, so a dropped field is simply null.
+// Alma's boards: the panel lists them with Alma's own counts, reads one board's cards, then adds,
+// moves, starts, sends to, edits and deletes a card. A card edit never carries a column or an agent,
+// because moving a card to Doing can start it.
 const boardColumnNames = new Set(['todo', 'doing', 'review', 'done'])
 const boardText = (value: unknown): string | null => typeof value === 'string' && value.trim() ? value.trim() : null
 
@@ -1043,6 +1044,40 @@ async function addBoardCard(base: string, input: { boardId?: unknown; title?: un
     throw missing(error) ? new Error('看板不存在或已被删除') : error
   })
   if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法添加这张卡片')
+  const card = mapBoardCard(result?.card)
+  if (!card) throw new Error('Alma 返回的看板卡片无法读取')
+  return card
+}
+
+// Editing a card changes its title and body only. The body is trimmed and may be empty, which clears
+// it; the title must stay non-empty. A request carries exactly the fields the person changed, and
+// never a column, index, workspace, cwd, agent or attach field: PATCHing `column:"doing"` can start
+// the card, so that stays the column picker's own separate write.
+async function editBoardCard(base: string, input: { cardId?: unknown; title?: unknown; body?: unknown }): Promise<AlmaBoardCard> {
+  const id = required(input?.cardId, '卡片 ID ').trim()
+  const patch: { title?: string; body?: string } = {}
+  if (input?.title !== undefined) {
+    if (typeof input.title !== 'string') throw new Error('卡片标题必须是文本')
+    const title = input.title.trim()
+    if (!title) throw new Error('卡片标题不能为空')
+    if (title.length > 200) throw new Error('卡片标题太长了')
+    patch.title = title
+  }
+  if (input?.body !== undefined) {
+    if (typeof input.body !== 'string') throw new Error('卡片内容必须是文本')
+    const body = input.body.trim()
+    if (body.length > 20000) throw new Error('卡片内容太长了')
+    patch.body = body
+  }
+  if (patch.title === undefined && patch.body === undefined) throw new Error('没有要保存的更改')
+  const result = await api<any>(base, `/api/boards/cards/${encodeURIComponent(id)}`, 'PATCH', json(patch)).catch((error: unknown) => {
+    if (missing(error)) throw new Error('卡片不存在或已被删除')
+    if (error instanceof AlmaError && error.status === 400) {
+      throw new Error(/^Alma HTTP 400/.test(error.message) ? 'Alma 认为这个更改无效' : error.message)
+    }
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法保存这张卡片')
   const card = mapBoardCard(result?.card)
   if (!card) throw new Error('Alma 返回的看板卡片无法读取')
   return card
@@ -3043,7 +3078,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     return getRoutineRuns(base, required(id, '例行任务 ID '), limit)
   })
-  // Alma's task boards, read-only: the list with counts, then one board's cards.
+  // Alma's task boards: the list with counts, one board's cards, and a card's own writes.
   orca.panels.handle('alma.boards', async () => {
     const base = await baseUrl(orca)
     return getBoards(base)
@@ -3067,6 +3102,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.remove', async ({ cardId }) => {
     const base = await baseUrl(orca)
     return removeBoardCard(base, cardId)
+  })
+  orca.panels.handle('alma.board.edit', async input => {
+    const base = await baseUrl(orca)
+    return editBoardCard(base, input)
   })
   orca.panels.handle('alma.board.add', async input => {
     const base = await baseUrl(orca)

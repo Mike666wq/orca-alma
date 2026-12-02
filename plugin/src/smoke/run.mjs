@@ -756,6 +756,12 @@ try {
       assert(cards.input.boardId === first.id, `cards asked for ${cards.input.boardId}`)
       const detail = await (await fetch(`${baseUrl}/api/boards/${encodeURIComponent(first.id)}`)).json()
       assert(cards.result.length === (detail.cards || []).length, `cards ${cards.result.length} vs Alma ${(detail.cards || []).length}`)
+      // Every card offers 编辑; the live run never opens the form and never submits an edit.
+      if (cards.result.length > 0) {
+        const edits = await page.locator('#boards-list .board-card-edit').count()
+        assert(edits === cards.result.length, `the panel drew ${edits} edit buttons for ${cards.result.length} cards`)
+        assert(await page.locator('#boards-list .board-card-edit').first().isVisible(), 'the edit button is not visible')
+      }
       // Collapsing keeps the loaded cards: a second click makes no request.
       await page.locator('#boards-list .board-row').first().click()
       await page.waitForTimeout(100)
@@ -763,7 +769,7 @@ try {
     }
     await shot('08g-boards')
     // The step only reads: the new card buttons are never clicked, and no board write goes out.
-    const boardWrites = (await state()).requests.filter(entry => entry.id > boardsMark && /^alma\.board\.(move|run|add|send|remove)$/.test(entry.name))
+    const boardWrites = (await state()).requests.filter(entry => entry.id > boardsMark && /^alma\.board\.(move|run|add|send|remove|edit)$/.test(entry.name))
     assert(boardWrites.length === 0, 'the board step sent a write')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })

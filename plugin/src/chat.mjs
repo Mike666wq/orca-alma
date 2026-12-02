@@ -66,6 +66,9 @@ const state = {
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
     boardCardBusy: '', boardCardConfirm: '', boardCardRemove: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
     boardSend: '', boardSendText: '', boardSendError: '', boardSendBusy: false,
+    // The one card whose inline edit form is open, its draft, and whether it is saving. Collapsing a
+    // board keeps this draft: reopening the board draws the form again with what was typed.
+    boardEdit: '', boardEditTitle: '', boardEditBody: '', boardEditError: '', boardEditBusy: false,
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
     swarms: null, swarmLoading: false, swarmError: '',
@@ -2103,6 +2106,7 @@ function boardCard(card, board) {
   // Alma appends the text to the card and starts it, which spends that agent's quota.
   if (dialogState.boardSend !== card.id) {
     const send = button('发送', 'board-card-send', () => {
+      resetBoardEdit()
       dialogState.boardSend = card.id
       dialogState.boardSendText = ''
       dialogState.boardSendError = ''
@@ -2111,6 +2115,14 @@ function boardCard(card, board) {
     send.disabled = !!dialogState.boardCardBusy
     send.setAttribute('aria-label', `给 ${card.title} 发送更多工作`)
     actions.append(send)
+  }
+  // 编辑 opens an inline form for the card's title and body. Only one edit form is open at a time,
+  // and opening it drops the send form so the card never shows two inline forms at once.
+  if (dialogState.boardEdit !== card.id) {
+    const edit = button('编辑', 'board-card-edit', () => openBoardEdit(card))
+    edit.disabled = !!dialogState.boardCardBusy
+    edit.setAttribute('aria-label', `编辑 ${card.title}`)
+    actions.append(edit)
   }
   // Deleting removes the card from its board; Alma keeps its chat open. It takes two clicks.
   const removing = dialogState.boardCardRemove === card.id
@@ -2121,6 +2133,7 @@ function boardCard(card, board) {
   actions.append(remove)
   node.append(actions)
   if (dialogState.boardSend === card.id) node.append(boardSendBox(card, board))
+  if (dialogState.boardEdit === card.id) node.append(boardEditBox(card, board))
   if (busy) node.classList.add('busy')
   return node
 }
@@ -2346,6 +2359,110 @@ async function sendBoardCard(card, board) {
   }
 }
 
+// Editing is a card write of its own: only the title and body are shown, prefilled from the card,
+// and only the fields the person actually changed are sent. It never offers a column or an agent,
+// because those are separate writes that can start the card.
+function resetBoardEdit() {
+  const dialogState = state.orchestrationDialog
+  dialogState.boardEdit = ''
+  dialogState.boardEditTitle = ''
+  dialogState.boardEditBody = ''
+  dialogState.boardEditError = ''
+  dialogState.boardEditBusy = false
+}
+
+function openBoardEdit(card) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCardBusy) return
+  resetBoardEdit()
+  dialogState.boardEdit = card.id
+  dialogState.boardEditTitle = card.title
+  dialogState.boardEditBody = card.body || ''
+  // One inline form at a time: the send form and its draft close. An armed delete is disarmed too.
+  dialogState.boardSend = ''
+  dialogState.boardSendText = ''
+  dialogState.boardSendError = ''
+  dialogState.boardCardRemove = ''
+  renderBoards()
+}
+
+function boardEditBox(card, board) {
+  const dialogState = state.orchestrationDialog
+  const form = make('form', '', 'board-edit-form')
+  const title = make('input', '', 'board-edit-title')
+  title.type = 'text'
+  title.maxLength = 200
+  title.placeholder = '卡片标题'
+  title.setAttribute('aria-label', '编辑卡片标题')
+  title.value = dialogState.boardEditTitle
+  title.disabled = dialogState.boardEditBusy
+  title.oninput = () => { dialogState.boardEditTitle = title.value }
+  const body = make('textarea', '', 'board-edit-body')
+  body.rows = 3
+  body.maxLength = 20000
+  body.placeholder = '卡片内容（可以清空）'
+  body.setAttribute('aria-label', '编辑卡片内容')
+  body.value = dialogState.boardEditBody
+  body.disabled = dialogState.boardEditBusy
+  body.oninput = () => { dialogState.boardEditBody = body.value }
+  const error = make('div', dialogState.boardEditError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardEditError
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', 'board-edit-cancel', () => {
+    resetBoardEdit()
+    renderBoards()
+  })
+  cancel.disabled = dialogState.boardEditBusy
+  const submit = button(dialogState.boardEditBusy ? '保存中…' : '保存', 'board-edit-submit', () => void saveBoardCardEdit(card, board))
+  submit.type = 'button'
+  submit.disabled = dialogState.boardEditBusy
+  actions.append(cancel, submit)
+  form.append(title, body, error, actions)
+  form.onsubmit = event => { event.preventDefault(); void saveBoardCardEdit(card, board) }
+  return form
+}
+
+async function saveBoardCardEdit(card, board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardEditBusy) return
+  const title = dialogState.boardEditTitle.trim()
+  const body = dialogState.boardEditBody.trim()
+  dialogState.boardEditError = ''
+  if (!title) {
+    dialogState.boardEditError = '先写下卡片标题'
+    renderBoards()
+    return
+  }
+  // Compare against the card as it stands, so an untouched field never leaves the panel.
+  const patch = {}
+  if (title !== card.title) patch.title = title
+  if (body !== (card.body || '').trim()) patch.body = body
+  if (patch.title === undefined && patch.body === undefined) {
+    dialogState.boardEditError = '没有要保存的更改'
+    renderBoards()
+    return
+  }
+  dialogState.boardEditBusy = true
+  dialogState.boardCardBusy = card.id
+  renderBoards()
+  try {
+    const updated = await call('alma.board.edit', { cardId: card.id, ...patch })
+    const cards = dialogState.boardCards[board.id]
+    if (cards) dialogState.boardCards[board.id] = cards.map(item => (item.id === updated.id ? updated : item))
+    resetBoardEdit()
+    showFeedback(`已保存「${updated.title}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    // Keep the form and what was typed so a failed save loses nothing.
+    dialogState.boardEditError = `保存卡片失败：${errorText(error)}`
+  } finally {
+    dialogState.boardEditBusy = false
+    dialogState.boardCardBusy = ''
+    renderBoards()
+  }
+}
+
 // Deleting a card takes two clicks, like starting it: the first arms the card for five seconds and
 // the second removes it. The card's chat is Alma's to close, so deleting never touches herdr.
 async function requestRemoveBoardCard(card, board) {
@@ -2372,6 +2489,7 @@ async function requestRemoveBoardCard(card, board) {
     const cards = dialogState.boardCards[board.id]
     if (cards) dialogState.boardCards[board.id] = cards.filter(item => item.id !== card.id)
     if (dialogState.boardSend === card.id) dialogState.boardSend = ''
+    if (dialogState.boardEdit === card.id) resetBoardEdit()
     showFeedback(`已删除「${card.title}」`)
     void loadBoards({ quiet: true })
   } catch (error) {
@@ -3381,6 +3499,7 @@ function openOrchestrationDialog() {
   dialogState.boardAddBody = ''
   dialogState.boardAddError = ''
   dialogState.boardAddBusy = false
+  resetBoardEdit()
   dialogState.swarmError = ''
   dialogState.herdrError = ''
   dialogState.herdrOpen = {}
@@ -3414,6 +3533,7 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.boardAddBody = ''
   state.orchestrationDialog.boardAddError = ''
   state.orchestrationDialog.boardAddBusy = false
+  resetBoardEdit()
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.herdrOpen = {}
   state.orchestrationDialog.herdrTargets = null
@@ -4979,6 +5099,7 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.boardAddBody = ''
   state.orchestrationDialog.boardAddError = ''
   state.orchestrationDialog.boardAddBusy = false
+  resetBoardEdit()
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.herdrTargets = null
   state.orchestrationDialog.herdrTargetsLoading = false
