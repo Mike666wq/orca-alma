@@ -8,7 +8,7 @@ import type {
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
-  AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost,
+  AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost, AlmaSwarmPostResult,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrKeys, AlmaHerdrRun,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
@@ -148,8 +148,16 @@ function threadPath(id: string): string {
   return `/api/threads/${encodeURIComponent(id)}`
 }
 
+// The directory mirrors Alma's own project list: hidden, session and temporary workspaces are kept
+// but folded into "其他项目", and an archived row is never a project anyone can open.
 function mapWorkspace(w: any): AlmaWorkspace {
-  return { id: w.id, name: w.name || w.path || w.id, path: w.path || '', default: !!w.isDefault, extra: w.showInList === false || !!w.archivedAt }
+  return {
+    id: w.id,
+    name: w.name || w.path || w.id,
+    path: w.path || '',
+    default: !!w.isDefault,
+    extra: w.showInList === false || !!w.isSession || !!w.isTemporary || !!w.archivedAt
+  }
 }
 
 function mapThread(t: any): AlmaThread {
@@ -381,9 +389,13 @@ function mapQuestionDecision(decision: any): AlmaQuestionDecision | null {
 }
 
 async function getWorkspaces(base: string): Promise<AlmaWorkspace[]> {
-  const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true&includeArchived=true')
+  // Archived workspaces are not asked for; they are what Alma itself removed from the list. The
+  // filter is still here so an older or chattier Alma cannot put one back into the directory.
+  const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true')
   if (!Array.isArray(rows)) throw new Error('Alma 返回的项目列表无法读取')
-  return rows.map(mapWorkspace)
+  return rows
+    .filter((w: any) => w && typeof w === 'object' && !w.archivedAt)
+    .map(mapWorkspace)
 }
 
 async function getCatalog(base: string): Promise<AlmaCatalog> {
@@ -392,7 +404,15 @@ async function getCatalog(base: string): Promise<AlmaCatalog> {
     api<unknown>(base, '/api/threads?fields=list&showExternal=true')
   ])
   if (!Array.isArray(rows)) throw new Error('Alma 返回的会话列表无法读取')
-  return { workspaces, threads: rows.map(mapThread).sort((a, b) => b.updatedAt - a.updatedAt) }
+  // A thread whose workspace this load did not return belongs to an archived or deleted project,
+  // which Alma's own sidebar does not list. Only threads with no workspace at all stay, under
+  // "未分类".
+  const known = new Set(workspaces.map(w => w.id))
+  const threads = rows
+    .map(mapThread)
+    .filter(thread => !thread.workspaceId || known.has(thread.workspaceId))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  return { workspaces, threads }
 }
 
 async function getModels(base: string): Promise<AlmaModel[]> {
@@ -1145,8 +1165,10 @@ async function removeBoardCard(base: string, cardId: unknown): Promise<AlmaBoard
   return { cardId: id }
 }
 
-// Swarms are read-only here: Alma's own swarm panel adds, posts, ends and kills members, and those
-// writes carry agent instructions. The worker maps the roster and herdr's availability only.
+// Swarms are read except for one write: the person may post a message to the swarm's own board.
+// Adding, ending or killing members, and changing a model, title, plan or channel route, still
+// belong to Alma's own swarm surface. The worker maps the roster, herdr's availability and that one
+// post, and builds no other mutating swarm route.
 function mapSwarmCounts(value: any): AlmaSwarmCounts {
   const counts = value && typeof value === 'object' ? value : {}
   return {
@@ -1295,6 +1317,50 @@ async function getSwarmDetail(base: string, swarmId: unknown): Promise<AlmaSwarm
   const swarm = mapSwarmDetail(result.swarm)
   if (!swarm) throw new Error('Alma 返回的蜂群详情无法读取')
   return { swarm }
+}
+
+// Posting is the one swarm write the panel offers: the text reaches the swarm's shared board as the
+// person (`as:"you"`), and a `@member` in it is what wakes that member. Only the id, the text and an
+// optional channel are sent; no add, kill, end, model, title, plan or channel route is built.
+const swarmPostTextLimit = 4000
+const swarmChannelLimit = 64
+
+// `#ops`, `#Ops` and `ops` all name the same channel: the leading `#` is dropped here and Alma
+// lowercases the name itself. A blank channel means the whole swarm, so it is simply left out.
+function swarmChannel(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') throw new Error('频道格式无效')
+  if (!value.trim()) return undefined
+  const channel = value.trim().replace(/^#+/, '').trim()
+  if (!channel) throw new Error('频道格式无效')
+  if (channel.length > swarmChannelLimit) throw new Error('频道太长了')
+  return channel
+}
+
+function swarmPostFailure(error: unknown): never {
+  if (error instanceof AlmaError) {
+    const detail = error.message.trim().toLowerCase()
+    if (error.status === 400) throw new Error('发言内容不能为空')
+    if (error.status === 404 && /no[_-]?channel/.test(detail)) throw new Error('蜂群没有这个频道')
+    if (error.status === 404) throw new Error('蜂群不存在或已被结束')
+    if (error.status === 502) throw new Error('Herdr 离线，无法在蜂群发言')
+  }
+  throw error
+}
+
+async function postSwarmMessage(base: string, input: { swarmId?: unknown; text?: unknown; channel?: unknown }): Promise<AlmaSwarmPostResult> {
+  const id = required(input?.swarmId, '蜂群 ID ').trim()
+  if (!swarmIdPattern.test(id)) throw new Error('蜂群 ID 格式无效')
+  // Only the edges are trimmed: the spacing inside a message is what the person wrote.
+  const body = required(input?.text, '发言内容').trim()
+  if (body.length > swarmPostTextLimit) throw new Error('发言内容太长了')
+  const channel = swarmChannel(input?.channel)
+  const payload: { as: string; id: string; text: string; channel?: string } = { as: 'you', id, text: body }
+  if (channel) payload.channel = channel
+  const result = await api<any>(base, '/api/herdr/swarm/post', 'POST', payload).catch(swarmPostFailure)
+  const mapped = mapSwarmPost(result?.post, 0)
+  if (!mapped) throw new Error('Alma 返回的蜂群发言无法读取')
+  return { post: mapped.post }
 }
 
 // Herdr's workspaces hold the chats a person can hand work to. The list is read-only: `pane_id` is
@@ -3326,6 +3392,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.swarm.detail', async ({ swarmId }) => {
     const base = await baseUrl(orca)
     return getSwarmDetail(base, swarmId)
+  })
+  // The one swarm write: post a message to that swarm's board as the person.
+  orca.panels.handle('alma.swarm.post', async input => {
+    const base = await baseUrl(orca)
+    return postSwarmMessage(base, input)
   })
   orca.panels.handle('alma.herdr.workspaces', async () => {
     const base = await baseUrl(orca)

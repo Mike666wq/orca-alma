@@ -581,6 +581,21 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .swarm-post-agent { color: var(--accent); font-size: 10.5px; font-weight: 600; }
 .swarm-post-time, .swarm-post-channel, .swarm-post-to { color: var(--muted); font-size: 9.5px; }
 .swarm-post-text { font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Posting to a swarm: a draft box and optional channel, with a two-click confirmation preview. */
+.swarm-post-form { display: grid; gap: 4px; margin-top: 2px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.swarm-post-title { color: var(--muted); font-size: 10px; font-weight: 600; }
+.swarm-post-form textarea, .swarm-post-form input { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font: inherit; font-size: 11px; }
+.swarm-post-form textarea { resize: vertical; min-height: 52px; line-height: 1.45; }
+.swarm-post-form .project-hint { margin: 0; }
+.swarm-post-form .herdr-form-actions { justify-content: flex-end; }
+.swarm-post-submit { padding: 2px 10px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 10.5px; }
+.swarm-post-submit:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.swarm-post-submit.confirm { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.swarm-post-submit:disabled, .swarm-post-form textarea:disabled, .swarm-post-form input:disabled { opacity: .55; }
+.swarm-post-preview { display: grid; gap: 2px; padding: 4px 6px; border-radius: 6px; background: var(--accent-soft); }
+.swarm-post-preview[hidden] { display: none; }
+.swarm-post-preview-label { color: var(--accent); font-size: 10px; font-weight: 600; }
+.swarm-post-preview-text { font-size: 11px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Herdr workspaces and their chats: read-only, one workspace expanding to its panes. */
 .herdr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .herdr-head .usage-heading { margin-bottom: 6px; }

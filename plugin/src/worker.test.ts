@@ -122,17 +122,69 @@ test('alma.catalog maps workspaces and threads, and everything posted is JSON', 
   const entry = await mount(catalogRoutes())
   const { worker, host, calls } = entry
   const catalog = await worker.request('alma.catalog', {})
+  // The archived workspace in the fixture never reaches the directory: it is not a project Alma
+  // would show, and its threads are dropped with it.
   assert.deepEqual(catalog.workspaces, [
-    { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', default: true, extra: false },
-    { id: 'w2', name: 'Archived', path: '/tmp/archived', default: false, extra: true }
+    { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', default: true, extra: false }
   ])
   const { threads: listed } = catalog as { threads: { id: string; busy: boolean; title: string; favorite: boolean }[] }
   assert.deepEqual(listed.map(t => [t.id, t.busy, t.title, t.favorite]), [['t2', false, '未命名会话', false], ['t1', true, 'First', false]])
   assert.match(calls[0].url, /^http:\/\/alma\.test\/api\/workspaces\?/)
+  assert.ok(calls[0].url.includes('includeHiddenTemporary=true') && calls[0].url.includes('includeWorktrees=true'))
+  assert.ok(!calls[0].url.includes('includeArchived'))
   assert.ok(posts(entry, 'alma.connection').includes('{"online":true}'))
   assert.equal(posts(entry, 'alma.catalog.changed').length, 1)
   assert.deepEqual(worker.refusals, [])
   assert.ok(host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 1'))
+})
+
+test('alma.catalog drops archived and deleted-project threads but keeps unclassified ones', async () => {
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, () => ok([
+      { id: 'w-live', name: 'Live', path: '/tmp/live', isDefault: true },
+      { id: 'w-gone', name: 'Gone', path: '/tmp/gone', archivedAt: '2026-01-01T00:00:00.000Z' }
+    ])],
+    [/^GET \/api\/threads$/, () => ok([
+      { id: 't-live', title: 'Live chat', workspaceId: 'w-live', updatedAt: '2026-03-04T00:00:00.000Z' },
+      { id: 't-gone', title: 'Under archived', workspaceId: 'w-gone', updatedAt: '2026-03-05T00:00:00.000Z' },
+      { id: 't-deleted', title: 'Under deleted', workspaceId: 'w-deleted', updatedAt: '2026-03-06T00:00:00.000Z' },
+      { id: 't-loose', title: 'No project', workspaceId: null, updatedAt: '2026-03-03T00:00:00.000Z' },
+      { id: 't-missing', title: 'Field missing', updatedAt: '2026-03-02T00:00:00.000Z' }
+    ])]
+  ])
+  const catalog = await entry.worker.request('alma.catalog', {}) as { workspaces: { id: string }[]; threads: { id: string }[] }
+  assert.deepEqual(catalog.workspaces.map(w => w.id), ['w-live'])
+  // Archived and deleted projects lose their threads; a thread without a workspace stays under
+  // "未分类" rather than disappearing.
+  assert.deepEqual(catalog.threads.map(t => t.id), ['t-live', 't-loose', 't-missing'])
+  assert.ok(!entry.calls[0].url.includes('includeArchived'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.catalog marks hidden, session and temporary workspaces extra but keeps their threads', async () => {
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, () => ok([
+      { id: 'w-live', name: 'Live', path: '/tmp/live', isDefault: true },
+      { id: 'w-hidden', name: 'Hidden', path: '/tmp/hidden', showInList: false },
+      { id: 'w-session', name: 'Session shell', path: '/tmp/session', showInList: true, isSession: true },
+      { id: 'w-temp', name: 'Temporary', path: '/tmp/temp', isTemporary: true }
+    ])],
+    [/^GET \/api\/threads$/, () => ok([
+      { id: 't-session', title: 'Session chat', workspaceId: 'w-session', updatedAt: '2026-03-04T00:00:00.000Z' },
+      { id: 't-temp', title: 'Temporary chat', workspaceId: 'w-temp', updatedAt: '2026-03-03T00:00:00.000Z' }
+    ])]
+  ])
+  const catalog = await entry.worker.request('alma.catalog', {}) as { workspaces: { id: string; extra: boolean }[]; threads: { id: string }[] }
+  assert.deepEqual(catalog.workspaces.map(w => [w.id, w.extra]), [
+    ['w-live', false],
+    ['w-hidden', true],
+    ['w-session', true],
+    ['w-temp', true]
+  ])
+  // Session and temporary workspaces stay in the catalog so their threads keep a home; the panel
+  // draws them under "其他项目".
+  assert.deepEqual(catalog.threads.map(t => t.id), ['t-session', 't-temp'])
+  assert.deepEqual(entry.worker.refusals, [])
 })
 
 test('offline: Alma unreachable reports why, and a later success reconnects', async () => {
@@ -2849,6 +2901,78 @@ test('alma.swarm.detail refuses an invalid id before asking Alma', async () => {
   assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: bad<string>(undefined) }).catch((error: Error) => error.message), '蜂群 ID 不能为空')
   assert.equal(entry.calls.filter(call => call.path.startsWith('/api/herdr/swarm')).length, 0)
   assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.swarm.post sends only as/id/text/channel, strips the # and maps the returned post', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/swarm\/post$/, () => ok({
+      post: { seq: 7, agent: 'you', text: ' 大家好， 请看 @lead ', time: '2026-12-02T10:00:00Z', channel: 'ops', to: 'lead', all: false, kind: 'post' }
+    })]
+  ])
+  const result = await entry.worker.request('alma.swarm.post', { swarmId: ' swarm-1 ', text: '  大家好， 请看 @lead  ', channel: ' #ops ' })
+  const posts = entry.calls.filter(call => call.path === '/api/herdr/swarm/post')
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].method, 'POST')
+  // Exactly the contract fields: `as:"you"` speaks as the person, the id and text are trimmed at
+  // their edges only, and the channel loses its leading `#`. No add/kill/end/model/title/plan or
+  // channel route is ever built.
+  assert.deepEqual(posts[0].body, { as: 'you', id: 'swarm-1', text: '大家好， 请看 @lead', channel: 'ops' })
+  assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/herdr/swarm')).map(call => `${call.method} ${call.path}`), ['POST /api/herdr/swarm/post'])
+  assert.deepEqual(result, { post: { seq: 7, agent: 'you', text: '大家好， 请看 @lead', time: '2026-12-02T10:00:00Z', kind: 'post', channel: 'ops', to: 'lead' } })
+  assert.ok(!JSON.stringify(result).includes('undefined'))
+
+  // Without a channel the field is left out entirely rather than sent blank.
+  await entry.worker.request('alma.swarm.post', { swarmId: 'swarm-1', text: '只发看板', channel: '  ' })
+  const plain = entry.calls.filter(call => call.path === '/api/herdr/swarm/post').at(-1)!
+  assert.deepEqual(plain.body, { as: 'you', id: 'swarm-1', text: '只发看板' })
+  // 4000 characters is the boundary and is accepted; 4001 is refused above.
+  await entry.worker.request('alma.swarm.post', { swarmId: 'swarm-1', text: ` ${'y'.repeat(4000)} ` })
+  const long = entry.calls.filter(call => call.path === '/api/herdr/swarm/post').at(-1)!
+  assert.equal((long.body as { text: string }).text.length, 4000)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.swarm.post refuses empty, too long, invalid id and invalid channel before any request', async () => {
+  const entry = await mount([...catalogRoutes()])
+  const refuse = async (input: unknown) => entry.worker.request('alma.swarm.post', input as any).catch((error: Error) => error.message)
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: '   ' }), '发言内容不能为空')
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: bad(7) }), '发言内容不能为空')
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: 'x'.repeat(4001) }), '发言内容太长了')
+  assert.equal(await refuse({ swarmId: 'bad/id', text: '你好' }), '蜂群 ID 格式无效')
+  assert.equal(await refuse({ swarmId: '   ', text: '你好' }), '蜂群 ID 不能为空')
+  assert.equal(await refuse({ swarmId: bad(undefined), text: '你好' }), '蜂群 ID 不能为空')
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: '你好', channel: bad(7) }), '频道格式无效')
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: '你好', channel: ' # ' }), '频道格式无效')
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: '你好', channel: `#${'x'.repeat(65)}` }), '频道太长了')
+  // The limit counts the trimmed message: surrounding whitespace does not buy room.
+  assert.equal(await refuse({ swarmId: 'swarm-1', text: `  ${'x'.repeat(4001)}  ` }), '发言内容太长了')
+  assert.equal(entry.calls.filter(call => call.path.includes('/api/herdr/swarm')).length, 0)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.swarm.post maps 400, 404 no_channel/not_found, 502 and unreadable bodies', async () => {
+  const failWith = async (status: number, body: unknown) => {
+    const entry = await mount([
+      ...catalogRoutes(),
+      [/^POST \/api\/herdr\/swarm\/post$/, () => ({ status, body })]
+    ])
+    return entry.worker.request('alma.swarm.post', { swarmId: 'swarm-1', text: '你好' }).catch((error: Error) => error.message)
+  }
+  assert.equal(await failWith(400, { error: 'empty' }), '发言内容不能为空')
+  assert.equal(await failWith(404, { error: 'no_channel' }), '蜂群没有这个频道')
+  assert.equal(await failWith(404, { error: 'not_found' }), '蜂群不存在或已被结束')
+  assert.equal(await failWith(502, { error: 'herdr_unavailable' }), 'Herdr 离线，无法在蜂群发言')
+
+  // A 200 without a usable post is a contract failure, not a success.
+  for (const body of [{}, { post: null }, { post: { agent: 'you' } }, { post: 'nope' }]) {
+    const entry = await mount([
+      ...catalogRoutes(),
+      [/^POST \/api\/herdr\/swarm\/post$/, () => ok(body)]
+    ])
+    assert.equal(await entry.worker.request('alma.swarm.post', { swarmId: 'swarm-1', text: '你好' }).catch((error: Error) => error.message), 'Alma 返回的蜂群发言无法读取')
+    assert.deepEqual(entry.worker.refusals, [])
+  }
 })
 
 test('alma.memories pages Alma\'s store, reads metadata objects and JSON strings, and drops empty rows', async () => {

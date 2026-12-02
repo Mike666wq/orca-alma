@@ -27,6 +27,14 @@ const draftLimit = 150000
 const state = {
   catalog: { threads: [], workspaces: [] }, models: [], modelError: '', online: null,
   project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
+  // Threads this frame created and Alma has not yet listed in a catalog: a catalog computed just
+  // before the creation can arrive without them, and that must not look like an archived thread.
+  created: new Set(),
+  // Whether the open thread came from the directory (navigation, or the view restored at startup)
+  // and may therefore be forgotten when a catalog push no longer lists it. Its own history read
+  // still forgets a thread Alma 404s. A thread opened from a message search can name one Alma
+  // hides from the catalog — an archived workspace is the usual case — and must stay on screen.
+  listedSelection: false,
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
@@ -71,11 +79,13 @@ const state = {
     // The one card whose inline edit form is open, its draft, and whether it is saving. Collapsing a
     // board keeps this draft: reopening the board draws the form again with what was typed.
     boardEdit: '', boardEditTitle: '', boardEditBody: '', boardEditError: '', boardEditBusy: false,
-    // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
-    // messaged, ended or killed from here. `swarmOpen` says which row is expanded; `swarmDetails`
-    // caches one read per swarm id, so switching rows can never show another swarm's members.
+    // Swarms and herdr's availability, read on open and on refresh. The roster and details are
+    // reads; `swarmPost*` is the one write, a two-click message to that swarm's board. Drafts,
+    // chosen channels, confirmations, the in-flight flag and errors are keyed by swarm id so a
+    // detail refresh never clears what is being written.
     swarms: null, swarmLoading: false, swarmError: '',
     swarmOpen: {}, swarmDetails: {}, swarmDetailLoading: {}, swarmDetailErrors: {},
+    swarmPostDrafts: {}, swarmPostChannels: {}, swarmPostConfirm: {}, swarmPostBusy: {}, swarmPostErrors: {},
     // Herdr's workspaces and the chats in them, also read-only. `herdrOpen` says which workspace is
     // expanded; a workspace's chats stay cached when it collapses. `herdrTargets` is the small list
     // of Alma conversations that may follow a chat; it is read lazily, not on every poll.
@@ -298,7 +308,7 @@ function openSearchHit(hit) {
     id: hit.id, title: hit.title, workspaceId: hit.workspaceId, busy: hit.busy,
     updatedAt: hit.updatedAt, model: hit.model, favorite: false,
     favoritePinned: false, favoriteOrder: null, pinSlot: null
-  })
+  }, Boolean(known))
 }
 
 function runningDot(thread) {
@@ -419,7 +429,9 @@ function renderNavigation() {
   const extraGroups = []
   for (const project of extra) {
     const threads = byProject.get(project.id) || []
-    if (!query || threads.length) extraGroups.push(projectGroup(project.id, project.name, project.path, threads))
+    // A hidden, session or temporary workspace with no threads is an empty shell, not a project:
+    // it stays out of the directory even when no search is narrowing the list.
+    if (threads.length) extraGroups.push(projectGroup(project.id, project.name, project.path, threads))
   }
   if (extraGroups.length) {
     const more = make('details', '', 'extra-projects')
@@ -2658,8 +2670,8 @@ async function toggleBoardCards(id) {
   }
 }
 
-// Herdr runs Alma's swarms and board cards. Its roster is read-only here: a membership change is a
-// write that carries agent instructions, so the panel only draws what Alma already has.
+// Herdr runs Alma's swarms and board cards. The roster and a swarm's detail are reads; the one
+// write here is posting a message to that swarm's board as the person, which takes two clicks.
 function swarmCountChips(counts) {
   const chips = make('div', '', 'swarm-counts')
   const add = (value, label, kind) => {
@@ -2709,6 +2721,149 @@ function swarmPostRow(post) {
   return row
 }
 
+// `#ops`, `#Ops` and `ops` name the same channel; the worker drops the `#` too, so the preview and
+// the request carry the same normalized name.
+function swarmChannelText(value) {
+  return String(value || '').trim().replace(/^#+/, '').trim()
+}
+
+// Posting as the person is the one swarm write. The first click only arms it and previews exactly
+// what will be sent; the second click sends. Draft, channel, error and the in-flight flag live in
+// the dialog state keyed by swarm id, so a detail refresh redraws the form without losing them.
+function swarmPostForm(detail) {
+  const dialogState = state.orchestrationDialog
+  const id = detail.id
+  const draft = dialogState.swarmPostDrafts[id] || ''
+  const channel = dialogState.swarmPostChannels[id] || ''
+  const error = dialogState.swarmPostErrors[id] || ''
+  const busy = !!dialogState.swarmPostBusy[id]
+  const armed = !!dialogState.swarmPostConfirm[id]
+  const form = make('form', '', 'swarm-post-form')
+  form.setAttribute('aria-label', `在蜂群 ${detail.title} 发言`)
+  const text = make('textarea', '', 'swarm-post-input')
+  text.rows = 3
+  text.maxLength = 4000
+  text.placeholder = '输入要发到蜂群看板的内容'
+  text.value = draft
+  text.disabled = busy
+  text.dataset.focusKey = `swarm-post-text:${id}`
+  text.setAttribute('aria-label', `发到蜂群 ${detail.title} 的内容`)
+  const channelInput = make('input', '', 'swarm-post-channel-input')
+  channelInput.type = 'text'
+  channelInput.maxLength = 64
+  channelInput.placeholder = '频道（可选，如 ops）'
+  channelInput.value = channel
+  channelInput.disabled = busy
+  channelInput.dataset.focusKey = `swarm-post-channel:${id}`
+  channelInput.setAttribute('aria-label', `发到蜂群 ${detail.title} 的频道`)
+  const errorLine = make('div', error, 'dialog-error')
+  errorLine.setAttribute('role', 'alert')
+  errorLine.hidden = !error
+  // A board message is visible to every member, an @name wakes that member, and the write cannot
+  // be undone. The form says all three before anything leaves the panel.
+  const hint = make('p', '消息会写入蜂群看板，所有成员都能看到；@成员名 会唤醒该成员。发言不能撤销。', 'project-hint')
+  const preview = make('div', '', 'swarm-post-preview')
+  preview.hidden = !armed
+  if (armed) {
+    const where = swarmChannelText(channel)
+    preview.append(
+      make('div', where ? `确认发言到 #${where}：` : '确认发言到蜂群看板：', 'swarm-post-preview-label'),
+      make('div', draft.trim(), 'swarm-post-preview-text')
+    )
+  }
+  const actions = make('div', '', 'herdr-form-actions')
+  const submit = button(busy ? '发送中…' : armed ? '确认发言' : '发言', 'swarm-post-submit', () => void requestSwarmPost(detail))
+  submit.type = 'button'
+  submit.disabled = busy
+  submit.dataset.focusKey = `swarm-post-submit:${id}`
+  if (armed) submit.classList.add('confirm')
+  actions.append(submit)
+  // Editing the text or channel after the first click drops the arm, so the second click always
+  // confirms what is on screen at that moment rather than an older preview.
+  const disarm = () => {
+    if (!dialogState.swarmPostConfirm[id]) return
+    dialogState.swarmPostConfirm[id] = false
+    preview.hidden = true
+    submit.textContent = '发言'
+    submit.classList.remove('confirm')
+  }
+  text.oninput = () => { dialogState.swarmPostDrafts[id] = text.value; disarm() }
+  channelInput.oninput = () => { dialogState.swarmPostChannels[id] = channelInput.value; disarm() }
+  form.append(make('div', '在蜂群发言', 'swarm-post-title'), text, channelInput, errorLine, hint, preview, actions)
+  form.onsubmit = event => { event.preventDefault(); void requestSwarmPost(detail) }
+  return form
+}
+
+// The first click checks the draft and arms the confirmation; a second click sends. Nothing here
+// touches the roster: only `alma.swarm.post` is ever requested.
+function requestSwarmPost(detail) {
+  const dialogState = state.orchestrationDialog
+  const id = detail.id
+  if (dialogState.swarmPostBusy[id]) return
+  const text = (dialogState.swarmPostDrafts[id] || '').trim()
+  const rawChannel = (dialogState.swarmPostChannels[id] || '').trim()
+  const channel = swarmChannelText(rawChannel)
+  dialogState.swarmPostErrors[id] = ''
+  if (!text) {
+    dialogState.swarmPostErrors[id] = '先写下要发言的内容'
+    dialogState.swarmPostConfirm[id] = false
+    renderSwarms()
+    return
+  }
+  if (!channel && rawChannel) {
+    dialogState.swarmPostErrors[id] = '频道格式无效'
+    dialogState.swarmPostConfirm[id] = false
+    renderSwarms()
+    return
+  }
+  if (channel.length > 64) {
+    dialogState.swarmPostErrors[id] = '频道太长了'
+    dialogState.swarmPostConfirm[id] = false
+    renderSwarms()
+    return
+  }
+  if (!dialogState.swarmPostConfirm[id]) {
+    dialogState.swarmPostConfirm[id] = true
+    renderSwarms()
+    return
+  }
+  void sendSwarmPost(detail)
+}
+
+async function sendSwarmPost(detail) {
+  const dialogState = state.orchestrationDialog
+  const id = detail.id
+  if (dialogState.swarmPostBusy[id] || !dialogState.swarmPostConfirm[id]) return
+  const text = (dialogState.swarmPostDrafts[id] || '').trim()
+  const channel = swarmChannelText(dialogState.swarmPostChannels[id])
+  dialogState.swarmPostBusy[id] = true
+  dialogState.swarmPostErrors[id] = ''
+  dialogState.swarmPostConfirm[id] = false
+  renderSwarms()
+  try {
+    const input = { swarmId: id, text }
+    if (channel) input.channel = channel
+    const result = await call('alma.swarm.post', input)
+    const current = dialogState.swarmDetails[id]
+    const post = result?.post
+    // Append Alma's own row so the board shows the message without another read; the 50-message
+    // window stays. A later **刷新** replaces the cached detail with Alma's full answer.
+    if (current && post) {
+      current.posts = [...current.posts, post].slice(-50)
+      current.total = Math.max(current.total + 1, current.posts.length)
+    }
+    // The draft leaves only after Alma stored the message; a failure keeps it.
+    dialogState.swarmPostDrafts[id] = ''
+    dialogState.swarmPostChannels[id] = ''
+    showFeedback('已把发言发到蜂群看板')
+  } catch (error) {
+    dialogState.swarmPostErrors[id] = `发言失败：${errorText(error)}`
+  } finally {
+    dialogState.swarmPostBusy[id] = false
+    renderSwarms()
+  }
+}
+
 function swarmDetailBody(detail) {
   const body = make('div', '', 'swarm-detail-body')
   if (detail.total > detail.posts.length) body.append(make('div', `最近 ${detail.posts.length} 条消息，共 ${detail.total} 条`, 'swarm-detail-note'))
@@ -2720,6 +2875,7 @@ function swarmDetailBody(detail) {
   posts.setAttribute('role', 'list')
   posts.append(...(detail.posts.length ? detail.posts.map(swarmPostRow) : [make('div', '这个蜂群还没有看板消息。', 'nav-empty')]))
   body.append(posts)
+  body.append(swarmPostForm(detail))
   return body
 }
 
@@ -4754,6 +4910,7 @@ async function branchFrom(message) {
   showFeedback()
   try {
     const thread = await call('alma.message.branch', { threadId: id, messageId: message.id })
+    state.created.add(thread.id)
     addThread(thread)
     showFeedback(`已从这条消息创建分支：${thread.title}`)
     chooseThread(thread)
@@ -4826,10 +4983,11 @@ function renderStream() {
   streamFrame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(draw) : setTimeout(draw, 16)
 }
 
-function switchContext(project, id = '', thread = null) {
+function switchContext(project, id = '', thread = null, listed = false) {
   state.selectionVersion++
   state.project = project
   state.selected = id
+  state.listedSelection = Boolean(id) && listed
   state.current = thread
   state.history = []
   state.before = null
@@ -4862,10 +5020,14 @@ function chooseProject(id) {
   }
 }
 
-function chooseThread(thread) {
+// `listed` says whether the thread came from the directory. A row drawn from `catalog.threads` is
+// listed; a search hit the catalog does not hold is not, so a later push cannot clear it. A thread
+// this frame just created stays protected by `state.created` either way.
+function chooseThread(thread, listed = state.catalog.threads.some(item => item.id === thread.id) || state.created.has(thread.id)) {
   setExplorer(false, false)
   const project = projectFor(thread.workspaceId)
-  if (state.selected !== thread.id) switchContext(project?.id || state.project, thread.id, thread)
+  state.listedSelection = listed
+  if (state.selected !== thread.id) switchContext(project?.id || state.project, thread.id, thread, listed)
   else if (project && state.project !== project.id) {
     state.project = project.id
     queueSave()
@@ -4878,12 +5040,14 @@ function chooseThread(thread) {
 // The worker's own wording for a thread Alma answers 404 for.
 const deletedThread = /会话不存在或已被删除/
 // Deleted elsewhere: back to a new chat in the same project, with anything unsent carried over.
-function forgetThread(id) {
+// A catalog refresh can drop a thread for either an archive or a delete, so its caller can pass a
+// wording that does not claim the thread was deleted.
+function forgetThread(id, message = '这段会话已被删除，已回到新对话；未发送的文字已保留。') {
   const leftover = state.drafts[`thread:${id}`]
   const fresh = `new:${state.project}`
   if (leftover?.text && !state.drafts[fresh]?.text) setDraft(fresh, { text: leftover.text, model: leftover.model })
   switchContext(state.project)
-  showFeedback('这段会话已被删除，已回到新对话；未发送的文字已保留。', true)
+  showFeedback(message, true)
 }
 
 function newChat() {
@@ -4918,6 +5082,23 @@ function applyCatalog(catalog) {
     state.project = ''
     if (!state.selected) showContext()
     queueSave()
+  }
+  // The chosen thread is no longer in the directory: Alma archived or deleted it (usually along
+  // with its project) while the panel kept it open, a restored selection being the usual case.
+  // Forget it the way a 404 does, so a stale conversation cannot stay on screen and an in-flight
+  // syncThread is discarded by the selectionVersion bump that switchContext makes. The message
+  // says "not visible" because an archive reaches this path too, and the unsent draft moves to the
+  // project's new-chat key. A selection opened from a search hit that the directory never listed
+  // is exempt: Alma hides archived workspaces from the catalog, and only that thread's own 404 may
+  // forget it.
+  if (state.selected && state.listedSelection && !catalog.threads.some(thread => thread.id === state.selected) && !state.created.has(state.selected)) {
+    forgetThread(state.selected, '这段会话在 Alma 中已不可见（可能已归档或移出目录），已回到新对话；未发送的文字已保留。')
+  }
+  // A thread the catalog now lists is confirmed by Alma; it no longer needs the creation grace. A
+  // selection that reappears is a directory thread from then on.
+  for (const thread of catalog.threads) {
+    state.created.delete(thread.id)
+    if (thread.id === state.selected) state.listedSelection = true
   }
   renderNavigation()
   renderApprovals()
@@ -5055,6 +5236,7 @@ async function sendMessage() {
       const title = [...(text || files[0]?.name || '附件').replace(/\s+/g, ' ')].slice(0, 64).join('')
       const thread = await call('alma.thread.create', { title, ...(project && { workspaceId: project }), ...(model && { model }) })
       id = thread.id
+      state.created.add(id)
       const previous = key
       key = `thread:${id}`
       addThread(thread)
@@ -5062,7 +5244,7 @@ async function sendMessage() {
       setDraft(previous, { text: '' })
       if (paths.length) { state.attach[key] = files; delete state.attach[previous] }
       if (version === state.selectionVersion) {
-        switchContext(project, id, thread)
+        switchContext(project, id, thread, true)
         version = state.selectionVersion
       }
     }
@@ -5162,6 +5344,9 @@ async function initialize() {
   ])
   state.project = saved.view?.project ?? settings.defaultProject ?? ''
   state.selected = saved.view?.selected ?? ''
+  // A restored selection is treated as a directory one: the catalog that loads next decides whether
+  // it still exists, and a saved thread Alma no longer lists is the stale case this cleanup serves.
+  state.listedSelection = Boolean(state.selected)
   state.drafts = saved.drafts
   state.defaultModel = settings.defaultModel || ''
   state.initialized = true

@@ -41,9 +41,10 @@ const assets = new Map([
 // arrives), `editor` resolves as in a custom editor, `none` has no facade at all (control). A fourth
 // mode, `messages`, keeps that facade and answers the calls the per-message actions need (history,
 // status, models, and the three message requests) so their wiring can be exercised without Alma.
-const shim = mode => `(() => {
+const shim = (mode, config = {}) => `(() => {
   const listeners = new Map()
   const storage = new Map()
+  ${config.seed ? `for (const [key, value] of Object.entries(${JSON.stringify(config.seed)})) storage.set(key, value)` : ''}
   const calls = []
   const never = () => new Promise(() => {})
   window.__smoke = {
@@ -54,6 +55,7 @@ const shim = mode => `(() => {
     askedForDocument: () => calls.some(([kind]) => kind === 'document'),
     requests: () => calls.filter(([kind]) => kind === 'request').map(([, name, input]) => [name, input])
   }
+  ${config.historyHold ? 'window.__smoke.historyHold = true' : ''}
   ${mode === 'project' ? `
   // The project's approval rules as the worker stores them: one service, one project, one verified
   // absolute path. The two commands are the fixed catalog rendered for that path.
@@ -140,6 +142,35 @@ const shim = mode => `(() => {
         if (name === 'alma.message.version') return { changed: true }
         if (name === 'alma.message.regenerate') return { model: null, steered: false }
         if (name === 'alma.message.branch') return { id: 't-branch', title: 'Branch of Message actions', workspaceId: null, busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: 't-msg' }
+        ` : ''}
+        ${mode === 'catalog' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.thread.open') return { opened: true }
+        if (name === 'alma.thread.context') return null
+        // The two threads the selection regression can open. The catalog itself is pushed by the
+        // check, so the panel controls exactly when a directory without the thread arrives; a hold
+        // keeps one history read open so a catalog can land while that read is still in flight.
+        const pageFor = id => {
+          const thread = {
+            id, title: id === 't-restored' ? 'Restored chat' : 'Opened chat', workspaceId: 'w1',
+            busy: false, updatedAt: 9, model: null, favorite: false, favoritePinned: false,
+            favoriteOrder: null, pinSlot: null, parentId: null
+          }
+          return {
+            thread, before: null,
+            messages: [
+              { id: id + '--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'an old question' }] },
+              { id: id + '--a1', role: 'assistant', at: 2, parts: [{ kind: 'text', text: 'an old answer' }] }
+            ]
+          }
+        }
+        window.__smoke.historyRequests ||= []
+        if (name === 'alma.history') {
+          window.__smoke.historyRequests.push(input?.threadId)
+          if (window.__smoke.historyHold) return new Promise(resolve => { window.__smoke.releaseHistory = () => resolve(pageFor(input?.threadId)) })
+          return pageFor(input?.threadId)
+        }
         ` : ''}
         ${mode === 'attachments' ? `
         if (name === 'alma.models') return []
@@ -377,6 +408,18 @@ const shim = mode => `(() => {
           window.__smoke.swarmDetailRequests.push(input?.swarmId)
           if (window.__smoke.swarmDetailOffline) throw new Error('Herdr 离线，无法读取蜂群详情')
           return window.__smoke.swarmDetails[input?.swarmId] || { swarm: null }
+        }
+        // The one swarm write: the panel sends {swarmId, text, channel?}; the shim answers with the
+        // board row Alma would return. A hold keeps the promise open so the busy state is visible;
+        // a fail flag makes the two-click send keep its draft and show why.
+        window.__smoke.swarmPostFail ??= false
+        window.__smoke.swarmPostHold ??= false
+        if (name === 'alma.swarm.post') {
+          if (window.__smoke.swarmPostFail) throw new Error('Herdr 离线，无法在蜂群发言')
+          const count = window.__smoke.requests().filter(([route]) => route === 'alma.swarm.post').length
+          const post = { seq: 90 + count, agent: 'you', text: input?.text || '', time: '2026-12-02T10:00:00Z', kind: 'post', channel: input?.channel || null, to: null }
+          if (window.__smoke.swarmPostHold) return new Promise(resolve => { window.__smoke.swarmPostRelease = () => resolve({ post }) })
+          return { post }
         }
         ` : ''}
         ${mode === 'boards' ? `
@@ -710,10 +753,22 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
+      // `restore=1` seeds the stored view and draft that a restarted frame would load, without
+      // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
+      let seed = null
+      if (url.searchParams.get('restore') === '1') {
+        const source = await readFile(join(srcDir, 'chat.mjs'), 'utf8')
+        const viewKey = /const viewKey = '([^']+)'/.exec(source)?.[1]
+        const draftPrefix = /const draftPrefix = '([^']+)'/.exec(source)?.[1]
+        if (viewKey && draftPrefix) seed = {
+          [viewKey]: { project: 'w1', selected: 't-restored' },
+          [draftPrefix + 'thread:t-restored']: { text: 'unsent restored draft' }
+        }
+      }
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
-      const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
+      const body = html.replace('</head>', `<script>${shim(mode, { seed, historyHold: url.searchParams.get('holdHistory') === '1' })}</script>\n</head>`)
       response.writeHead(200, { 'content-type': mime['.html'] })
       response.end(body)
       return
@@ -750,6 +805,7 @@ const labels = {
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
   swarmDetail: 'one swarm expanding to its members and recent board messages with a worker shim',
+  swarmPost: 'a two-click swarm post with preview, exact body, append and a kept draft with a worker shim',
   boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim'
@@ -802,6 +858,217 @@ async function check(mode) {
     await page.close()
   }
 }
+// The directory mirrors Alma's own project list: a formal project is always drawn, while an
+// archived workspace or an empty hidden/session shell is not. "其他项目" appears only when a hidden
+// workspace actually holds a thread, and a search narrows both lists the same way.
+async function checkNavigation() {
+  const label = 'project directory'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`, { waitUntil: 'load' })
+    const thread = (id, title, workspaceId, updatedAt) => ({
+      id, title, workspaceId, busy: false, updatedAt, model: null,
+      favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+    })
+    const threads = [
+      thread('t-live', 'Live chat', 'w1', 3),
+      thread('t-extra', 'Extra chat', 'w-extra', 2)
+    ]
+    const workspaces = [
+      { id: 'w1', name: 'Live project', path: '/tmp/live', default: true, extra: false },
+      { id: 'w-empty', name: 'Empty live project', path: '/tmp/empty', default: false, extra: false },
+      // A session shell with no thread is an empty extra: it must not draw a project row.
+      { id: 'w-session', name: 'Session shell', path: '/tmp/session', default: false, extra: true },
+      // An archived workspace is not part of the directory; the worker drops it and its threads.
+      { id: 'w-archived', name: 'Archived project', path: '/tmp/archived', default: false, extra: true, archivedAt: '2026-01-01T00:00:00.000Z' },
+      { id: 'w-extra', name: 'Extra project', path: '/tmp/extra', default: false, extra: true }
+    ]
+    await page.evaluate(([threads, workspaces]) => window.__smoke.pushCatalog(threads, workspaces), [threads, workspaces])
+    const drawn = await page.waitForFunction(() => document.querySelectorAll('#threads > .project-group').length === 2, null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!drawn) {
+      failed = true
+      console.error(`FAIL  ${label}: the formal projects did not render`)
+      return
+    }
+    const formal = await page.evaluate(() => [...document.querySelectorAll('#threads > .project-group')]
+      .map(group => group.querySelector('.project-name')?.textContent))
+    if (formal.join('|') !== 'Live project|Empty live project') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected formal projects ${JSON.stringify(formal)}`)
+      return
+    }
+    const names = await page.evaluate(() => [...document.querySelectorAll('#threads .project-name')].map(node => node.textContent))
+    if (names.includes('Session shell') || names.includes('Archived project')) {
+      failed = true
+      console.error(`FAIL  ${label}: an empty or archived workspace was drawn ${JSON.stringify(names)}`)
+      return
+    }
+    const extra = await page.evaluate(() => {
+      const box = document.querySelector('#threads > .extra-projects')
+      if (!box) return null
+      return {
+        summary: box.querySelector('summary')?.textContent,
+        groups: [...box.querySelectorAll('.project-name')].map(node => node.textContent)
+      }
+    })
+    if (!extra || !extra.summary.includes('其他项目') || extra.groups.join('|') !== 'Extra project') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected 其他项目 ${JSON.stringify(extra)}`)
+      return
+    }
+    // Search: only matching threads survive, so a query for the formal thread removes 其他项目
+    // entirely, and a query for the extra thread leaves only that extra group.
+    // At this width the sidebar is off-canvas: open it before typing into its search box.
+    await page.click('#show-explorer')
+    await page.fill('#thread-search', 'Live chat')
+    const searchedLive = await page.waitForFunction(() => {
+      const box = document.querySelector('#threads > .extra-projects')
+      const names = [...document.querySelectorAll('#threads .project-name')].map(node => node.textContent)
+      return !box && names.join('|') === 'Live project' ? names : null
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!searchedLive) {
+      failed = true
+      console.error(`FAIL  ${label}: search for a formal thread did not drop 其他项目`)
+      return
+    }
+    await page.fill('#thread-search', 'Extra chat')
+    const searchedExtra = await page.waitForFunction(() => {
+      const box = document.querySelector('#threads > .extra-projects')
+      const names = [...document.querySelectorAll('#threads .project-name')].map(node => node.textContent)
+      return box && names.join('|') === 'Extra project' ? names : null
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!searchedExtra) {
+      failed = true
+      console.error(`FAIL  ${label}: search for an extra thread did not draw only 其他项目`)
+      return
+    }
+    console.log(`ok    ${label}: formal projects always draw, empty session/archived shells do not, and 其他项目 follows the search`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// A selection can point at a thread Alma has archived since (a restored view is the usual case).
+// When a catalog without that thread lands, the panel must forget it exactly as it forgets a
+// deleted thread: new-chat view, no navigation row, the unsent draft kept, and no history re-read.
+// The second page covers the startup race: the catalog arrives while the restored thread's own
+// history read is still in flight, so that read must not redraw the vanished conversation.
+async function checkCatalogSelection() {
+  const label = 'vanished selection'
+  const errors = []
+  const run = async (page, body) => {
+    page.on('pageerror', error => errors.push(error.message))
+    try { await body() } catch (error) { failed = true; console.error(`FAIL  ${label}: ${error.message}`) }
+  }
+  const workspaces = [{ id: 'w1', name: 'Live project', path: '/tmp/live', default: true, extra: false }]
+  const thread = (id, title) => ({
+    id, title, workspaceId: 'w1', busy: false, updatedAt: 9, model: null,
+    favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+  })
+  const page1 = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  await run(page1, async () => {
+    const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+    const historyReads = (id) => page1.evaluate(needle => (window.__smoke.historyRequests || []).filter(item => item === needle).length, id)
+    await page1.goto(`${origin}/chat.html?mode=catalog`, { waitUntil: 'load' })
+    // Shown: a first catalog lists the thread, and opening it draws its history.
+    await page1.evaluate(([threads, spaces]) => window.__smoke.pushCatalog(threads, spaces), [[thread('t-open', 'Opened chat')], workspaces])
+    await page1.click('#show-explorer')
+    await page1.click('.project-row')
+    await page1.click('.project-threads .nav-item')
+    const drawn = await page1.waitForFunction(() => document.querySelectorAll('.message').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!drawn) return fail('the selected thread did not render its history')
+    await page1.fill('#draft', 'unsent dispatch')
+    const persisted = await page1.waitForFunction(() => [...window.__smoke.storage.values()]
+      .some(value => value && value.text === 'unsent dispatch'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!persisted) return fail('the draft never reached plugin storage')
+    const before = await historyReads('t-open')
+    // Gone: a catalog without that thread is the directory Alma now has.
+    await page1.evaluate(spaces => window.__smoke.pushCatalog([], spaces), workspaces)
+    const cleared = await page1.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话'
+      && document.querySelector('.empty h2')?.textContent === '开始新对话', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!cleared) return fail('the vanished thread did not clear the chat view')
+    const kept = await page1.evaluate(() => document.querySelector('#draft')?.value)
+    if (kept !== 'unsent dispatch') return fail(`the unsent draft was ${JSON.stringify(kept)}`)
+    const rowGone = await page1.evaluate(() => ![...document.querySelectorAll('#threads .nav-item')]
+      .some(node => node.textContent.includes('Opened chat')))
+    if (!rowGone) return fail('the vanished thread stayed in the navigation')
+    const feedback = await page1.evaluate(() => document.querySelector('#feedback')?.textContent || '')
+    if (!feedback.includes('在 Alma 中已不可见')) return fail(`the feedback claims ${JSON.stringify(feedback)}`)
+    await page1.waitForTimeout(300)
+    const after = await historyReads('t-open')
+    if (after !== before) return fail(`the vanished thread's history was re-read (${before} -> ${after})`)
+  })
+  await page1.close()
+
+  const page2 = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  await run(page2, async () => {
+    const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+    // Restored: initialize loads the view and sends the thread's history, held open by the shim.
+    await page2.goto(`${origin}/chat.html?mode=catalog&restore=1&holdHistory=1`, { waitUntil: 'load' })
+    const inFlight = await page2.waitForFunction(() => (window.__smoke.historyRequests || []).includes('t-restored'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!inFlight) return fail('the restored selection did not ask for its history at startup')
+    // The directory lands first and drops the restored thread; the held read then resolves.
+    await page2.evaluate(spaces => window.__smoke.pushCatalog([], spaces), workspaces)
+    const cleared = await page2.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话'
+      && document.querySelector('.empty h2')?.textContent === '开始新对话', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!cleared) return fail('the startup catalog did not clear the restored thread')
+    await page2.evaluate(() => window.__smoke.releaseHistory?.())
+    await page2.waitForTimeout(300)
+    if (await page2.locator('.message').count()) return fail('the in-flight history redrew the vanished thread')
+    if ((await page2.textContent('#title')) !== '新对话') return fail('the in-flight history changed the header')
+    const kept = await page2.evaluate(() => document.querySelector('#draft')?.value)
+    if (kept !== 'unsent restored draft') return fail(`the restored draft was ${JSON.stringify(kept)}`)
+    const reads = await page2.evaluate(() => (window.__smoke.historyRequests || []).filter(item => item === 't-restored').length)
+    if (reads !== 1) return fail(`the vanished thread's history was read ${reads} times`)
+    console.log(`ok    ${label}: a shown selection that leaves the catalog returns to a new chat, keeps its draft and is not re-read, even when its startup read was still in flight`)
+  })
+  await page2.close()
+
+  // A message search can name a thread from a workspace Alma keeps out of the catalog (an archived
+  // one). Opening it is legitimate, so the next directory push — which cannot list it — must keep
+  // the conversation on screen and must not claim it became invisible.
+  const page3 = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  await run(page3, async () => {
+    const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+    await page3.goto(`${origin}/chat.html?mode=catalog`, { waitUntil: 'load' })
+    // The directory holds only another thread; the search shim's hit (t-smoke) is not in it.
+    await page3.evaluate(([threads, spaces]) => window.__smoke.pushCatalog(threads, spaces), [[thread('t-other', 'Listed chat')], workspaces])
+    await page3.click('#show-explorer')
+    await page3.fill('#thread-search', 'found')
+    const hit = await page3.waitForSelector('.search-hit', { timeout: 5000 }).then(() => true, () => false)
+    if (!hit) return fail('the search hit for a thread outside the directory did not render')
+    await page3.click('.search-hit')
+    const shown = await page3.waitForFunction(() => document.querySelector('#title')?.textContent === 'Opened chat'
+      && document.querySelectorAll('.message').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) return fail('the unlisted search hit did not open its history')
+    // The same directory pushes again without it: the selection came from search, not the directory,
+    // so it stays.
+    await page3.evaluate(spaces => window.__smoke.pushCatalog([], spaces), workspaces)
+    await page3.waitForTimeout(300)
+    const title = await page3.textContent('#title')
+    if (title !== 'Opened chat') return fail(`the unlisted search thread was cleared (title ${JSON.stringify(title)})`)
+    const messages = await page3.locator('.message').count()
+    if (messages !== 2) return fail(`the unlisted search thread lost its history (${messages} messages)`)
+    const feedback = await page3.evaluate(() => document.querySelector('#feedback')?.textContent || '')
+    if (feedback.includes('在 Alma 中已不可见')) return fail(`the catalog push claimed ${JSON.stringify(feedback)}`)
+    const reads = await page3.evaluate(() => (window.__smoke.historyRequests || []).filter(item => item === 't-smoke').length)
+    if (reads !== 1) return fail(`the unlisted search thread's history was read ${reads} times`)
+  })
+  await page3.close()
+  console.log(`ok    ${label}: an unlisted search selection survives a catalog push without clearing, feedback or re-reading its history`)
+  if (errors.length) {
+    failed = true
+    console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+  }
+}
+
 // A pending tool approval is fetched at startup and drawn above the composer; the deny button must
 // post exactly one decision and remove the settled card.
 async function checkApprovals() {
@@ -2140,7 +2407,7 @@ async function checkSwarmDetail() {
     await s1.locator('.swarm-detail-refresh').click()
     const failedRead = await page.waitForFunction(() => {
       const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
-      return item?.querySelector('.swarm-detail .dialog-error')?.textContent.includes('Herdr 离线')
+      return item?.querySelector('.swarm-detail > .dialog-error')?.textContent.includes('Herdr 离线')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!failedRead) return fail('a failed detail read was not visible')
     if (!(await s1.locator('.swarm-detail-retry').count())) return fail('a failed detail read offers no retry')
@@ -2148,7 +2415,8 @@ async function checkSwarmDetail() {
     await s1.locator('.swarm-detail-retry').click()
     const retried = await page.waitForFunction(() => {
       const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
-      return item?.textContent.includes('这个蜂群还没有成员。') && !item.querySelector('.swarm-detail .dialog-error')
+      // The posting form carries its own (hidden) error slot, so only the detail's own line counts.
+      return item?.textContent.includes('这个蜂群还没有成员。') && !item.querySelector('.swarm-detail > .dialog-error')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!retried) return fail('the retry did not clear the error')
 
@@ -2168,6 +2436,117 @@ async function checkSwarmDetail() {
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
     console.log(`ok    ${label}: expand, members, posts, refresh, switching, empty, offline and retry, detail reads only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// Posting to a swarm is the one write in this dialog: it speaks as the person, takes two clicks,
+// previews the trimmed text, sends only {swarmId, text, channel}, appends Alma's returned row and
+// clears the draft on success, and keeps the draft with the reason on failure. A detail refresh
+// redraws the form but never empties the draft.
+async function checkSwarmPost() {
+  const label = 'swarm posting'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const swarmItem = () => page.locator('#swarms-list .swarm-item', { hasText: '发布 0.18.0' })
+  try {
+    await page.goto(`${origin}/chat.html?mode=swarms`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#swarms-list .swarm-item').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the roster did not load')
+    await swarmItem().locator('.swarm-row').click()
+    const expanded = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.querySelector('.swarm-member-name')?.textContent === '协调者'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('the detail did not load')
+    const form = swarmItem().locator('.swarm-post-form')
+    if (await form.isHidden()) return fail('the posting form is missing from the expanded detail')
+    const hint = (await form.locator('.project-hint').textContent()) || ''
+    if (!hint.includes('@成员名 会唤醒该成员')) return fail('the form does not explain that @name wakes a member')
+    if (!hint.includes('所有成员都能看到')) return fail('the form does not say the message is visible to the swarm')
+    const postCalls = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => name === 'alma.swarm.post'))
+
+    // Empty text is refused locally and nothing is sent.
+    await swarmItem().locator('.swarm-post-submit').click()
+    if (!((await swarmItem().locator('.swarm-post-form .dialog-error').textContent()) || '').includes('先写下要发言的内容')) return fail('an empty post was accepted')
+    if ((await postCalls()).length) return fail('an empty post reached the worker')
+
+    // The first click arms and previews the trimmed text; it does not send.
+    await swarmItem().locator('.swarm-post-input').fill('  大家好， @协调者 看一下  ')
+    await swarmItem().locator('.swarm-post-channel-input').fill(' #Ops ')
+    await swarmItem().locator('.swarm-post-submit').click()
+    if ((await swarmItem().locator('.swarm-post-submit').textContent()) !== '确认发言') return fail('the first click did not ask to confirm')
+    if ((await swarmItem().locator('.swarm-post-preview').isHidden())) return fail('the confirmation preview is hidden')
+    if ((await swarmItem().locator('.swarm-post-preview-text').textContent()) !== '大家好， @协调者 看一下') return fail('the preview is not the trimmed message')
+    if (!((await swarmItem().locator('.swarm-post-preview-label').textContent()) || '').includes('#Ops')) return fail('the preview does not name the channel')
+    if ((await postCalls()).length) return fail('the first click sent the post')
+
+    // While the send is in flight every input and the button are disabled.
+    await page.evaluate(() => { window.__smoke.swarmPostHold = true })
+    await swarmItem().locator('.swarm-post-submit').click()
+    await page.waitForFunction(() => window.__smoke.requests().some(([name]) => name === 'alma.swarm.post'), null, { timeout: 5000 })
+    if (!(await swarmItem().locator('.swarm-post-input').isDisabled())) return fail('the draft box is enabled while sending')
+    if (!(await swarmItem().locator('.swarm-post-channel-input').isDisabled())) return fail('the channel box is enabled while sending')
+    if (!(await swarmItem().locator('.swarm-post-submit').isDisabled())) return fail('the send button is enabled while sending')
+    if ((await swarmItem().locator('.swarm-post-submit').textContent()) !== '发送中…') return fail('the button does not say 发送中…')
+    await page.evaluate(() => { window.__smoke.swarmPostHold = false; window.__smoke.swarmPostRelease?.() })
+    const sent = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      if (!item || item.querySelector('.swarm-post-input')?.value !== '') return false
+      return [...item.querySelectorAll('.swarm-post-text')].some(node => node.textContent === '大家好， @协调者 看一下')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!sent) return fail('the post was not appended or the draft was not cleared')
+    const firstCall = (await postCalls())[0]
+    const firstKeys = Object.keys(firstCall?.[1] || {}).sort().join(',')
+    if (firstKeys !== 'channel,swarmId,text') return fail(`the post sent extra fields: ${firstKeys}`)
+    if (firstCall?.[1]?.swarmId !== 's1' || firstCall?.[1]?.text !== '大家好， @协调者 看一下' || firstCall?.[1]?.channel !== 'Ops') return fail(`the post body is ${JSON.stringify(firstCall?.[1])}`)
+
+    // A failure keeps the draft and the chosen channel and shows Alma's reason.
+    await page.evaluate(() => { window.__smoke.swarmPostFail = true })
+    await swarmItem().locator('.swarm-post-input').fill('这条会失败')
+    await swarmItem().locator('.swarm-post-channel-input').fill('ops')
+    await swarmItem().locator('.swarm-post-submit').click()
+    if ((await swarmItem().locator('.swarm-post-submit').textContent()) !== '确认发言') return fail('the first click did not arm the failing post')
+    await swarmItem().locator('.swarm-post-submit').click()
+    const failedSeen = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return (item?.querySelector('.swarm-post-form .dialog-error')?.textContent || '').includes('Herdr 离线')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedSeen) return fail('the failed post did not show its reason')
+    if ((await swarmItem().locator('.swarm-post-input').inputValue()) !== '这条会失败') return fail('the failed post lost its draft')
+    if ((await swarmItem().locator('.swarm-post-channel-input').inputValue()) !== 'ops') return fail('the failed post lost its channel')
+    if ((await swarmItem().locator('.swarm-post-submit').textContent()) !== '发言') return fail('the failed post stayed armed')
+
+    // A read-only detail refresh redraws the form but must not clear the draft.
+    await page.evaluate(() => { window.__smoke.swarmPostFail = false })
+    await swarmItem().locator('.swarm-detail-refresh').click()
+    const kept = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.querySelector('.swarm-post-input')?.value === '这条会失败'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!kept) return fail('the detail refresh cleared the draft')
+
+    // Only the roster, the detail read and the two posts were ever requested; no other swarm write
+    // (add, kill, end, model, title, plan, channel) left the panel.
+    const names = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const unexpected = names.filter(name => name.startsWith('alma.swarm') && !['alma.swarms', 'alma.swarm.detail', 'alma.swarm.post'].includes(name))
+    if (unexpected.length) return fail(`an unexpected swarm route was sent: ${unexpected.join(',')}`)
+    if (names.filter(name => name === 'alma.swarm.post').length !== 2) return fail(`the posts sent were ${names.filter(name => name === 'alma.swarm.post').length}`)
+    const otherWrites = names.filter(name => /swarm\.(add|kill|end|model|title|plan|channel)/.test(name))
+    if (otherWrites.length) return fail(`a non-post swarm write was sent: ${otherWrites.join(',')}`)
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: hint, local empty check, two-click preview, busy disable, exact body, append+clear, failure draft, refresh keeps it`)
   } finally {
     if (errors.length) {
       failed = true
@@ -2849,6 +3228,8 @@ try {
   await checkQuestions()
   await checkSearch()
   await checkFlags()
+  await checkNavigation()
+  await checkCatalogSelection()
   await checkMessages()
   await checkAttachments()
   await checkProject()
@@ -2862,6 +3243,7 @@ try {
   await checkRoutines()
   await checkSwarms()
   await checkSwarmDetail()
+  await checkSwarmPost()
   await checkBoards()
   await checkMemories()
   await checkHerdr()

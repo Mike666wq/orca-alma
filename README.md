@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.36.1 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.37.1 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -47,7 +47,7 @@ contain Alma; it only talks to it.
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
-| Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
+| Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. An **在蜂群发言** box at the bottom posts a message as you, optionally to a channel, after a two-click confirmation. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, the embedding model status beside the search box, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
@@ -705,9 +705,27 @@ roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`
   `蜂群不存在或已被结束`, a 502 reads `Herdr 离线，无法读取蜂群详情`, and a body without a
   usable swarm reads `Alma 返回的蜂群详情无法读取`. A failed read stays visible with **重试**.
   Ids that Alma could not have issued are refused before any request (`蜂群 ID 格式无效`).
-- **Nothing here writes to a swarm**: there is no add, post, end, kill, model, title or plan
-  button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Reading a detail
-  is a GET; steering a swarm belongs to Alma's own swarm panel.
+- **在蜂群发言** sits at the bottom of an expanded detail. The person writes a message, may name a
+  channel (`#ops`, `ops` and `#Ops` all mean the same channel; at most 64 characters), and presses
+  **发言**. The first click only arms the action: the button becomes **确认发言** and a preview shows
+  the exact trimmed message and channel, with nothing sent. The second click sends
+  `POST /api/herdr/swarm/post` with `{as:"you", id, text, channel?}` through `alma.swarm.post`;
+  no other field and no other swarm route is built. Text is required and at most 4000 characters
+  (its inner spacing is kept; only the edges are trimmed), and the channel loses its leading `#`.
+  Every input and the button are disabled while the request is in flight. A success clears the
+  draft and appends Alma's returned row to the board list; a failure keeps the draft and channel
+  and shows the reason. A **刷新** or a roster refresh redraws the form but never clears the draft.
+- A posted message is **visible to every member of the swarm**, and an `@member` in the text is
+  what wakes that member. The post is a real write to Alma's shared board: it cannot be undone
+  from this panel (nor by editing it). The panel never posts on its own; only the second click
+  sends one.
+- A 400 reads `发言内容不能为空`, a 404 with `no_channel` reads `蜂群没有这个频道`, any other 404
+  reads `蜂群不存在或已被结束`, a 502 reads `Herdr 离线，无法在蜂群发言`, and a reply without a
+  usable post reads `Alma 返回的蜂群发言无法读取`. An empty, oversized, ill-formed id or a
+  non-string, blank (`#`) or over-long channel is refused before any request leaves the worker.
+- **No other swarm write exists here**: there is no add, end, kill, model, title, plan or channel
+  control, and the worker builds no such route. Reading a detail is a GET and posting one message
+  is the only POST; steering the membership belongs to Alma's own swarm panel.
 
 ### Herdr workspaces (终端会话)
 
@@ -939,7 +957,9 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       POST /api/boards/:id/cards                                    (adds a To do card)
         │       PATCH /api/boards/cards/:id · DELETE /api/boards/cards/:id    (moves or deletes a card)
         │       POST …/:id/run · …/:id/send                                   (starts or continues a card)
-        │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
+        │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (swarm roster and herdr)
+        │       GET  /api/herdr/swarm?id=                                      (one swarm's members and board)
+        │       POST /api/herdr/swarm/post                                     (one board message as you)
         │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
         │       POST /api/herdr/task                                           (opens or reuses a chat)
         │       POST /api/herdr/rpc  (pane.read)                               (a chat's visible screen)
@@ -1116,6 +1136,100 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.37.1 — the project directory follows Alma's own list
+
+- The sidebar no longer asks Alma for archived workspaces. The catalog reads
+  `GET /api/workspaces?includeHiddenTemporary=true&includeWorktrees=true` only, and defensively
+  drops any row that still carries `archivedAt`, so projects deleted or archived in Alma stop
+  piling up under **其他项目**.
+- A session or temporary workspace (`isSession`, `isTemporary`) is folded into **其他项目** the
+  same way a hidden one (`showInList:false`) already was; it is never drawn as a formal project.
+- A thread whose `workspaceId` is not among the workspaces of the same load is dropped: it
+  belongs to an archived or deleted project that Alma itself no longer lists. A thread with no
+  workspace at all stays under **未分类**.
+- **其他项目** is drawn only when one of its workspaces actually holds a thread, so empty session
+  shells no longer add project rows. Formal projects still always appear (with `暂无会话` when
+  empty), and a search filters both lists the same way.
+- A selected thread that leaves the catalog is forgotten as well. When a catalog refresh no longer
+  lists the open thread — archived or deleted in Alma, most often a selection restored from
+  storage at startup — the panel returns to a new chat in that project, keeps the unsent draft
+  under the project's new-chat key, and says the conversation is no longer visible in Alma rather
+  than claiming it was deleted (an archive lands here too). A history read already in flight for
+  that thread is discarded by the selection version instead of redrawing it.
+- A thread opened from **message search** is exempt while the directory has never listed it.
+  Alma's search reaches threads in archived workspaces that the catalog deliberately omits, so the
+  panel marks such a selection as not coming from the directory: a later catalog push keeps the
+  conversation on screen, and only that thread's own history read (a 404) forgets it. If a push
+  lists it again it becomes an ordinary directory selection. New and branched threads keep the
+  existing creation grace instead.
+- Verified 2026-12-02 from this tree with mock hosts, fixtures and the live read-only smoke:
+  - `orca plugin test plugin --json`: **149 tests passed**, none failed or skipped. Two are
+    new: one proves an archived workspace never reaches the catalog and threads from archived or
+    deleted projects are dropped while unclassified threads stay; the other proves hidden,
+    session and temporary workspaces are marked extra while their threads keep a home.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.37.1.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 31 startup checks passed**. The navigation
+    check pushes a catalog with two formal projects (one empty), an empty session shell, an
+    archived workspace and one non-empty extra, then asserts only the formal rows draw, the
+    archived and empty shells do not, **其他项目** contains only the non-empty extra, and searches
+    for a formal or an extra thread narrow the two lists correctly. A second new check opens a
+    thread, pushes a catalog without it, and asserts the chat returns to a new chat, the
+    navigation drops it, the unsent draft survives and its history is not requested again; a
+    startup page holds the restored thread's history read open, drops it from the catalog while
+    that read is in flight, and asserts the late answer cannot redraw it. A third check opens a
+    search hit the pushed catalog never listed, pushes a directory without it, and asserts the
+    conversation stays drawn with its history, no **已不可见** feedback and exactly one history
+    read.
+  - The live browser smoke passed **all 27 checks** read-only, and its disposable workspace was
+    archived. Against the live Alma the directory now has **5 formal projects** and no archived
+    workspace; of 6 session workspaces, 3 hold a thread and are drawn under **其他项目**, and the
+    3 empty ones are not drawn. 288 of 305 threads were dropped as belonging to archived
+    projects; the 3 threads with no workspace stayed under **未分类**.
+
+### 0.37.0 — posting to a swarm as the person
+
+- An expanded swarm's detail now ends with **在蜂群发言**: a message box, an optional channel box
+  (`#ops`, `ops` and `#Ops` all name the same channel) and a **发言** button. The first click only
+  arms it — the button becomes **确认发言** and a preview shows the exact trimmed message and
+  channel — and the second click sends. Every input and the button are disabled while the request
+  is in flight. A successful post clears the draft and appends Alma's returned board row; a failed
+  one keeps the draft and channel and shows the reason. A detail or roster refresh redraws the form
+  without clearing the draft.
+- The new `alma.swarm.post` request sends exactly `POST /api/herdr/swarm/post` with
+  `{as:"you", id, text, channel?}`: speaking as the person, the swarm's own id, and the message.
+  Nothing else is sent, and the worker builds no add, kill, end, model, title, plan or channel
+  route. Text is required and capped at 4000 characters after trimming its edges (inner spacing is
+  kept); the channel is optional, at most 64 characters, and loses its leading `#`. An empty,
+  oversized or ill-formed id, empty or over-long text, and a non-string, blank (`#`) or over-long
+  channel are refused before any request leaves the worker.
+- Alma's reply is mapped with the same board-row mapper as the detail read. A 400 reads
+  `发言内容不能为空`, a 404 with `no_channel` reads `蜂群没有这个频道`, any other 404 reads
+  `蜂群不存在或已被结束`, a 502 reads `Herdr 离线，无法在蜂群发言`, and a reply without a usable
+  post reads `Alma 返回的蜂群发言无法读取`.
+- **Boundaries:** a posted message is visible to every member of the swarm, an `@member` in the
+  text wakes that member, and the message is a real write to Alma's shared board that cannot be
+  undone from this panel. The panel never posts on its own; only the second click sends one.
+- Verified 2026-12-02 from this tree with mock hosts, fixtures and the live read-only smoke:
+  - `orca plugin test plugin --json`: **147 tests passed**, none failed or skipped. Three are
+    new: one POST with the exact contract body (`as`, normalized id/text/channel), no extra fields
+    and the returned-row mapping; empty, too-long, invalid-id and invalid-channel refusals that
+    never reach fetch; and 400/404 `no_channel`/404 `not_found`/502 plus unreadable bodies.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.37.0.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 28 startup checks passed**. The new check
+    expands a mock swarm, reads the visibility/@-wake hint, refuses empty text locally, fills a
+    draft and channel and proves the first click only previews (`确认发言`) and sends nothing,
+    holds the request open to see every input and the button disabled (`发送中…`), then asserts the
+    exact `{swarmId, text, channel}` body, the appended row and the cleared draft. A failing post
+    keeps its draft and channel and shows the reason, a detail refresh keeps that draft, and no
+    swarm route other than the roster, detail read and the two posts is sent.
+  - The live browser smoke passed **all 27 checks** read-only, and its disposable workspace was
+    archived. Its swarm step still reads the real roster; when a swarm exists it now expands one
+    only to assert the posting input and button exist, collapses it before the screenshot, and
+    asserts no `alma.swarm.post` was sent. This machine has no swarm, so the run exercised the
+    empty state.
 
 ### 0.36.1 — the memory dialog reports the embedding model
 
@@ -2312,7 +2426,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0` and `v0.36.1`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0` and `v0.37.1`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

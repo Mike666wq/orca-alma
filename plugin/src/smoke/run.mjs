@@ -746,18 +746,30 @@ try {
     if (expected.length === 0) {
       assert(((await page.textContent('#swarms-list')) || '').includes('还没有蜂群'), 'the empty swarm state is missing')
     } else {
-      // The row is the detail control: it exists collapsed and is never opened in this run, because
-      // a real swarm's members and board messages are not this smoke's to inspect.
+      // The row is the detail control: it exists collapsed. Expanding the first real swarm only
+      // proves the posting controls are there — the box is never filled and the button is never
+      // clicked, because this smoke must not speak into a real swarm. The row is collapsed again
+      // before the screenshot, so its members and board messages are not captured.
       const rows = page.locator('#swarms-list .swarm-row')
       assert(await rows.count() === expected.length, 'a swarm row has no detail control')
       assert((await rows.first().getAttribute('aria-expanded')) === 'false', 'a swarm row opened without a click')
+      await rows.first().click()
+      const postingControls = await page.waitForFunction(() =>
+        document.querySelector('#swarms-list .swarm-post-input') && document.querySelector('#swarms-list .swarm-post-submit'),
+      null, { timeout: 10000 }).then(() => true, () => false)
+      assert(postingControls, 'the expanded swarm has no posting input or button')
+      assert((await page.textContent('#swarms-list .swarm-post-submit')) === '发言', 'the posting button is not in its idle state')
+      await rows.first().click()
+      await page.waitForFunction(() => document.querySelector('#swarms-list .swarm-row')?.getAttribute('aria-expanded') === 'false', null, { timeout: 5000 })
     }
     assert(await page.locator('#orchestration-refresh').count() === 1, 'the swarm refresh control is missing')
-    // Reading a roster must never add, post, end or kill a member, and no detail is read unless a
-    // row is expanded.
+    // Reading must never post, add, end or kill a member. A detail is read only for the one row the
+    // existence check expanded; nothing else about a swarm is requested.
     const requests = (await state()).requests.map(entry => entry.name)
-    assert(!requests.some(name => /^alma\.swarm\.(add|post|kill|end|model|title|plan|channel|wait)$/.test(name)), 'a mutating swarm route was sent')
-    assert(!requests.includes('alma.swarm.detail'), 'a swarm detail was read without expanding a row')
+    assert(!requests.some(name => /^alma\.swarm\.(add|kill|end|model|title|plan|channel|wait)$/.test(name)), 'a mutating swarm route was sent')
+    assert(!requests.includes('alma.swarm.post'), 'a swarm post was sent')
+    const detailReads = requests.filter(name => name === 'alma.swarm.detail').length
+    assert(detailReads === (expected.length === 0 ? 0 : 1), `swarm detail reads: ${detailReads}`)
     await shot('08f-swarms')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
