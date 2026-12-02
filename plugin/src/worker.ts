@@ -7,7 +7,8 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
-  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -638,6 +639,97 @@ function mapUsage(period: AlmaUsagePeriod, data: any): AlmaUsage {
 async function getUsage(base: string, period: AlmaUsagePeriod): Promise<AlmaUsage> {
   const data = await api<any>(base, `/api/usage/stats?period=${encodeURIComponent(period)}`, 'GET', undefined, 15000)
   return mapUsage(period, data)
+}
+
+// Alma's background orchestration: its personal runtime's runs and the actions waiting for approval.
+// Timestamps are parsed here, numbers coerced, so the frame never sees `undefined` or an ISO string
+// it would have to parse.
+function mapPersonalRun(item: any): AlmaPersonalRun | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!id) return null
+  const started = Date.parse(text(item.startedAt))
+  const completed = Date.parse(text(item.completedAt))
+  return {
+    id,
+    kind: text(item.kind).trim().toLowerCase() || 'dispatch',
+    status: text(item.status).trim().toLowerCase() || 'unknown',
+    title: text(item.title).trim() || '后台任务',
+    startedAt: Number.isFinite(started) ? started : null,
+    completedAt: Number.isFinite(completed) ? completed : null,
+    threadId: text(item.threadId).trim(),
+    costUsd: money(item.costUsd),
+    steps: count(item.steps),
+    error: text(item.error),
+    lastStep: text(item.lastStep),
+    summary: text(item.summary)
+  }
+}
+
+function mapPersonalApproval(item: any): AlmaPersonalApproval | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!id) return null
+  const created = Date.parse(text(item.createdAt))
+  return {
+    id,
+    runId: text(item.runId).trim() || null,
+    threadId: text(item.threadId).trim(),
+    category: text(item.category).trim(),
+    action: text(item.action).trim(),
+    summary: text(item.summary).trim(),
+    createdAt: Number.isFinite(created) ? created : null
+  }
+}
+
+async function getOrchestration(base: string): Promise<AlmaOrchestration> {
+  const [overview, listed] = await Promise.all([
+    api<any>(base, '/api/personal'),
+    api<any>(base, '/api/personal/runs?limit=20')
+  ])
+  const runs: AlmaPersonalRun[] = (Array.isArray(listed?.runs) ? listed.runs : [])
+    .map(mapPersonalRun)
+    .filter((run: AlmaPersonalRun | null): run is AlmaPersonalRun => run !== null)
+    // Newest first, whatever order Alma answered in: the list is read as a timeline.
+    .sort((a: AlmaPersonalRun, b: AlmaPersonalRun) => (b.startedAt || 0) - (a.startedAt || 0))
+  const approvals: AlmaPersonalApproval[] = (Array.isArray(listed?.approvals) ? listed.approvals : [])
+    .map(mapPersonalApproval)
+    .filter((approval: AlmaPersonalApproval | null): approval is AlmaPersonalApproval => approval !== null)
+  const today = overview?.today && typeof overview.today === 'object' ? overview.today : {}
+  return {
+    threadId: text(overview?.threadId).trim(),
+    budget: { spentUsd: money(today.spentUsd), budgetUsd: money(today.budgetUsd), over: today.over === true },
+    running: count(overview?.running) || runs.filter(run => run.status === 'running').length,
+    pendingApprovals: count(overview?.pendingApprovals) || approvals.length,
+    approvals,
+    runs
+  }
+}
+
+// Dispatch is Alma's own door for "do this in the background": it checks the daily budget, picks the
+// personal thread's model when none is given, and answers with the run it started.
+async function dispatchPersonal(base: string, input: { title?: string; task: string; model?: string }): Promise<AlmaPersonalRun> {
+  const task = required(input.task, '任务').trim()
+  const title = (optional(input.title, '任务名称') || '').trim().slice(0, 80)
+  const model = optional(input.model, '模型')
+  const started = await api<any>(base, '/api/personal/dispatch', 'POST', json({ task, ...(title && { title }), ...(model && { model }) }))
+  const run = mapPersonalRun(started)
+  if (!run) throw new Error('Alma 返回的后台任务无法读取')
+  return run
+}
+
+async function stopPersonalRun(base: string, runId: string): Promise<boolean> {
+  const result = await api<any>(base, '/api/personal/stop', 'POST', { runId }).catch((error: unknown) => {
+    throw missing(error) ? new Error('这次运行不存在或已经结束') : error
+  })
+  return result?.stopped !== false
+}
+
+// `decision` is the one field Alma's own approval screen posts; a missing approval reads as 404.
+async function decidePersonalApproval(base: string, id: string, approve: boolean): Promise<void> {
+  await api<any>(base, `/api/personal/approvals/${encodeURIComponent(id)}`, 'POST', { decision: approve ? 'approve' : 'deny' }).catch((error: unknown) => {
+    throw missing(error) ? new Error('这条批准请求不存在或已经处理') : error
+  })
 }
 
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
@@ -1489,6 +1581,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     await deletePrompt(base, required(id, '提示词 ID '))
     return { deleted: true as const }
+  })
+  // Alma as a background agent: read what it runs and what it waits on, dispatch new work, stop a
+  // run, and settle the approvals it raised.
+  orca.panels.handle('alma.orchestration', async () => {
+    const base = await baseUrl(orca)
+    return getOrchestration(base)
+  })
+  orca.panels.handle('alma.personal.dispatch', async ({ title, task, model }) => {
+    const base = await baseUrl(orca)
+    return dispatchPersonal(base, { title, task, model })
+  })
+  orca.panels.handle('alma.personal.stop', async ({ runId }) => {
+    const base = await baseUrl(orca)
+    return { stopped: await stopPersonalRun(base, required(runId, '运行 ID ')) }
+  })
+  orca.panels.handle('alma.personal.decide', async ({ id, approve }) => {
+    const base = await baseUrl(orca)
+    const approvalId = required(id, '批准 ID ')
+    if (typeof approve !== 'boolean') throw new Error('决定必须是布尔值')
+    await decidePersonalApproval(base, approvalId, approve)
+    return { ok: true as const }
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.

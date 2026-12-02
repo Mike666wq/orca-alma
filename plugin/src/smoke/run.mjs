@@ -533,6 +533,45 @@ try {
   })
 
   let retryId
+  await step('orchestration dialog matches Alma, and an empty dispatch stays in the panel', async () => {
+    const overview = await (await fetch(`${baseUrl}/api/personal`)).json()
+    const listed = await (await fetch(`${baseUrl}/api/personal/runs?limit=20`)).json()
+    const expectedRuns = (listed.runs || [])
+      .filter(run => run && typeof run.id === 'string' && run.id.trim())
+      .sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0))
+    const openedMark = await mark()
+    await page.click('#open-orchestration')
+    const opened = await settled('alma.orchestration', openedMark)
+    assert(opened?.ok, `alma.orchestration failed: ${opened?.error}`)
+    await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open, null, { timeout: 10000 })
+    // The list is Alma's own recent runs, newest first, and the approvals are what it is waiting on.
+    assert(opened.result.runs.length === expectedRuns.length, `the dialog lists ${opened.result.runs.length} of ${expectedRuns.length} runs`)
+    assert(opened.result.runs.map(run => run.id).join() === expectedRuns.map(run => run.id).join(), 'the run order does not follow Alma')
+    const rows = await page.locator('#runs-list .run-row').count()
+    assert(rows === expectedRuns.length, `the panel drew ${rows} run rows`)
+    const approvals = await page.locator('#personal-approvals .approval-row').count()
+    assert(approvals === (listed.approvals || []).length, `the panel drew ${approvals} approvals, Alma has ${(listed.approvals || []).length}`)
+    // The summary reports today's budget the way Alma does.
+    const summary = (await page.textContent('#orchestration-summary')) || ''
+    assert(summary.includes('今日'), `the summary has no budget: ${summary}`)
+    if (Number(overview.running) > 0) assert(summary.includes(`${overview.running} 个运行中`), `running count missing from ${summary}`)
+    if (Number(overview.pendingApprovals) > 0) assert(summary.includes(`${overview.pendingApprovals} 条等待批准`), `approval count missing from ${summary}`)
+    await shot('08e-orchestration')
+    // An empty task is refused in the panel and never reaches Alma (and spends nothing).
+    if (!overview.today?.over) {
+      const refusedMark = await mark()
+      await page.fill('#dispatch-task', '')
+      assert(await page.isEnabled('#dispatch-submit'), 'the dispatch button is disabled with budget left')
+      await page.click('#dispatch-submit')
+      await page.waitForFunction(() => !document.querySelector('#dispatch-error')?.hidden, null, { timeout: 5000 })
+      assert((await page.textContent('#dispatch-error')).includes('先写下'), 'the empty task was not explained')
+      assert((await since('alma.personal.dispatch', refusedMark)).length === 0, 'an empty task reached Alma')
+    }
+    await page.click('#close-orchestration')
+    await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+    return { runs: expectedRuns.length, approvals: (listed.approvals || []).length, running: overview.running }
+  })
+
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
     await page.click('#new-chat')
     await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')

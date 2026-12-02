@@ -1264,6 +1264,110 @@ test('alma.prompts lists the library, and save/delete write only the fields Alma
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.orchestration reads the overview, recent runs and approvals into one timeline', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({
+      threadId: ' personal ',
+      today: { spentUsd: '0.42', budgetUsd: 5, over: false },
+      running: 2,
+      pendingApprovals: 1
+    })],
+    [/^GET \/api\/personal\/runs$/, (body, url) => {
+      assert.equal(url.searchParams.get('limit'), '20')
+      return ok({
+        runs: [
+          { id: 'r2', kind: 'routine', status: 'done', title: '  ', startedAt: '2026-12-02T09:00:00Z', completedAt: '2026-12-02T09:05:00Z', costUsd: null, steps: -1, summary: 'All good' },
+          { id: 'r1', kind: 'Dispatch', status: 'Running', title: ' Build the docs ', startedAt: '2026-12-02T10:00:00Z', threadId: 't1', costUsd: '0.12', steps: '3', lastStep: 'writing' },
+          { id: '', title: 'no id' },
+          'nonsense'
+        ],
+        approvals: [
+          { id: 'a1', runId: 'r1', threadId: 't1', category: 'web', action: 'fetch', summary: 'Open example.com', createdAt: '2026-12-02T10:01:00Z' },
+          { threadId: 't1', category: 'web' }
+        ]
+      })
+    }]
+  ])
+  const data = await entry.worker.request('alma.orchestration', {})
+  assert.equal(data.threadId, 'personal')
+  assert.deepEqual(data.budget, { spentUsd: 0.42, budgetUsd: 5, over: false })
+  // Alma's own counters win; the runs only stand in when those are missing.
+  assert.equal(data.running, 2)
+  assert.equal(data.pendingApprovals, 1)
+  // Newest first, with unreadable rows dropped and every field coerced for the frame.
+  assert.deepEqual(data.runs.map(run => run.id), ['r1', 'r2'])
+  assert.deepEqual(data.runs[0], {
+    id: 'r1', kind: 'dispatch', status: 'running', title: 'Build the docs',
+    startedAt: Date.parse('2026-12-02T10:00:00Z'), completedAt: null, threadId: 't1',
+    costUsd: 0.12, steps: 3, error: '', lastStep: 'writing', summary: ''
+  })
+  assert.deepEqual(data.runs[1], {
+    id: 'r2', kind: 'routine', status: 'done', title: '后台任务',
+    startedAt: Date.parse('2026-12-02T09:00:00Z'), completedAt: Date.parse('2026-12-02T09:05:00Z'), threadId: '',
+    costUsd: 0, steps: 0, error: '', lastStep: '', summary: 'All good'
+  })
+  assert.deepEqual(data.approvals.map(approval => approval.id), ['a1'])
+  assert.deepEqual(data.approvals[0], {
+    id: 'a1', runId: 'r1', threadId: 't1', category: 'web', action: 'fetch',
+    summary: 'Open example.com', createdAt: Date.parse('2026-12-02T10:01:00Z')
+  })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('dispatch, stop and approval decisions write only the fields Alma reads', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({})],
+    [/^GET \/api\/personal\/runs$/, () => ok({})],
+    [/^POST \/api\/personal\/dispatch$/, body => {
+      if (body.task === 'over budget') return { status: 402, body: { error: 'Daily budget reached' } }
+      return ok({ id: 'r9', kind: 'dispatch', status: 'running', title: body.title || body.task, startedAt: '2026-12-02T11:00:00Z', threadId: 'personal' }, 202)
+    }],
+    [/^POST \/api\/personal\/stop$/, body => {
+      if (body.runId === 'gone') return { status: 404, body: { error: 'Run not found' } }
+      return ok({ stopped: body.runId !== 'late' })
+    }],
+    [/^POST \/api\/personal\/approvals\/a1$/, body => {
+      assert.deepEqual(body, { decision: 'approve' })
+      return ok({ ok: true })
+    }],
+    [/^POST \/api\/personal\/approvals\/a2$/, body => {
+      assert.deepEqual(body, { decision: 'deny' })
+      return ok({ ok: true })
+    }],
+    [/^POST \/api\/personal\/approvals\/gone$/, () => ({ status: 404, body: { error: 'Approval not found' } })]
+  ])
+  // An overview with nothing in it still reads as a usable (empty) orchestration.
+  assert.deepEqual(await entry.worker.request('alma.orchestration', {}), {
+    threadId: '', budget: { spentUsd: 0, budgetUsd: 0, over: false },
+    running: 0, pendingApprovals: 0, approvals: [], runs: []
+  })
+  const dispatched = await entry.worker.request('alma.personal.dispatch', { task: ' Ship it ', title: ' Docs ', model: 'p:m1' })
+  assert.equal(dispatched.id, 'r9')
+  assert.equal(dispatched.title, 'Docs')
+  const bare = await entry.worker.request('alma.personal.dispatch', { task: 'Ship it' })
+  assert.equal(bare.title, 'Ship it')
+  const bodies = entry.calls.filter(call => call.path === '/api/personal/dispatch').map(call => call.body)
+  assert.deepEqual(bodies, [{ task: 'Ship it', title: 'Docs', model: 'p:m1' }, { task: 'Ship it' }])
+  // Alma's budget refusal is surfaced with its own words.
+  assert.equal(await entry.worker.request('alma.personal.dispatch', { task: 'over budget' }).catch((error: Error) => error.message), 'Daily budget reached')
+  assert.equal(await entry.worker.request('alma.personal.dispatch', bad<{ task: string }>({ task: '  ' })).catch((error: Error) => error.message), '任务不能为空')
+  assert.equal(await entry.worker.request('alma.personal.dispatch', bad<{ task: string; title?: string }>({ task: 'x', title: 3 })).catch((error: Error) => error.message), '任务名称必须是文本')
+  // Stop needs the run id, maps a missing run to a plain message, and reports Alma's own `stopped`.
+  assert.deepEqual(await entry.worker.request('alma.personal.stop', { runId: 'r9' }), { stopped: true })
+  assert.deepEqual(await entry.worker.request('alma.personal.stop', { runId: 'late' }), { stopped: false })
+  assert.equal(await entry.worker.request('alma.personal.stop', { runId: 'gone' }).catch((error: Error) => error.message), '这次运行不存在或已经结束')
+  assert.equal(await entry.worker.request('alma.personal.stop', bad<{ runId: string }>({ runId: ' ' })).catch((error: Error) => error.message), '运行 ID 不能为空')
+  // A decision is one boolean; Alma's answer is acknowledged, not re-read.
+  assert.deepEqual(await entry.worker.request('alma.personal.decide', { id: 'a1', approve: true }), { ok: true })
+  assert.deepEqual(await entry.worker.request('alma.personal.decide', { id: 'a2', approve: false }), { ok: true })
+  assert.equal(await entry.worker.request('alma.personal.decide', { id: 'gone', approve: true }).catch((error: Error) => error.message), '这条批准请求不存在或已经处理')
+  assert.equal(await entry.worker.request('alma.personal.decide', bad<{ id: string; approve: boolean }>({ id: 'a1', approve: 'yes' })).catch((error: Error) => error.message), '决定必须是布尔值')
+  assert.equal(await entry.worker.request('alma.personal.decide', bad<{ id: string; approve: boolean }>({ id: ' ', approve: true })).catch((error: Error) => error.message), '批准 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

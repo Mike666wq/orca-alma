@@ -86,9 +86,10 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .search-hit[aria-current="true"] :is(.search-hit-project, .search-hit-snippet) { color: inherit; opacity: .8; }
 .search-error { color: var(--danger); }
 .connection { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
-/* The one door to Alma's usage totals, quiet until hovered. */
-.usage-link { flex: none; margin-left: auto; padding: 1px 7px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
+/* The doors to Alma's totals and its background runs, quiet until hovered. */
+.usage-link { flex: none; padding: 1px 7px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
 .usage-link:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+#open-orchestration { margin-left: auto; }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .dot[data-state="online"] { background: var(--good); }
 .dot[data-state="offline"] { background: var(--danger); }
@@ -374,6 +375,38 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .prompt-form-actions button { padding: 4px 12px; border: 1px solid var(--line); border-radius: 7px; background: transparent; color: var(--ink); font-size: 12px; }
 .prompt-form-actions #prompt-submit { background: var(--accent); border-color: transparent; color: #fff; }
 .prompt-form-actions button:disabled { opacity: .55; }
+/* Orchestration: dispatch a background task, then watch the runs and their approvals. */
+#orchestration-dialog { width: min(620px, calc(100% - 26px)); }
+.dispatch-form { display: grid; gap: 6px; margin: 10px 0; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.dispatch-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
+.dispatch-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dispatch-hint { color: var(--muted); font-size: 10px; }
+#dispatch-submit { flex: none; padding: 5px 14px; border-radius: 7px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; }
+#dispatch-submit:disabled { opacity: .55; }
+.orchestration-body { display: grid; gap: 12px; max-height: min(52vh, 460px); overflow-y: auto; padding-right: 2px; }
+.personal-approvals { display: grid; gap: 4px; }
+.approval-row { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 5%, transparent); }
+.approval-body { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.approval-summary { font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.approval-meta { color: var(--muted); font-size: 10px; }
+.approval-actions { flex: none; display: flex; gap: 4px; }
+.runs-list { display: grid; gap: 3px; }
+.run-row { display: flex; align-items: flex-start; gap: 7px; padding: 6px 4px 6px 6px; border: 1px solid transparent; border-radius: 8px; }
+.run-row:hover { border-color: var(--line); background: var(--hover); }
+.run-status { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.run-status[data-state="running"] { background: var(--accent-soft); color: var(--accent); }
+.run-status[data-state="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.run-status[data-state="failed"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.run-status[data-state="waiting"] { background: color-mix(in srgb, #a16207 14%, transparent); color: #a16207; }
+.run-main { flex: 1; min-width: 0; display: grid; gap: 1px; padding: 0; text-align: left; background: none; color: inherit; }
+.run-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-meta { color: var(--muted); font-size: 10px; }
+.run-detail { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.run-actions { flex: none; display: flex; gap: 3px; }
+.run-action { padding: 2px 6px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
+.run-action:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.run-action[data-confirm="true"] { color: var(--danger); font-weight: 600; }
+.approval-allow { color: var(--accent); }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

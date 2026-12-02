@@ -26,6 +26,7 @@
       </nav>
       <footer class="connection">
         <span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span>
+        <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排</button>
         <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
       </footer>
     </aside>
@@ -286,6 +287,40 @@
     </form>
     <div id="prompts-list" class="prompts-list" role="list"></div>
     <p class="project-hint">提示词保存在 Alma 里；点一行插入输入框，占位符（如 {{topic}}）留给你自己替换。</p>
+  </dialog>
+  <dialog id="orchestration-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>编排</h2>
+        <span id="orchestration-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="orchestration-refresh" class="icon" aria-label="刷新" title="刷新">↻</button>
+      <button type="button" id="close-orchestration" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <form id="dispatch-form" class="dispatch-form">
+      <label class="project-field"><span>任务</span><textarea id="dispatch-task" rows="3" placeholder="交给 Alma 在后台执行的任务；结果会回到它的个人会话"></textarea></label>
+      <div class="dispatch-row">
+        <label class="project-field"><span>名称（可选）</span><input id="dispatch-title" type="text" maxlength="80" autocomplete="off" placeholder="不给就取任务开头"></label>
+        <label class="project-field"><span>模型（可选）</span><select id="dispatch-model"></select></label>
+      </div>
+      <div class="dispatch-actions">
+        <span class="dispatch-hint">后台运行花费计入 Alma 的每日预算</span>
+        <button type="submit" id="dispatch-submit">派发</button>
+      </div>
+    </form>
+    <div id="dispatch-error" class="dialog-error" role="alert" hidden></div>
+    <div id="orchestration-error" class="dialog-error" role="alert" hidden></div>
+    <div class="orchestration-body">
+      <section id="personal-approvals-block" hidden>
+        <h3 class="usage-heading">等待批准</h3>
+        <div id="personal-approvals" class="personal-approvals" role="list"></div>
+      </section>
+      <section>
+        <h3 class="usage-heading">后台运行</h3>
+        <div id="runs-list" class="runs-list" role="list"></div>
+      </section>
+    </div>
+    <p class="project-hint">点一条运行会在 Alma 里打开它自己的会话；「停止」要先点两次。</p>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

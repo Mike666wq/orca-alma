@@ -234,6 +234,40 @@ const shim = mode => `(() => {
           return { deleted: true }
         }
         ` : ''}
+        ${mode === 'orchestration' ? `
+        if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.orchestration ||= {
+          threadId: 'personal',
+          budget: { spentUsd: 0.5, budgetUsd: 5, over: false },
+          running: 1,
+          pendingApprovals: 1,
+          approvals: [{ id: 'a1', runId: 'r1', threadId: 't1', category: 'web', action: 'fetch', summary: '打开 example.com', createdAt: 1700000100000 }],
+          runs: [
+            { id: 'r1', kind: 'dispatch', status: 'running', title: '写文档', startedAt: 1700000000000, completedAt: null, threadId: 't1', costUsd: 0.02, steps: 2, error: '', lastStep: '整理章节', summary: '' },
+            { id: 'r2', kind: 'routine', status: 'done', title: '每日摘要', startedAt: 1699990000000, completedAt: 1699990600000, threadId: 't2', costUsd: 0.03, steps: 4, error: '', lastStep: '', summary: '完成' }
+          ]
+        }
+        if (name === 'alma.orchestration') return window.__smoke.orchestration
+        if (name === 'alma.personal.dispatch') {
+          const run = { id: 'r' + Date.now(), kind: 'dispatch', status: 'running', title: input?.title || (input?.task || '').slice(0, 60), startedAt: Date.now(), completedAt: null, threadId: 'personal', costUsd: 0, steps: 0, error: '', lastStep: '', summary: '' }
+          window.__smoke.orchestration.runs.unshift(run)
+          window.__smoke.orchestration.running += 1
+          return run
+        }
+        if (name === 'alma.personal.stop') {
+          const run = window.__smoke.orchestration.runs.find(item => item.id === input?.runId)
+          if (run) { run.status = 'stopped'; run.completedAt = Date.now() }
+          window.__smoke.orchestration.running = Math.max(0, window.__smoke.orchestration.running - 1)
+          return { stopped: true }
+        }
+        if (name === 'alma.personal.decide') {
+          window.__smoke.orchestration.approvals = window.__smoke.orchestration.approvals.filter(item => item.id !== input?.id)
+          window.__smoke.orchestration.pendingApprovals = window.__smoke.orchestration.approvals.length
+          return { ok: true }
+        }
+        if (name === 'alma.thread.open') return { opened: true }
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -266,7 +300,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -299,7 +333,8 @@ const labels = {
   skills: 'skill library with a worker shim',
   context: 'context usage meter and manual compaction with a worker shim',
   usage: 'usage totals, period switch and daily columns with a worker shim',
-  prompts: 'prompt library with a worker shim'
+  prompts: 'prompt library with a worker shim',
+  orchestration: 'background runs, dispatch, stop and approvals with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1113,6 +1148,77 @@ async function checkPrompts() {
   }
 }
 
+// Alma as an agent: the dialog reads today's budget, the recent runs and the approvals waiting on
+// them; a task dispatches, a stop takes two clicks, and a run opens its own conversation in Alma.
+async function checkOrchestration() {
+  const label = 'orchestration'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=orchestration`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    // The footer lives in the rail, which a 420px frame keeps behind the menu button.
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open
+      && document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the runs did not load into the dialog')
+    // The summary states the budget, what is running, and what blocks.
+    const summary = await page.textContent('#orchestration-summary')
+    if (!summary.includes('今日 $0.500 / $5.00') || !summary.includes('1 个运行中') || !summary.includes('1 条等待批准')) return fail(`the summary is ${summary}`)
+    const titles = await page.locator('#runs-list .run-title').allTextContents()
+    if (titles.join(',') !== '写文档,每日摘要') return fail(`the run order is ${titles.join(',')}`)
+    const models = await page.locator('#dispatch-model option').allTextContents()
+    if (models.join(',') !== 'Alma 默认,模型一') return fail(`the model options are ${models.join(',')}`)
+    // An empty task never reaches the worker.
+    await page.click('#dispatch-submit')
+    if (!(await page.textContent('#dispatch-error')).includes('先写下')) return fail('an empty task was accepted')
+    if ((await asked('alma.personal.dispatch')).length) return fail('an empty task reached the worker')
+    // A dispatched task starts a run at the top of the list and clears the form.
+    await page.fill('#dispatch-task', '整理今天的邮件')
+    await page.fill('#dispatch-title', '邮件整理')
+    await page.selectOption('#dispatch-model', 'p:m1')
+    await page.click('#dispatch-submit')
+    const dispatched = await page.waitForFunction(() => document.querySelector('#runs-list .run-title')?.textContent === '邮件整理', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!dispatched) return fail('the dispatched run did not appear')
+    const dispatchCall = (await asked('alma.personal.dispatch')).at(-1)?.[1]
+    if (dispatchCall?.task !== '整理今天的邮件' || dispatchCall?.title !== '邮件整理' || dispatchCall?.model !== 'p:m1') return fail(`dispatch sent ${JSON.stringify(dispatchCall)}`)
+    if ((await page.inputValue('#dispatch-task')) !== '') return fail('the task box was not cleared')
+    // Stopping is two clicks: the first only arms the button.
+    const stop = page.locator('#runs-list .run-row', { hasText: '写文档' }).locator('.run-action')
+    await stop.click()
+    if (!(await stop.textContent()).includes('确认停止')) return fail('the first click did not ask to confirm')
+    if ((await asked('alma.personal.stop')).length) return fail('the first click already stopped the run')
+    await stop.click()
+    const stopped = await page.waitForFunction(() => {
+      const row = [...document.querySelectorAll('#runs-list .run-row')].find(item => item.querySelector('.run-title')?.textContent === '写文档')
+      return row?.querySelector('.run-status')?.textContent === '已停止'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!stopped) return fail('the row still reads running after stopping')
+    if ((await asked('alma.personal.stop')).at(-1)?.[1]?.runId !== 'r1') return fail('the stop did not name the run')
+    // An approval is allowed from its card, and the block goes when none remain.
+    await page.click('#personal-approvals .approval-allow')
+    const decided = await page.waitForFunction(() => document.querySelector('#personal-approvals-block')?.hidden === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!decided) return fail('the approval block stayed after allowing it')
+    if ((await asked('alma.personal.decide')).at(-1)?.[1]?.approve !== true) return fail('the approval was not allowed')
+    // A run's row opens its conversation in Alma's own window.
+    await page.locator('#runs-list .run-row', { hasText: '每日摘要' }).locator('.run-main').click()
+    if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 't2') return fail('the run did not open its thread')
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: summary, dispatch, two-click stop, approval and open-thread reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1128,6 +1234,7 @@ try {
   await checkContext()
   await checkUsage()
   await checkPrompts()
+  await checkOrchestration()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

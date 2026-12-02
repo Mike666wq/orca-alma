@@ -12,6 +12,7 @@ const projectDialog = $('project-dialog')
 const skillsDialog = $('skills-dialog')
 const usageDialog = $('usage-dialog')
 const promptsDialog = $('prompts-dialog')
+const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -45,6 +46,9 @@ const state = {
   // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
+  // Alma's background runtime as an agent: what it is running, what waits for an approval, and
+  // today's budget. Re-read while the dialog is open; the dispatch form keeps what was typed.
+  orchestrationDialog: { data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '' },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -1180,6 +1184,296 @@ function insertPrompt(prompt) {
   draft.focus()
   draft.setSelectionRange(draft.value.length, draft.value.length)
   showFeedback(`已插入提示词「${prompt.name}」`)
+}
+
+// Alma as a background agent: dispatch a task, then watch its runs, stop one, and answer the
+// approvals those runs are waiting on. Alma's own runtime does the work and reports to its thread.
+const runKindLabels = { routine: '例行', dispatch: '派发', inbound: '来信' }
+const runStatusLabels = { running: '运行中', done: '完成', failed: '失败', stopped: '已停止', waiting: '等待批准' }
+const approvalCategoryLabels = { web: '网页', browser: '浏览器', files: '文件', send: '发送', spend: '花费' }
+
+const formatMoment = value => {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = number => String(number).padStart(2, '0')
+  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return date.toDateString() === new Date().toDateString() ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
+}
+const formatDuration = run => {
+  if (!run.startedAt) return ''
+  const seconds = Math.max(0, Math.round(((run.completedAt || Date.now()) - run.startedAt) / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes} 分`
+  const hours = Math.floor(minutes / 60)
+  return `${hours} 时 ${minutes % 60} 分`
+}
+const runDetail = run => run.error || run.lastStep || run.summary
+
+function populateDispatchModels() {
+  const select = $('dispatch-model')
+  if (!select.options.length) {
+    const fallback = make('option', 'Alma 默认')
+    fallback.value = ''
+    select.append(fallback)
+  }
+  const current = select.value
+  const options = [['', 'Alma 默认'], ...state.models.map(model => [model.key, model.name || model.key])]
+  select.replaceChildren(...options.map(([value, label]) => {
+    const option = make('option', label)
+    option.value = value
+    return option
+  }))
+  select.value = options.some(([value]) => value === current) ? current : ''
+}
+
+function runRow(run) {
+  const dialogState = state.orchestrationDialog
+  const row = make('div', '', 'run-row')
+  row.setAttribute('role', 'listitem')
+  const status = make('span', runStatusLabels[run.status] || run.status, 'run-status')
+  status.dataset.state = run.status
+  const main = button('', 'run-main', () => void openRunThread(run))
+  main.disabled = !run.threadId
+  main.title = run.threadId ? '在 Alma 中打开这次运行的会话' : ''
+  main.append(make('span', run.title, 'run-title'))
+  const meta = [
+    runKindLabels[run.kind] || run.kind,
+    formatMoment(run.startedAt),
+    formatDuration(run),
+    run.steps ? `${run.steps} 步` : '',
+    run.costUsd > 0 ? formatCost(run.costUsd) : ''
+  ].filter(Boolean)
+  main.append(make('span', meta.join(' · '), 'run-meta'))
+  const detail = runDetail(run)
+  if (detail) main.append(make('span', detail, 'run-detail'))
+  const actions = make('div', '', 'run-actions')
+  if (run.status === 'running' || run.status === 'waiting') {
+    const confirming = dialogState.confirmStop === run.id
+    const stop = button(dialogState.stopping === run.id ? '停止中…' : confirming ? '确认停止' : '停止', 'run-action', () => void requestStopRun(run))
+    if (confirming) stop.dataset.confirm = 'true'
+    stop.disabled = !!(dialogState.stopping || dialogState.deciding)
+    actions.append(stop)
+  }
+  row.append(status, main, actions)
+  return row
+}
+
+function approvalRow(approval) {
+  const dialogState = state.orchestrationDialog
+  const busy = dialogState.deciding === approval.id
+  const row = make('div', '', 'approval-row')
+  row.setAttribute('role', 'listitem')
+  const body = make('div', '', 'approval-body')
+  body.append(make('span', approval.summary || approval.action || '需要你的允许', 'approval-summary'))
+  const meta = [
+    approvalCategoryLabels[approval.category] || approval.category,
+    approval.action && approval.action !== approval.summary ? approval.action : '',
+    formatMoment(approval.createdAt)
+  ].filter(Boolean)
+  body.append(make('span', meta.join(' · '), 'approval-meta'))
+  const actions = make('div', '', 'approval-actions')
+  const allow = button(busy ? '…' : '允许', 'run-action approval-allow', () => void decideApproval(approval, true))
+  const deny = button('拒绝', 'run-action', () => void decideApproval(approval, false))
+  allow.disabled = deny.disabled = !!dialogState.deciding
+  actions.append(allow, deny)
+  row.append(body, actions)
+  return row
+}
+
+function renderOrchestration() {
+  const dialogState = state.orchestrationDialog
+  const data = dialogState.data
+  $('orchestration-error').textContent = dialogState.error
+  $('orchestration-error').hidden = !dialogState.error
+  $('dispatch-error').textContent = dialogState.dispatchError
+  $('dispatch-error').hidden = !dialogState.dispatchError
+  const over = data ? data.budget.over : false
+  const submit = $('dispatch-submit')
+  submit.disabled = dialogState.sending || over
+  submit.textContent = dialogState.sending ? '派发中…' : '派发'
+  $('dispatch-task').disabled = dialogState.sending
+  $('dispatch-title').disabled = dialogState.sending
+  $('dispatch-model').disabled = dialogState.sending
+  document.querySelector('#dispatch-form .dispatch-hint').textContent = over
+    ? '今日预算已用完，明天再派发'
+    : '后台运行花费计入 Alma 的每日预算'
+  if (!data) {
+    $('orchestration-summary').textContent = dialogState.loading ? '正在读取…' : ''
+    $('personal-approvals-block').hidden = true
+    $('runs-list').replaceChildren(make('div', dialogState.loading ? '正在读取后台运行…' : '还没有后台运行。在上面派发一个任务。', 'nav-empty'))
+    return
+  }
+  const summary = [`今日 ${formatCost(data.budget.spentUsd)}${data.budget.budgetUsd > 0 ? ` / ${formatCost(data.budget.budgetUsd)}` : ''}`]
+  if (data.budget.over) summary.push('已超出预算')
+  if (data.running) summary.push(`${data.running} 个运行中`)
+  if (data.pendingApprovals) summary.push(`${data.pendingApprovals} 条等待批准`)
+  $('orchestration-summary').textContent = summary.join(' · ') + (dialogState.loading ? ' · 正在刷新…' : '')
+  $('personal-approvals-block').hidden = !data.approvals.length
+  $('personal-approvals').replaceChildren(...data.approvals.map(approvalRow))
+  $('runs-list').replaceChildren(...(data.runs.length
+    ? data.runs.map(runRow)
+    : [make('div', '还没有后台运行。在上面派发一个任务。', 'nav-empty')]))
+}
+
+async function loadOrchestration({ quiet = false } = {}) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.loading) return
+  dialogState.loading = true
+  if (!quiet) {
+    dialogState.error = ''
+    renderOrchestration()
+  }
+  try {
+    dialogState.data = await call('alma.orchestration')
+    dialogState.error = ''
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.loading = false
+    renderOrchestration()
+  }
+}
+
+let orchestrationPoll = 0
+function stopOrchestrationPoll() {
+  if (!orchestrationPoll) return
+  clearInterval(orchestrationPoll)
+  orchestrationPoll = 0
+}
+function startOrchestrationPoll() {
+  stopOrchestrationPoll()
+  orchestrationPoll = setInterval(() => {
+    if (orchestrationDialog.open && !document.hidden) void loadOrchestration({ quiet: true })
+  }, 4000)
+}
+
+function openOrchestrationDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.orchestrationDialog
+  dialogState.dispatchError = ''
+  dialogState.confirmStop = ''
+  populateDispatchModels()
+  renderOrchestration()
+  if (!orchestrationDialog.open) orchestrationDialog.showModal()
+  void loadOrchestration()
+  startOrchestrationPoll()
+  $('dispatch-task').focus()
+}
+
+function closeOrchestrationDialog() {
+  if (state.orchestrationDialog.sending) return
+  stopOrchestrationPoll()
+  state.orchestrationDialog.confirmStop = ''
+  orchestrationDialog.close()
+  $('open-orchestration').focus()
+}
+
+async function dispatchTask() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.sending) return
+  const task = $('dispatch-task').value.trim()
+  const title = $('dispatch-title').value.trim()
+  const model = $('dispatch-model').value
+  dialogState.dispatchError = ''
+  if (!task) {
+    dialogState.dispatchError = '先写下要交给 Alma 的任务'
+    renderOrchestration()
+    $('dispatch-task').focus()
+    return
+  }
+  dialogState.sending = true
+  renderOrchestration()
+  try {
+    const run = await call('alma.personal.dispatch', { task, ...(title ? { title } : {}), ...(model ? { model } : {}) })
+    $('dispatch-task').value = ''
+    $('dispatch-title').value = ''
+    // Show the started run at once; a poll may be in flight, so the refresh below can be skipped.
+    if (dialogState.data) {
+      dialogState.data = {
+        ...dialogState.data,
+        running: dialogState.data.running + 1,
+        runs: [run, ...dialogState.data.runs.filter(item => item.id !== run.id)]
+      }
+    }
+    showFeedback(`已派发「${run.title}」`)
+    await loadOrchestration({ quiet: true })
+  } catch (error) {
+    dialogState.dispatchError = errorText(error)
+  } finally {
+    dialogState.sending = false
+    renderOrchestration()
+  }
+}
+
+async function requestStopRun(run) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.stopping) return
+  // Two clicks: the first arms the run, the second stops it. A sandboxed frame cannot confirm.
+  if (dialogState.confirmStop !== run.id) {
+    dialogState.confirmStop = run.id
+    renderOrchestration()
+    return
+  }
+  dialogState.confirmStop = ''
+  dialogState.stopping = run.id
+  dialogState.error = ''
+  renderOrchestration()
+  try {
+    await call('alma.personal.stop', { runId: run.id })
+    // Reflect the stop immediately; a quiet refresh may be skipped while a poll is in flight.
+    if (dialogState.data) {
+      dialogState.data = {
+        ...dialogState.data,
+        running: Math.max(0, dialogState.data.running - 1),
+        runs: dialogState.data.runs.map(item => item.id === run.id ? { ...item, status: 'stopped', completedAt: Date.now() } : item)
+      }
+    }
+    showFeedback(`已请求停止「${run.title}」`)
+    await loadOrchestration({ quiet: true })
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.stopping = ''
+    renderOrchestration()
+  }
+}
+
+async function decideApproval(approval, approve) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.deciding) return
+  dialogState.deciding = approval.id
+  dialogState.error = ''
+  renderOrchestration()
+  try {
+    await call('alma.personal.decide', { id: approval.id, approve })
+    if (dialogState.data) {
+      dialogState.data = {
+        ...dialogState.data,
+        approvals: dialogState.data.approvals.filter(item => item.id !== approval.id),
+        pendingApprovals: Math.max(0, dialogState.data.pendingApprovals - 1)
+      }
+    }
+    showFeedback(approve ? '已允许这次操作' : '已拒绝这次操作')
+    await loadOrchestration({ quiet: true })
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.deciding = ''
+    renderOrchestration()
+  }
+}
+
+async function openRunThread(run) {
+  if (!run.threadId) return
+  try {
+    await call('alma.thread.open', { threadId: run.threadId })
+    showFeedback(`已在 Alma 中打开「${run.title}」`)
+  } catch (error) {
+    state.orchestrationDialog.error = errorText(error)
+    renderOrchestration()
+  }
 }
 
 function busy() {
@@ -2399,6 +2693,21 @@ promptsDialog.addEventListener('cancel', event => {
   }
   state.promptsDialog.confirmId = ''
 })
+$('open-orchestration').onclick = openOrchestrationDialog
+$('close-orchestration').onclick = closeOrchestrationDialog
+$('orchestration-refresh').onclick = () => void loadOrchestration()
+$('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
+$('dispatch-task').onkeydown = event => {
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault()
+    void dispatchTask()
+  }
+}
+orchestrationDialog.addEventListener('cancel', event => { if (state.orchestrationDialog.sending) event.preventDefault() })
+orchestrationDialog.addEventListener('close', () => {
+  stopOrchestrationPoll()
+  state.orchestrationDialog.confirmStop = ''
+})
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
 $('tab-config').onclick = () => { setProjectTab('config'); renderProjectAgents() }
@@ -2462,7 +2771,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open || promptsDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }

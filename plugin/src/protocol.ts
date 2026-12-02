@@ -134,6 +134,42 @@ export type AlmaPrompt = {
   updatedAt: number | null
 }
 export type AlmaPrompts = { prompts: AlmaPrompt[] }
+// One background run of Alma's personal runtime: a scheduled routine, a task dispatched to it, or an
+// inbound request. `threadId` is the run's own conversation; `status` is Alma's (`running`, `done`,
+// `failed`, `stopped`, or `waiting` while an approval blocks it).
+export type AlmaPersonalRun = {
+  id: string
+  kind: string
+  status: string
+  title: string
+  startedAt: number | null
+  completedAt: number | null
+  threadId: string
+  costUsd: number
+  steps: number
+  error: string
+  lastStep: string
+  summary: string
+}
+// An action a background run is waiting for the person to allow, beyond the per-thread handoff.
+export type AlmaPersonalApproval = {
+  id: string
+  runId: string | null
+  threadId: string
+  category: string
+  action: string
+  summary: string
+  createdAt: number | null
+}
+// Alma's background orchestration as one read: budget for today, the recent runs, and approvals.
+export type AlmaOrchestration = {
+  threadId: string
+  budget: { spentUsd: number; budgetUsd: number; over: boolean }
+  running: number
+  pendingApprovals: number
+  approvals: AlmaPersonalApproval[]
+  runs: AlmaPersonalRun[]
+}
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -320,6 +356,15 @@ export type AlmaRequests = {
   'alma.prompts': { input: Record<string, never>; output: AlmaPrompts }
   'alma.prompt.save': { input: { id?: string; name: string; content: string }; output: AlmaPrompt }
   'alma.prompt.delete': { input: { id: string }; output: { deleted: true } }
+  // Alma as a background agent: what it is running, what it waits to be allowed, and how much of
+  // today's budget it has used.
+  'alma.orchestration': { input: Record<string, never>; output: AlmaOrchestration }
+  // Hand a task to Alma's personal runtime; it runs in the background and reports to its own thread.
+  'alma.personal.dispatch': { input: { title?: string; task: string; model?: string }; output: AlmaPersonalRun }
+  // Stop one running run (Alma also has a stop-all, which the panel does not offer).
+  'alma.personal.stop': { input: { runId: string }; output: { stopped: boolean } }
+  // Allow or decline an action a run is waiting on.
+  'alma.personal.decide': { input: { id: string; approve: boolean }; output: { ok: boolean } }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

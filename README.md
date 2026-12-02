@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.14.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.15.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -44,6 +44,7 @@ contain Alma; it only talks to it.
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
+| Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -424,6 +425,35 @@ templates, with a name and the first two lines of their text, searchable by both
   create can change it, so the panel re-reads after saving instead of guessing where the new
   row belongs.
 
+### Orchestration
+
+**编排** in the rail's footer treats Alma's own background runtime as an agent: hand it a task,
+then watch what it runs and answer what blocks it. One read — `GET /api/personal` and
+`GET /api/personal/runs?limit=20` — becomes a single `alma.orchestration` answer: today's
+budget, the recent runs, and the approvals waiting on them. The dialog re-reads it every four
+seconds while it is open; nothing is cached after it closes.
+
+- **派发** hands one task to Alma's personal runtime (`POST /api/personal/dispatch`). The
+  name is optional (Alma uses the task's first 60 characters) and so is the model (Alma uses
+  its personal default, or the one picked here). The run starts immediately in the background
+  and spends against Alma's daily budget; when the overview says the budget is over, the
+  button is disabled and the hint says why.
+- **后台运行** lists the recent runs newest first: status (`运行中`, `完成`, `失败`,
+  `已停止`, `等待批准`), kind (`例行`, `派发`, `来信`), start time, elapsed time, steps,
+  cost, and the error / last step / summary in two lines. A running or waiting run offers
+  **停止** — two clicks, like deleting, because a sandboxed frame cannot open a confirm
+  dialog. `POST /api/personal/stop` stops just that run; Alma's `{stopped:false}` is reported
+  as such, not as an error.
+- **等待批准** lists Alma's personal-runtime approvals (`web`, `browser`, `files`, `send`,
+  `spend`) with **允许** and **拒绝**, posting the one field Alma's own approval screen posts
+  (`POST /api/personal/approvals/:id` with `decision: approve|deny`).
+- Clicking a run opens its own conversation in Alma (`alma.thread.open`); the panel does not
+  mirror that thread. The worker parses every timestamp, coerces every number, drops a row
+  without an id, and sorts by start time rather than trusting Alma's order. An empty overview
+  reads as a usable empty state, not an error.
+- A dispatch or stop is shown immediately and then confirmed by a quiet refresh, because the
+  four-second poll may be in flight when the write lands.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -483,6 +513,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
         │       GET  /api/prompts   POST /api/prompts   PUT /api/prompts/:id   DELETE /api/prompts/:id
+        │       GET  /api/personal · /api/personal/runs?limit=20
+        │       POST /api/personal/dispatch · /api/personal/stop · /api/personal/approvals/:id
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -636,6 +668,31 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.15.0 — orchestration
+
+- **编排** in the rail's footer turns Alma's personal runtime into an agent the panel drives:
+  today's budget with running and pending-approval counts, a task dispatched to the background,
+  the recent runs with status, kind, elapsed time, steps, cost and detail, a two-click stop,
+  the approvals waiting on those runs with allow/deny, and a click that opens a run's own
+  conversation in Alma.
+- New worker requests: `alma.orchestration` (`GET /api/personal` plus
+  `/api/personal/runs?limit=20`), `alma.personal.dispatch` (`POST /api/personal/dispatch`),
+  `alma.personal.stop` (`POST /api/personal/stop`) and `alma.personal.decide`
+  (`POST /api/personal/approvals/:id`). The worker validates the task and the optional title,
+  caps the title at 80 characters, treats a 404 as "this run is gone", surfaces Alma's 402
+  budget refusal as sent, and never sends `undefined` across the bridge. The dialog re-reads
+  every four seconds while open and stops its timer when it closes.
+- Verified 2026-12-02: 59 plugin tests passed (two new: the orchestration read with an
+  unreadable run and approval dropped, coercion, fallback counters and newest-first order; and
+  dispatch/stop/decide with their exact bodies, the 402, the 404s and the validation).
+  TypeScript reported zero errors; `orca plugin check` was clean; all eighteen startup checks
+  passed (the new one covers the summary, dispatch, two-click stop, an approval and
+  open-thread); and the live browser smoke run passed all 21 checks, including a new one that
+  compares the dialog's runs, approvals and budget with Alma's own endpoints and proves an
+  empty dispatch never leaves the panel (`08e-orchestration.png` in the ignored shots
+  directory). The live run dispatches nothing, so it neither spends budget nor adds to the
+  personal thread.
 
 ### 0.14.0 — prompt library
 
@@ -1052,7 +1109,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0` and `v0.14.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0` and `v0.15.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
