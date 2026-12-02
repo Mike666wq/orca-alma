@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.50.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.51.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -663,6 +663,9 @@ is `alma.thread.loop.stop` (`DELETE …/loop`), **设定目标**/**修改条件*
 (`PUT …/loop`). A successful write shows a short confirmation; a failed one shows Alma's error and
 leaves the panel as it was.
 
+The turns behind those counters — their duration, token split and tool calls — are listed by
+[逐轮追踪](#逐轮追踪).
+
 ### 循环总览
 
 **循环** in the rail's footer opens a small dialog listing every loop Alma's timer is running,
@@ -675,6 +678,28 @@ relabels it 确认停止, the second sends `alma.thread.loop.stop` for that thre
 `已停止「…」的循环` and re-reads the list. While a stop is in flight every stop button is disabled.
 The summary reads `N 个循环正在运行`, or `没有正在运行的循环` when none run; a failed read shows
 Alma's error with a **重试** button. Alma stops a loop by itself after seven days or 200 iterations.
+
+### 逐轮追踪
+
+**逐轮追踪** in the thread menu (the `···` popover, next to 删除会话) opens a read-only dialog listing
+Alma's own record of the selected chat's turns: one row per turn of its model loop, newest first. It
+is two reads — `alma.thread.traces` (`GET /api/threads/:id/traces?limit=…`) for the turns, and
+`alma.trace.steps` (`GET /api/messages/:id/trace`) for one turn's steps when 步骤 is opened. Nothing
+is cached between opens and nothing is written.
+
+- Each row reads `#N · <model> · <状态> · <steps> 步 · <duration> · <tokens> tokens`, numbered from
+  the newest (`#1`); the duration is `M 分 S 秒` or `S.S 秒`, and tokens use a `k` suffix at 1000+.
+  The muted line under it gives `输入 X（缓存 Y）· 输出 Z · 上下文 C`, Alma's turn-end reason, and
+  the error when the turn failed. The state reads 运行中, 已完成 or 失败.
+- **步骤** expands that turn's steps in place: `#seq · <type> · <duration> · 输入 X / 输出 Z`, the
+  tool names (`工具：Bash, Read`) and the step's text preview when Alma recorded one. A second click
+  collapses it without asking Alma again; a failed step read stays in its row with its own 重试.
+- The worker asks Alma for up to 200 turns and keeps the newest 50, and keeps at most 60 steps per
+  turn (20 tool names, each one bounded line). A failed turn read shows Alma's error with 重试; a
+  chat with no recorded turns reads 还没有可用的追踪.
+
+Alma records one turn per pass of its model loop, so the list is a record of what the assistant did,
+not a transcript: the counters and tool names are Alma's own.
 
 ### Usage statistics
 
@@ -1430,6 +1455,28 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.51.0 — per-turn traces for a chat
+
+- **逐轮追踪** in the thread menu (the `···` popover, beside 删除会话) opens a read-only dialog
+  listing Alma's own record of the selected chat's turns, newest first: `#N · model · 状态 ·
+  steps 步 · duration · tokens`, with the input/cached/output/context split, the turn-end reason
+  and Alma's error under it. A **步骤** button expands one turn into its steps — type, duration,
+  token split, the tool names and the step's text preview — and a second click collapses it
+  without asking Alma again.
+- New requests: `alma.thread.traces` (`GET /api/threads/:id/traces?limit=…`; the worker asks for
+  up to 200, keeps the newest 50 and reverses Alma's oldest-first order, drops rows without an id
+  or message id, bounds every string, coerces every counter, 404 → 会话不存在或已被删除) and
+  `alma.trace.steps` (`GET /api/messages/:id/trace`; at most 60 steps, 20 tool names of at most
+  80 characters each, preview flattened to 200, a 200 without a `steps` key is an empty list,
+  404 → 这条消息没有追踪记录).
+- Both are reads. A failed turn read shows Alma's error with 重试; a failed step read stays inside
+  its row with its own 重试; a chat with no recorded turns reads 还没有可用的追踪.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **181 tests**, `orca plugin
+  check plugin` valid for 0.51.0, `tsc` clean, the startup harness **36 checks** (the new
+  `traces` mode draws both turns, expands and collapses steps without a second read, and
+  retries both a failed turn read and a failed step read) and the live browser harness
+  **30 checks**.
 
 ### 0.50.0 — recent tasks on the Agents tab
 
@@ -3116,7 +3163,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0` and `v0.49.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0` and `v0.50.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

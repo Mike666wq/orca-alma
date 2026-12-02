@@ -622,6 +622,22 @@ export type AlmaThreadActivity = {
   truncated: { files: boolean; subagents: boolean; missions: boolean }
 }
 
+// One turn of Alma's model loop for a chat: its aggregate counters, not the step detail. Alma records
+// one row per turn and returns them oldest first; the worker reverses them so the panel draws newest
+// first. `endReason` is Alma's normalized turn-end reason, and `error` is empty when the turn had none.
+export type AlmaThreadTrace = {
+  id: string; messageId: string; model: string; status: string; endReason: string
+  steps: number; durationMs: number
+  inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number; contextTokens: number
+  error: string; startedAt: number | null; endedAt: number | null
+}
+// One step inside a turn: what the model did and what tools it called.
+export type AlmaTraceStep = {
+  seq: number; type: string; finishReason: string; durationMs: number
+  inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number
+  toolCalls: number; tools: string[]; preview: string
+}
+
 // What Alma's own usage screen totals for one period. `unknownPricingModelCount` counts the models
 // Alma has no price for, so a cost of zero is never mistaken for a free run.
 export type AlmaUsagePeriod = 'day' | 'week' | 'month' | 'year'
@@ -1018,6 +1034,12 @@ export type AlmaRequests = {
   // Read-only: what Alma is doing inside the thread right now (run state, diff, file writes,
   // subagents, missions, its goal and its loop). Run status and diff are required; the rest degrade.
   'alma.thread.activity': { input: { threadId: string }; output: AlmaThreadActivity }
+  // Read-only: the model-loop turns Alma recorded for a thread, newest first and bounded by the
+  // worker. A thread with no traces answers an empty list, not an error.
+  'alma.thread.traces': { input: { threadId: string; limit?: number }; output: { traces: AlmaThreadTrace[] } }
+  // Read-only: the steps inside one turn, addressed by its trace id or message id. A missing trace
+  // is Alma's own 404, which the worker names in Chinese.
+  'alma.trace.steps': { input: { traceId: string }; output: { steps: AlmaTraceStep[] } }
   // Read-only: every loop timer Alma is running, across all threads, newest state first as Alma
   // lists them. The worker bounds the list and maps each row; an empty list is not an error.
   'alma.loops': { input: Record<string, never>; output: { loops: AlmaLoop[] } }

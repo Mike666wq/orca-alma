@@ -50,6 +50,7 @@
             <button type="button" id="favorite">收藏</button>
             <button type="button" id="pin-favorite" hidden>置顶收藏</button>
             <button type="button" id="pin-sidebar">固定到侧栏</button>
+            <button type="button" id="open-traces">逐轮追踪</button>
             <button type="button" id="delete-thread">删除会话</button>
             <p id="thread-delete-note" class="thread-menu-note" hidden>会话会移到回收站，可在回收站恢复。</p>
             <button type="button" id="compact-menu">压缩上下文</button>
@@ -360,6 +361,19 @@
     <div id="loops-notice" class="loops-notice" role="status" hidden></div>
     <div id="loops-list" class="loops-list" role="list" aria-live="polite"></div>
     <p class="project-hint">循环在 Alma 后台按间隔运行；Alma 在 7 天或 200 次后自动停止。</p>
+  </dialog>
+  <dialog id="traces-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>逐轮追踪</h2>
+        <span id="traces-title" class="project-path"></span>
+      </div>
+      <button type="button" id="traces-refresh" class="icon" aria-label="刷新追踪" title="刷新追踪">↻</button>
+      <button type="button" id="traces-close" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="traces-error" class="dialog-error" role="alert" hidden></div>
+    <p id="traces-hint" class="project-hint">每一轮是 Alma 的一次模型循环；数字来自 Alma 自己的记录。</p>
+    <div id="traces-list" class="traces-list" role="list" aria-live="polite"></div>
   </dialog>
   <dialog id="usage-dialog">
     <header class="project-dialog-head">

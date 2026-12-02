@@ -1040,6 +1040,42 @@ const shim = (mode, config = {}) => `(() => {
           return { stopped: '检查构建并汇报' }
         }
         ` : ''}
+        ${mode === 'traces' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.traces ||= {
+          catalogThreads: [{ id: 't-trace-1', title: '追踪会话', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          // The shape the worker hands the panel: newest first, already bounded and formatted.
+          items: [
+            { id: 'op_new', messageId: 'm-new', model: 'p:m1', status: 'completed', endReason: 'stop', steps: 3, durationMs: 125000, inputTokens: 12000, outputTokens: 800, cachedTokens: 3000, totalTokens: 12800, contextTokens: 64000, error: '', startedAt: 1700000000000, endedAt: 1700000125000 },
+            { id: 'op_old', messageId: 'm-old', model: 'p:m1', status: 'failed', endReason: 'error', steps: 1, durationMs: 4200, inputTokens: 900, outputTokens: 100, cachedTokens: 0, totalTokens: 1000, contextTokens: 64000, error: '模型调用失败', startedAt: 1699990000000, endedAt: 1699990004200 }
+          ],
+          stepItems: [
+            { seq: 1, type: 'tool', finishReason: 'tool_calls', durationMs: 1200, inputTokens: 1000, outputTokens: 50, cachedTokens: 0, totalTokens: 1050, toolCalls: 2, tools: ['Bash', 'Read'], preview: '' },
+            { seq: 2, type: 'text', finishReason: 'stop', durationMs: 800, inputTokens: 500, outputTokens: 200, cachedTokens: 100, totalTokens: 700, toolCalls: 0, tools: [], preview: '总结完成' }
+          ],
+          listReads: 0, stepReads: 0, listFails: false, stepFails: false, lastSteps: []
+        }
+        const traces = window.__smoke.traces
+        if (name === 'alma.catalog') return { threads: traces.catalogThreads, workspaces: traces.catalogWorkspaces }
+        if (name === 'alma.history') {
+          const id = input?.threadId
+          const thread = traces.catalogThreads.find(item => item.id === id) || traces.catalogThreads[0]
+          return { thread: thread, before: null, messages: [{ id: id + '--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'hello' }] }] }
+        }
+        if (name === 'alma.thread.traces') {
+          traces.listReads += 1
+          if (traces.listFails) throw new Error('烟雾测试：追踪读取失败')
+          return { traces: traces.items.slice() }
+        }
+        if (name === 'alma.trace.steps') {
+          traces.stepReads += 1
+          traces.lastSteps.push(input?.traceId)
+          if (traces.stepFails) throw new Error('烟雾测试：步骤读取失败')
+          return { steps: traces.stepItems.slice() }
+        }
+        ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1149,7 +1185,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1204,7 +1240,8 @@ const labels = {
   swarmPost: 'a two-click swarm post with preview, exact body, append and a kept draft with a worker shim',
   boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
-  herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim'
+  herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim',
+  traces: 'per-turn traces: both turns, step expansion, a failed read with retry and a failed step read with retry'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -4727,6 +4764,98 @@ async function checkLoops() {
   }
 }
 
+async function checkTraces() {
+  const label = 'traces'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const thread = {
+    id: 't-trace-1', title: '追踪会话', workspaceId: 'w1', busy: false, updatedAt: 5, model: null,
+    favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+  }
+  try {
+    await page.goto(`${origin}/chat.html?mode=traces`, { waitUntil: 'load' })
+    const workspace = { id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }
+    await page.evaluate(([threads, workspaces]) => window.__smoke.pushCatalog(threads, workspaces), [[thread], [workspace]])
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.locator('.nav-item', { hasText: '追踪会话' }).click()
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '追踪会话', null, { timeout: 5000 })
+    // The menu item opens the dialog and closes the menu behind it.
+    await page.click('#thread-actions')
+    await page.click('#open-traces')
+    const opened = await page.waitForFunction(() => document.querySelector('#traces-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('逐轮追踪 did not open the dialog')
+    if (await page.locator('#thread-menu').isVisible()) return fail('the thread menu stayed open behind the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#traces-list .trace-row').length === 2, null, { timeout: 5000 })
+    if ((await page.textContent('#traces-title')) !== '追踪会话') return fail(`the dialog title reads ${await page.textContent('#traces-title')}`)
+    if (!((await page.textContent('#traces-hint')) || '').includes('每一轮是 Alma 的一次模型循环')) return fail('the hint is missing')
+    // Newest first: #1 is the completed turn, its duration and tokens drawn from Alma's numbers.
+    const first = page.locator('#traces-list .trace-row').nth(0)
+    const second = page.locator('#traces-list .trace-row').nth(1)
+    const firstText = await first.innerText()
+    for (const expected of ['#1', 'p:m1', '已完成', '3 步', '2 分 5 秒', '12.8k tokens', '输入 12k（缓存 3k）· 输出 800 · 上下文 64k', 'stop']) {
+      if (!firstText.includes(expected)) return fail(`the first row is missing ${JSON.stringify(expected)}: ${JSON.stringify(firstText)}`)
+    }
+    const secondText = await second.innerText()
+    for (const expected of ['#2', '失败', '1 步', '4.2 秒', '1k tokens', '错误：模型调用失败']) {
+      if (!secondText.includes(expected)) return fail(`the second row is missing ${JSON.stringify(expected)}: ${JSON.stringify(secondText)}`)
+    }
+    // 步骤 expands the turn in place: two steps, the tools line, and the preview.
+    await first.locator('.trace-steps-toggle').click()
+    const expanded = await page.waitForFunction(() => document.querySelectorAll('#traces-list .trace-row:nth-child(1) .trace-step').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('步骤 did not draw the two steps')
+    const stepsText = await first.locator('.trace-steps').innerText()
+    if (!stepsText.includes('#1 · tool · 1.2 秒 · 输入 1k / 输出 50')) return fail(`the first step reads ${JSON.stringify(stepsText)}`)
+    if (!stepsText.includes('工具：Bash, Read')) return fail(`the steps do not show their tools: ${JSON.stringify(stepsText)}`)
+    if (!stepsText.includes('总结完成')) return fail('the step preview is missing')
+    // A second click collapses, and the fetched steps are not asked for again.
+    await first.locator('.trace-steps-toggle').click()
+    await page.waitForFunction(() => document.querySelectorAll('#traces-list .trace-row:nth-child(1) .trace-steps').length === 0, null, { timeout: 5000 })
+    if ((await page.evaluate(() => window.__smoke.traces.stepReads)) !== 1) return fail('collapsing asked Alma for the steps again')
+    // A failed list read explains itself and offers 重试; the retry reads the turns again.
+    await page.evaluate(() => { window.__smoke.traces.listFails = true })
+    const readsBefore = await page.evaluate(() => window.__smoke.traces.listReads)
+    await page.click('#traces-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#traces-error')
+      return error && !error.hidden && (error.textContent || '').includes('烟雾测试：追踪读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed trace read was not explained')
+    if (!(await page.locator('.traces-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.traces.listFails = false })
+    await page.click('.traces-retry')
+    await page.waitForFunction(() => document.querySelectorAll('#traces-list .trace-row').length === 2 && document.querySelector('#traces-error')?.hidden, null, { timeout: 5000 })
+    const readsAfter = await page.evaluate(() => window.__smoke.traces.listReads)
+    if (readsAfter !== readsBefore + 2) return fail(`the retry did not re-read (${readsBefore} -> ${readsAfter})`)
+    // A failed step read stays inside its row with a 重试 that loads it again.
+    await page.evaluate(() => { window.__smoke.traces.stepFails = true })
+    await first.locator('.trace-steps-toggle').click()
+    const stepFailed = await page.waitForFunction(() => {
+      const error = document.querySelector('#traces-list .trace-step-error')
+      return error && (error.textContent || '').includes('烟雾测试：步骤读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!stepFailed) return fail('a failed step read was not shown in its row')
+    if (!(await first.locator('.trace-retry').isVisible())) return fail('a failed step read offered no retry')
+    await page.evaluate(() => { window.__smoke.traces.stepFails = false })
+    await first.locator('.trace-retry').click()
+    await page.waitForFunction(() => document.querySelectorAll('#traces-list .trace-row:nth-child(1) .trace-step').length === 2, null, { timeout: 5000 })
+    // Closing the dialog works and sends no writes.
+    await page.click('#traces-close')
+    await page.waitForFunction(() => !document.querySelector('#traces-dialog')?.open, null, { timeout: 5000 })
+    const writes = (await page.evaluate(() => window.__smoke.requests().map(([name]) => name))).filter(name => !/^alma\.(thread\.traces|trace\.steps|catalog|history|status|models|thread\.context|thread\.activity|loops|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: both turns draw newest first, 步骤 expands and collapses without a second read, a failed list read retries and a failed step read retries in its row`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -4759,6 +4888,7 @@ try {
   await checkHerdr()
   await checkTrash()
   await checkLoops()
+  await checkTraces()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

@@ -5219,6 +5219,160 @@ test('alma.loops maps Alma\'s running loops, drops unusable rows, caps at 50 and
   assert.equal(await down.worker.request('alma.loops', {}).catch((error: Error) => error.message), 'loop store is unavailable')
 })
 
+test('alma.thread.traces reads Alma\'s own turns newest first, bounds every field and keeps the newest 50', async () => {
+  const rows = [
+    {
+      id: 'op_old', messageId: 'm-old', model: 'p:m1', status: 'completed',
+      turnEndReasonNormalized: 'stop', turnEndReason: 'end_turn', stepCount: 2, durationMs: 1500,
+      inputTokens: 1000, outputTokens: 200, cachedInputTokens: 300, totalTokens: 1200, contextTokens: 5000,
+      startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T00:00:01.500Z', internal: 'SECRET-TRACE'
+    },
+    // A row without an id, and one without a message id: neither can be loaded further, so both go.
+    { messageId: 'm-no-id', model: 'p:m1', status: 'completed', stepCount: 1, durationMs: 10 },
+    { id: 'op-no-message', model: 'p:m1', status: 'completed', stepCount: 1, durationMs: 10 },
+    {
+      id: 'op_new', messageId: 'm-new', model: `  ${'x'.repeat(200)}\t`, status: ` ${'s'.repeat(60)}\t`,
+      turnEndReason: ` ${'r'.repeat(100)}\n `, stepCount: -4, durationMs: -1,
+      inputTokens: '42', outputTokens: null, cachedInputTokens: 0, totalTokens: 'not a number', contextTokens: 7,
+      errorName: 'boom', errorMessage: ` ${'e'.repeat(500)}\n `, startedAt: null, endedAt: null
+    }
+  ]
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\/threads\/t1\/traces$/, () => ok({ traces: rows })]])
+  const { traces } = await entry.worker.request('alma.thread.traces', { threadId: 't1' }) as { traces: any[] }
+  // One GET on Alma's route with the default limit written out.
+  assert.deepEqual(entry.calls.filter(call => call.path.includes('/traces')).map(call => `${call.method} ${call.path}`), ['GET /api/threads/t1/traces?limit=50'])
+  // Alma's oldest-first order is reversed: the newest usable turn is first and the unusable rows are gone.
+  assert.deepEqual(traces.map(trace => trace.id), ['op_new', 'op_old'])
+  assert.deepEqual(traces[1], {
+    id: 'op_old',
+    messageId: 'm-old',
+    model: 'p:m1',
+    status: 'completed',
+    endReason: 'stop',
+    steps: 2,
+    durationMs: 1500,
+    inputTokens: 1000,
+    outputTokens: 200,
+    cachedTokens: 300,
+    totalTokens: 1200,
+    contextTokens: 5000,
+    error: '',
+    startedAt: Date.parse('2026-01-01T00:00:00.000Z'),
+    endedAt: Date.parse('2026-01-01T00:00:01.500Z')
+  })
+  // Long strings are flattened and bounded: model 120, status 40, end reason 80, error 400.
+  assert.equal(traces[0].model.length, 120)
+  assert.ok(!traces[0].model.includes('\t'))
+  assert.equal(traces[0].status.length, 40)
+  assert.equal(traces[0].endReason.length, 80)
+  assert.equal(traces[0].error.length, 400)
+  assert.ok(!traces[0].error.includes('\n'))
+  // Negative counters clamp to zero, numeric strings are read, and a non-numeric one is zero.
+  assert.equal(traces[0].steps, 0)
+  assert.equal(traces[0].durationMs, 0)
+  assert.equal(traces[0].inputTokens, 42)
+  assert.equal(traces[0].outputTokens, 0)
+  assert.equal(traces[0].cachedTokens, 0)
+  assert.equal(traces[0].totalTokens, 0)
+  assert.equal(traces[0].contextTokens, 7)
+  assert.deepEqual([traces[0].startedAt, traces[0].endedAt], [null, null])
+  // No field Alma sent beyond the mapped ones reaches the panel.
+  assert.ok(!JSON.stringify(traces).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+
+  // The request limit is clamped to Alma's own bound, a bad one falls back to the default, and a
+  // numeric value below the floor is clamped to 1 rather than dropped.
+  await entry.worker.request('alma.thread.traces', { threadId: 't1', limit: 9999 })
+  assert.equal(entry.calls.at(-1)?.path, '/api/threads/t1/traces?limit=200')
+  await entry.worker.request('alma.thread.traces', { threadId: 't1', limit: NaN })
+  assert.equal(entry.calls.at(-1)?.path, '/api/threads/t1/traces?limit=50')
+  await entry.worker.request('alma.thread.traces', { threadId: 't1', limit: 0 })
+  assert.equal(entry.calls.at(-1)?.path, '/api/threads/t1/traces?limit=1')
+
+  // 60 usable rows: the newest 50 are kept, still reversed for the panel.
+  const many = Array.from({ length: 60 }, (_, index) => ({
+    id: `op_${index}`, messageId: `m_${index}`, model: 'p:m1', status: 'completed',
+    stepCount: index, durationMs: index, totalTokens: index
+  }))
+  const capped = await mount([...catalogRoutes(), [/^GET \/api\/threads\/t2\/traces$/, () => ok({ traces: many })]])
+  const kept = (await capped.worker.request('alma.thread.traces', { threadId: 't2' }) as { traces: any[] }).traces
+  assert.equal(kept.length, 50)
+  assert.equal(kept[0].id, 'op_59')
+  assert.equal(kept.at(-1)?.id, 'op_10')
+
+  // A gone thread is named in Chinese; a 500 keeps Alma's own message.
+  const gone = await mount([...catalogRoutes(), [/^GET \/api\/threads\/gone\/traces$/, () => ok({ error: 'Thread not found' }, 404)]])
+  assert.equal(await gone.worker.request('alma.thread.traces', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  const down = await mount([...catalogRoutes(), [/^GET \/api\/threads\/down\/traces$/, () => ({ status: 500, body: { error: 'trace store is unavailable' } })]])
+  assert.equal(await down.worker.request('alma.thread.traces', { threadId: 'down' }).catch((error: Error) => error.message), 'trace store is unavailable')
+  // An empty thread id is refused before any request.
+  const before = entry.calls.length
+  assert.equal(
+    await entry.worker.request('alma.thread.traces', bad<{ threadId: string }>({ threadId: '  ' })).catch((error: Error) => error.message),
+    '会话 ID 不能为空'
+  )
+  assert.equal(entry.calls.length, before)
+})
+
+test('alma.trace.steps maps a turn\'s steps, trims and caps tools, and treats a missing list as empty', async () => {
+  const steps = Array.from({ length: 62 }, (_, index) => ({
+    seq: index + 1,
+    stepNumber: index + 1,
+    stepType: index === 0 ? 'tool' : 'text',
+    finishReason: index === 0 ? 'tool_calls' : 'stop',
+    inputTokens: 100 + index,
+    outputTokens: 10,
+    cachedInputTokens: 5,
+    reasoningTokens: 1,
+    totalTokens: 110 + index,
+    toolCallCount: index === 0 ? 2 : 0,
+    toolNames: index === 0
+      ? [' Bash ', '', 'Read', 42, ` ${'x'.repeat(120)}\t`, ...Array.from({ length: 25 }, () => 'Extra')]
+      : null,
+    textPreview: index === 0 ? ` ${'p'.repeat(400)}\n ` : '',
+    durationMs: 250,
+    internal: 'SECRET-STEP'
+  }))
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\/messages\/op_1\/trace$/, () => ok({ op: { id: 'op_1' }, steps })]])
+  const { steps: mapped } = await entry.worker.request('alma.trace.steps', { traceId: 'op_1' }) as { steps: any[] }
+  assert.deepEqual(entry.calls.filter(call => call.path.includes('/trace')).map(call => `${call.method} ${call.path}`), ['GET /api/messages/op_1/trace'])
+  // The 62 steps are capped at 60; the first one carries the tool detail.
+  assert.equal(mapped.length, 60)
+  assert.deepEqual(mapped[0], {
+    seq: 1,
+    type: 'tool',
+    finishReason: 'tool_calls',
+    durationMs: 250,
+    inputTokens: 100,
+    outputTokens: 10,
+    cachedTokens: 5,
+    totalTokens: 110,
+    toolCalls: 2,
+    // Non-strings are dropped, blanks are dropped, and the list is capped at 20 trimmed names.
+    tools: ['Bash', 'Read', 'x'.repeat(80), ...Array.from({ length: 17 }, () => 'Extra')],
+    preview: 'p'.repeat(200)
+  })
+  assert.equal(mapped[0].tools.length, 20)
+  assert.ok(!JSON.stringify(mapped).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+
+  // A 200 without a `steps` key is an empty list, not an error.
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/messages\/m-empty\/trace$/, () => ok({})]])
+  assert.deepEqual(await empty.worker.request('alma.trace.steps', { traceId: 'm-empty' }), { steps: [] })
+
+  // A missing trace is Alma's 404, named in Chinese.
+  const gone = await mount([...catalogRoutes(), [/^GET \/api\/messages\/m-gone\/trace$/, () => ok({ error: 'No trace for message' }, 404)]])
+  assert.equal(await gone.worker.request('alma.trace.steps', { traceId: 'm-gone' }).catch((error: Error) => error.message), '这条消息没有追踪记录')
+
+  // An empty trace id is refused before any request.
+  const before = entry.calls.length
+  assert.equal(
+    await entry.worker.request('alma.trace.steps', bad<{ traceId: string }>({ traceId: ' ' })).catch((error: Error) => error.message),
+    '追踪 ID 不能为空'
+  )
+  assert.equal(entry.calls.length, before)
+})
+
 test('alma.thread.compact posts once and maps both a compaction and nothing to compact', async () => {
   const entry = await mount([
     ...catalogRoutes(),

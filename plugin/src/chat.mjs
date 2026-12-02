@@ -15,6 +15,7 @@ const promptsDialog = $('prompts-dialog')
 const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
+const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const agentTaskDialog = $('agent-task-dialog')
 const orchestrationDialog = $('orchestration-dialog')
@@ -72,6 +73,10 @@ const state = {
   // cached. `stopId` is the row whose stop is armed by a first click, and `busyId` the row a stop is
   // writing, so a second click cannot send a duplicate request.
   loopsDialog: { loops: [], loading: false, error: '', notice: '', busyId: '', stopId: '' },
+  // Alma's own per-turn traces for the selected chat, newest first. Read on every open and on every
+  // refresh, never cached across threads. `steps` keeps the fetched steps of one turn by trace id so a
+  // second 步骤 click only toggles what is already there; `open` says whether they are drawn.
+  traces: { threadId: '', title: '', traces: [], loading: false, error: '', steps: {} },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
   herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
   // One Alma subagent task: its detail, the resume that waits for a second click (`confirm`), the
@@ -2274,6 +2279,182 @@ function closeLoopsDialog() {
   state.loopsDialog.stopId = ''
   loopsDialog.close()
   $('open-loops').focus()
+}
+
+// Alma's own per-turn traces of one chat: one row per turn of its model loop, newest first, with the
+// steps of a turn loaded on demand. Every number is Alma's; the panel only formats it.
+const traceStatus = status => status === 'running' ? '运行中' : status === 'completed' ? '已完成' : status === 'failed' ? '失败' : status
+const traceDuration = ms => {
+  if (!(ms > 0)) return '0.0 秒'
+  if (ms >= 60000) {
+    const totalSeconds = Math.round(ms / 1000)
+    return `${Math.floor(totalSeconds / 60)} 分 ${totalSeconds % 60} 秒`
+  }
+  return `${(ms / 1000).toFixed(1)} 秒`
+}
+// A token count with a `k` suffix at 1000+, keeping one decimal only when it says something.
+const traceTokens = value => {
+  if (!(value >= 1000)) return String(value)
+  const thousands = (value / 1000).toFixed(1)
+  return `${thousands.endsWith('.0') ? thousands.slice(0, -2) : thousands}k`
+}
+
+function traceStepLine(step) {
+  const row = make('div', '', 'trace-step')
+  row.append(make('div', `#${step.seq} · ${step.type || '步骤'} · ${traceDuration(step.durationMs)} · 输入 ${traceTokens(step.inputTokens)} / 输出 ${traceTokens(step.outputTokens)}`, 'trace-step-head'))
+  if (step.tools.length) row.append(make('div', `工具：${step.tools.join(', ')}`, 'trace-step-meta'))
+  if (step.preview) row.append(make('div', step.preview, 'trace-step-meta'))
+  return row
+}
+
+// The steps beneath one turn, drawn only while its own 步骤 toggle is open. A failed read stays in
+// that row with its own 重试, so the other turns are unaffected.
+function traceStepsBlock(trace) {
+  const entry = state.traces.steps[trace.id]
+  if (!entry?.open) return null
+  const box = make('div', '', 'trace-steps')
+  if (entry.loading) {
+    box.append(make('div', '读取中…', 'nav-empty'))
+    return box
+  }
+  if (entry.error) {
+    const line = make('div', '', 'trace-step-error')
+    line.append(make('span', `步骤读取失败：${entry.error}`), button('重试', 'trace-retry', () => void loadTraceSteps(trace)))
+    box.append(line)
+    return box
+  }
+  if (!entry.list.length) {
+    box.append(make('div', '这一轮没有步骤记录', 'nav-empty'))
+    return box
+  }
+  box.append(...entry.list.map(traceStepLine))
+  return box
+}
+
+function traceRow(trace, index) {
+  const entry = state.traces.steps[trace.id]
+  const row = make('article', '', 'trace-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.traceId = trace.id
+  const head = make('div', [
+    `#${index + 1}`,
+    trace.model || '未知模型',
+    traceStatus(trace.status),
+    `${trace.steps} 步`,
+    traceDuration(trace.durationMs),
+    `${traceTokens(trace.totalTokens)} tokens`
+  ].join(' · '), 'trace-head')
+  const meta = make('div', '', 'trace-meta')
+  meta.append(make('span', `输入 ${traceTokens(trace.inputTokens)}（缓存 ${traceTokens(trace.cachedTokens)}）· 输出 ${traceTokens(trace.outputTokens)} · 上下文 ${traceTokens(trace.contextTokens)}`))
+  if (trace.endReason) meta.append(make('span', ` · ${trace.endReason}`))
+  if (trace.error) meta.append(make('span', ` · 错误：${trace.error}`, 'trace-error'))
+  const toggle = button('步骤', 'trace-steps-toggle', () => void toggleTraceSteps(trace))
+  toggle.setAttribute('aria-expanded', String(!!entry?.open))
+  const actions = make('div', '', 'trace-actions')
+  actions.append(toggle)
+  row.append(head, meta, actions)
+  const steps = traceStepsBlock(trace)
+  if (steps) row.append(steps)
+  return row
+}
+
+function renderTraces() {
+  const dialogState = state.traces
+  $('traces-title').textContent = dialogState.title || $('title').textContent || ''
+  const error = $('traces-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'traces-retry', () => void refreshTraces()))
+  }
+  const list = $('traces-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '读取中…', 'nav-empty'))
+    return
+  }
+  if (!dialogState.traces.length) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', '还没有可用的追踪', 'nav-empty')]))
+    return
+  }
+  list.replaceChildren(...dialogState.traces.map((trace, index) => traceRow(trace, index)))
+}
+
+function toggleTraceSteps(trace) {
+  const entry = state.traces.steps[trace.id]
+  // A second click on an open row only collapses it: the fetched steps stay on the row's state.
+  if (entry?.open) {
+    entry.open = false
+    renderTraces()
+    return
+  }
+  void loadTraceSteps(trace)
+}
+
+async function loadTraceSteps(trace) {
+  const dialogState = state.traces
+  const previous = dialogState.steps[trace.id]
+  if (previous?.loading) return
+  dialogState.steps[trace.id] = { loading: true, error: '', list: previous?.list || [], open: true }
+  renderTraces()
+  try {
+    const result = await call('alma.trace.steps', { traceId: trace.id })
+    if (!Array.isArray(result?.steps)) throw new Error('Alma 返回的步骤无法读取')
+    dialogState.steps[trace.id] = { loading: false, error: '', list: result.steps, open: true }
+  } catch (error) {
+    dialogState.steps[trace.id] = { loading: false, error: errorText(error), list: [], open: true }
+  }
+  if (!tracesDialog.open) return
+  renderTraces()
+}
+
+async function refreshTraces() {
+  const dialogState = state.traces
+  if (!dialogState.threadId) return
+  dialogState.loading = true
+  dialogState.error = ''
+  dialogState.steps = {}
+  renderTraces()
+  try {
+    const result = await call('alma.thread.traces', { threadId: dialogState.threadId, limit: 50 })
+    if (!Array.isArray(result?.traces)) throw new Error('Alma 返回的追踪列表无法读取')
+    dialogState.traces = result.traces
+  } catch (error) {
+    dialogState.traces = []
+    dialogState.error = errorText(error)
+  }
+  dialogState.loading = false
+  if (!tracesDialog.open) return
+  renderTraces()
+}
+
+function openTraces() {
+  toggleThreadMenu(false)
+  const thread = selectedThread()
+  if (!thread) return
+  const dialogState = state.traces
+  dialogState.threadId = thread.id
+  dialogState.title = thread.title || $('title').textContent || ''
+  dialogState.traces = []
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.steps = {}
+  renderTraces()
+  if (!tracesDialog.open) tracesDialog.showModal()
+  $('traces-close').focus()
+  void refreshTraces()
+}
+
+function closeTraces() {
+  const dialogState = state.traces
+  dialogState.threadId = ''
+  dialogState.title = ''
+  dialogState.traces = []
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.steps = {}
+  tracesDialog.close()
+  // The menu that opened the dialog is closed by then; when it is still on screen, return focus to it.
+  if (!$('thread-menu').hidden) $('open-traces').focus()
 }
 
 // The usage dialog: Alma's own totals, as its usage screen shows them. The panel only reads, so every
@@ -7663,6 +7844,18 @@ skillsDialog.addEventListener('cancel', event => {
 })
 $('open-memories').onclick = openMemoriesDialog
 $('delete-thread').onclick = () => void requestDeleteThread()
+$('open-traces').onclick = openTraces
+$('traces-close').onclick = closeTraces
+$('traces-refresh').onclick = () => void refreshTraces()
+tracesDialog.addEventListener('cancel', () => {
+  state.traces.threadId = ''
+  state.traces.title = ''
+  state.traces.traces = []
+  state.traces.loading = false
+  state.traces.error = ''
+  state.traces.steps = {}
+})
+tracesDialog.addEventListener('close', () => { if (!$('thread-menu').hidden) $('open-traces').focus() })
 $('open-trash').onclick = openTrashDialog
 $('close-trash').onclick = closeTrashDialog
 $('trash-refresh').onclick = () => void loadTrash()
@@ -7994,7 +8187,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

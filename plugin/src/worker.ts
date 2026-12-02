@@ -16,6 +16,7 @@ import type {
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
+  AlmaThreadTrace, AlmaTraceStep,
   AlmaLoop,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -663,6 +664,108 @@ async function getThreadActivity(base: string, id: string): Promise<AlmaThreadAc
       missions: missions.length > activityLimits.missions
     }
   }
+}
+
+// Alma records one "agent operation" per turn of its model loop and returns them oldest first. The
+// panel draws newest first, so the worker keeps the newest usable rows and reverses them. A row
+// without an id or a message id cannot be loaded further and is dropped.
+const traceLimit = 50
+const traceRequestMax = 200
+const traceErrorMax = 400
+const traceEndReasonMax = 80
+
+function traceRequestLimit(value: unknown): number {
+  // An absent limit is the default; anything numeric is rounded and clamped the way Alma clamps it.
+  if (value === undefined || value === null) return traceLimit
+  const number = Number(value)
+  if (!Number.isFinite(number)) return traceLimit
+  return Math.min(traceRequestMax, Math.max(1, Math.round(number)))
+}
+
+function mapThreadTrace(row: any): AlmaThreadTrace | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const id = activityText(row.id, 120)
+  const messageId = activityText(row.messageId, 200)
+  if (!id || !messageId) return null
+  return {
+    id,
+    messageId,
+    model: activityText(row.model, 120),
+    status: activityText(row.status, activityStatusMax),
+    endReason: activityText(row.turnEndReasonNormalized || row.turnEndReason, traceEndReasonMax),
+    steps: activityCount(row.stepCount),
+    durationMs: activityCount(row.durationMs),
+    inputTokens: activityCount(row.inputTokens),
+    outputTokens: activityCount(row.outputTokens),
+    cachedTokens: activityCount(row.cachedInputTokens),
+    totalTokens: activityCount(row.totalTokens),
+    contextTokens: activityCount(row.contextTokens),
+    error: activityText(row.errorMessage || row.errorName, traceErrorMax),
+    startedAt: stamp(row.startedAt),
+    endedAt: stamp(row.endedAt)
+  }
+}
+
+async function getThreadTraces(base: string, id: string, limit: unknown): Promise<{ traces: AlmaThreadTrace[] }> {
+  const reply = await api<any>(base, `${threadPath(id)}/traces?limit=${traceRequestLimit(limit)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('会话不存在或已被删除') : error
+  })
+  const rows: any[] = Array.isArray(reply?.traces) ? reply.traces : []
+  const mapped = rows
+    .map((row: any) => mapThreadTrace(row))
+    .filter((row: AlmaThreadTrace | null): row is AlmaThreadTrace => row !== null)
+  // Alma is oldest first: keep the newest 50 usable rows, then hand the panel newest first.
+  return { traces: mapped.slice(-traceLimit).reverse() }
+}
+
+const traceStepLimit = 60
+const traceStepToolLimit = 20
+const traceStepToolMax = 80
+const traceStepPreviewMax = 200
+const traceStepTypeMax = 40
+
+// Tool names are labels, not payloads: each is one trimmed line, at most 20 of them. Anything else
+// Alma put in `toolNames` is ignored.
+function traceTools(value: unknown): string[] {
+  const rows = Array.isArray(value) ? value : []
+  const tools: string[] = []
+  for (const row of rows) {
+    const name = activityText(row, traceStepToolMax)
+    if (!name) continue
+    tools.push(name)
+    if (tools.length === traceStepToolLimit) break
+  }
+  return tools
+}
+
+function mapTraceStep(row: any): AlmaTraceStep | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  return {
+    seq: activityCount(row.seq),
+    type: activityText(row.stepType, traceStepTypeMax),
+    finishReason: activityText(row.finishReason, traceEndReasonMax),
+    durationMs: activityCount(row.durationMs),
+    inputTokens: activityCount(row.inputTokens),
+    outputTokens: activityCount(row.outputTokens),
+    cachedTokens: activityCount(row.cachedInputTokens),
+    totalTokens: activityCount(row.totalTokens),
+    toolCalls: activityCount(row.toolCallCount),
+    tools: traceTools(row.toolNames),
+    preview: activityText(row.textPreview, traceStepPreviewMax)
+  }
+}
+
+async function getTraceSteps(base: string, id: string): Promise<{ steps: AlmaTraceStep[] }> {
+  const reply = await api<any>(base, `/api/messages/${encodeURIComponent(id)}/trace`).catch((error: unknown) => {
+    throw missing(error) ? new Error('这条消息没有追踪记录') : error
+  })
+  // A 200 reply without a `steps` key is a trace with nothing recorded, not an unreadable answer.
+  const rows: any[] = Array.isArray(reply?.steps) ? reply.steps : []
+  const steps = rows
+    .map((row: any) => mapTraceStep(row))
+    .filter((row: AlmaTraceStep | null): row is AlmaTraceStep => row !== null)
+    .slice(0, traceStepLimit)
+  return { steps }
 }
 
 // The goal and loop routes answer in English. A 404 means the conversation is gone; a 400 carries
@@ -4576,6 +4679,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ID ')
     return getThreadActivity(base, id)
+  })
+  // Read-only traces: Alma's own per-turn records for a thread, and the steps inside one turn. Both
+  // are GETs; nothing here writes, and a turn with no step detail is an empty list.
+  orca.panels.handle('alma.thread.traces', async ({ threadId, limit }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return getThreadTraces(base, id, limit)
+  })
+  orca.panels.handle('alma.trace.steps', async ({ traceId }) => {
+    const base = await baseUrl(orca)
+    const id = required(traceId, '追踪 ID ')
+    return getTraceSteps(base, id)
   })
   // The three writes the popover offers on a goal or a loop. Each needs an existing goal or loop;
   // nothing here creates one, and each returns what Alma answered so the panel can confirm it.
