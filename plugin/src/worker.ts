@@ -9,6 +9,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
+  AlmaHerdrKeys, AlmaHerdrRun,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
@@ -1434,6 +1435,81 @@ async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrSc
   }
   if (!result?.result || typeof result.result !== 'object') throw new Error('Alma 返回的终端屏幕无法读取')
   return { paneId: pane, text: text(result.result.read?.text).slice(0, 20000) }
+}
+
+// The only keys this plugin may type into a terminal, in herdr's own lowercase names. The UI offers
+// the navigation, editing and interrupt keys a person needs; nothing else can reach a pane.
+const herdrKeyNames = new Set(['enter', 'esc', 'tab', 'up', 'down', 'left', 'right', 'space', 'backspace', 'ctrl+c'])
+
+// Every herdr RPC answer is `{result}`, or `{error:{code,message}}` with HTTP 200. Sending keys and
+// typing text answer `{result:{ok:true}}`; a body without it is not a success, even at HTTP 200.
+async function herdrRpc(
+  base: string,
+  method: string,
+  params: Record<string, unknown>,
+  offline: string,
+  refused: string,
+  unreadable: string
+): Promise<any> {
+  const result = await api<any>(base, '/api/herdr/rpc', 'POST', json({ method, params })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error(offline)
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    const code = text(result.error.code).trim()
+    const message = text(result.error.message).trim()
+    if (code === 'pane_not_found') throw new Error('终端会话不存在，请刷新后重试')
+    if (code === 'bad_request') throw new Error(message || 'Alma 认为这个请求无效')
+    throw new Error(message || refused)
+  }
+  if (result?.result?.ok !== true) throw new Error(unreadable)
+  return result.result
+}
+
+// Type a fixed key (or up to four) into a pane. This reaches the real terminal, so the worker takes
+// only the allow-listed names and never retries: a key that was refused is not replayed.
+async function sendHerdrKeys(base: string, input: { paneId?: unknown; keys?: unknown }): Promise<AlmaHerdrKeys> {
+  const pane = required(input?.paneId, '终端会话 ID ').trim()
+  const raw = Array.isArray(input?.keys) ? input.keys : null
+  if (!raw || !raw.length) throw new Error('先选择要发送的按键')
+  if (raw.length > 4) throw new Error('一次最多发送 4 个按键')
+  const keys: string[] = []
+  for (const value of raw) {
+    const key = typeof value === 'string' ? value.trim().toLowerCase() : ''
+    if (!herdrKeyNames.has(key)) throw new Error(`不支持的按键：${typeof value === 'string' && value.trim() ? value.trim() : '（空）'}`)
+    keys.push(key)
+  }
+  await herdrRpc(
+    base, 'pane.send_keys', { pane_id: pane, keys },
+    'Herdr 离线，无法发送按键', 'Alma 无法发送按键', 'Alma 返回的按键结果无法读取'
+  )
+  return { paneId: pane, keys }
+}
+
+// Run one short command in a bare shell: type the text, pause, then press Enter (the same pause
+// Alma's own answer route uses). The roster read is the proof: only a pane with no agent may run,
+// and a chat with an agent is sent work through the task composer instead.
+async function runHerdrCommand(base: string, input: { paneId?: unknown; text?: unknown }): Promise<AlmaHerdrRun> {
+  const pane = required(input?.paneId, '终端会话 ID ').trim()
+  const command = required(input?.text, '命令 ').trim()
+  if (command.length > 2000) throw new Error('命令太长了')
+  const roster = await getHerdrWorkspaces(base).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法确认这个终端会话')
+    throw error
+  })
+  const chat = roster.workspaces.map(workspace => workspace.chats).flat().find(item => item.paneId === pane)
+  if (!chat) throw new Error('终端会话不存在，请刷新后重试')
+  if (chat.agent) throw new Error('这个终端正在运行 agent，不能用「运行命令」；请用「发送任务」')
+  await herdrRpc(
+    base, 'pane.send_text', { pane_id: pane, text: command },
+    'Herdr 离线，无法在这台终端运行命令', 'Alma 无法在这个终端输入命令', 'Alma 返回的命令结果无法读取'
+  )
+  await new Promise(resolve => setTimeout(resolve, 150))
+  await herdrRpc(
+    base, 'pane.send_keys', { pane_id: pane, keys: ['enter'] },
+    'Herdr 离线，无法在这台终端运行命令', 'Alma 无法在这个终端按下 Enter', 'Alma 返回的命令结果无法读取'
+  )
+  return { paneId: pane, text: command }
 }
 
 // Alma stores a memory's extra fields as one bag; the panel draws only the source, durability and
@@ -3016,6 +3092,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.read', async ({ paneId }) => {
     const base = await baseUrl(orca)
     return readHerdrPane(base, paneId)
+  })
+  orca.panels.handle('alma.herdr.keys', async input => {
+    const base = await baseUrl(orca)
+    return sendHerdrKeys(base, input)
+  })
+  orca.panels.handle('alma.herdr.run', async input => {
+    const base = await baseUrl(orca)
+    return runHerdrCommand(base, input)
   })
   orca.panels.handle('alma.herdr.send', async input => {
     const base = await baseUrl(orca)

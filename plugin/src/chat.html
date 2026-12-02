@@ -439,7 +439,22 @@
     </header>
     <div id="herdr-screen-error" class="dialog-error" role="alert" hidden></div>
     <pre id="herdr-screen-text" class="herdr-screen" aria-live="polite"></pre>
-    <p id="herdr-screen-hint" class="project-hint">只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。</p>
+    <p id="herdr-screen-hint" class="project-hint">显示这个终端当前可见的屏幕；按键会真实输入到终端，裸 shell 还可以运行命令。</p>
+    <div id="herdr-keys" class="herdr-keys" role="group" aria-label="发送按键">
+      <span class="herdr-keys-label">发送按键（同一按钮点两次才发送）</span>
+      <div class="herdr-keys-row">
+        <button type="button" data-key="enter">Enter</button>
+        <button type="button" data-key="esc">Esc</button>
+        <button type="button" data-key="tab">Tab</button>
+        <button type="button" data-key="up" aria-label="向上">↑</button>
+        <button type="button" data-key="down" aria-label="向下">↓</button>
+        <button type="button" data-key="left" aria-label="向左">←</button>
+        <button type="button" data-key="right" aria-label="向右">→</button>
+        <button type="button" data-key="ctrl+c">Ctrl-C</button>
+      </div>
+      <div id="herdr-keys-error" class="dialog-error" role="alert" hidden></div>
+      <p class="project-hint">按键会真实输入到这个终端，没有撤销；第一次点击只确认，再点一次才会发送。</p>
+    </div>
     <form id="herdr-send-form" class="herdr-form herdr-send-form" hidden>
       <textarea id="herdr-send-text" rows="2" maxlength="20000" placeholder="交给这个会话的下一步任务" aria-label="任务内容"></textarea>
       <div id="herdr-send-error" class="dialog-error" role="alert" hidden></div>
@@ -447,6 +462,14 @@
         <button type="submit" id="herdr-send">发送</button>
       </div>
       <p class="project-hint">只有空闲或完成的会话能接手；发送会消耗该 agent 自己的额度。</p>
+    </form>
+    <form id="herdr-run-form" class="herdr-form herdr-run-form" hidden>
+      <input id="herdr-run-text" type="text" maxlength="2000" placeholder="在这个裸 shell 里运行的命令" aria-label="命令" autocomplete="off">
+      <div id="herdr-run-error" class="dialog-error" role="alert" hidden></div>
+      <div class="herdr-form-actions">
+        <button type="submit" id="herdr-run">运行命令</button>
+      </div>
+      <p class="project-hint">这会在当前终端真实执行一条命令（输入后自动按 Enter），无法撤销；只有没有 agent 的裸 shell 可以运行。</p>
     </form>
     <form id="herdr-answer-form" class="herdr-form herdr-answer-form" hidden>
       <div class="herdr-form-row">

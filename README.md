@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.32.1 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.33.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -48,7 +48,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
-| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a composer to hand that chat its next task, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
@@ -675,8 +675,29 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
 - **查看** on a chat opens its visible screen read-only. The dialog reads
   `POST /api/herdr/rpc` with `{method:'pane.read', params:{pane_id, source:'visible'}}`
   (`alma.herdr.read`), strips terminal escapes and carriage returns, and shows the text
-  monospaced with its own scroll; **↻** reads it again. Nothing is typed into the pane and the
+  monospaced with its own scroll; **↻** reads it again. Opening the dialog types nothing; the
   screen is never edited or sent back. An empty screen says `这个终端没有可显示的屏幕内容`.
+- **按键**: the screen dialog also has a row of keys — `Enter`, `Esc`, `Tab`, `↑`, `↓`, `←`,
+  `→`, `Ctrl-C` — for operating the chat without typing a task. Each button sends only that one
+  key. The first click arms it (`确认 Enter` and the button turns red, reset after five seconds);
+  the second click posts `POST /api/herdr/rpc` with
+  `{method:'pane.send_keys', params:{pane_id, keys:[…]}}` (`alma.herdr.keys`). The worker
+  accepts only the fixed names `enter`, `esc`, `tab`, `up`, `down`, `left`, `right`, `space`,
+  `backspace` and `ctrl+c` (trimmed and lowercased), at most four per request, and sends
+  nothing but `pane.send_keys`. These keys reach the real terminal: Ctrl-C interrupts whatever
+  the agent is doing, an arrow changes a choice, and nothing undoes it. A send therefore asks
+  twice, shows a brief `已向「…」发送 …`, re-reads the screen, and is never retried on failure.
+- **运行命令**: a bare shell — a pane whose roster entry has no agent — also gets a command box.
+  It types the line with `POST /api/herdr/rpc` `{method:'pane.send_text', params:{pane_id,
+  text}}` and presses Enter 150 ms later with
+  `{method:'pane.send_keys', params:{pane_id, keys:['enter']}}` (`alma.herdr.run`), the same
+  pause Alma's own CLI uses. Before anything is sent, the worker re-reads
+  `GET /api/herdr/workspaces` and refuses unless that pane is there with no agent:
+  `这个终端正在运行 agent，不能用「运行命令」；请用「发送任务」`. A missing pane reads
+  `终端会话不存在，请刷新后重试`; the command must be non-empty (`先写下要运行的命令`) and at
+  most 2000 characters (`命令太长了`) and is trimmed. When typing the text fails, Enter is not
+  pressed. The form states that the line runs in this terminal and cannot be undone, and
+  **运行命令** is armed by a first click (`确认运行`) and run by the second.
 - **继续会话**: the same dialog gives a chat that has an agent a composer — type its next task
   and **发送**. That posts `POST /api/herdr/task` with `{pane, text}` (`alma.herdr.send`), trims
   the task (20000 characters at most), refuses an empty one, and after success clears the box,
@@ -726,16 +747,26 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   doing, and when Alma opened the workspace for that chat and no other chat is left, the
   workspace closes with it — the confirmation says which happened. Either way the chat leaves the
   roster behind the dialog.
-- **Nothing else writes**: there is no run, keys or workspace button, and the worker builds no
-  other mutating herdr route. Reading a screen is read-only.
+- **Nothing else writes**: there is no workspace button, no arbitrary RPC passthrough and no
+  agent launch beyond **新建会话**. The worker builds no other herdr route. Reading a screen is
+  read-only; keys and 运行命令 are the only controls that type into a pane, and both ask twice.
+  Everything here is a local, manual action by the person using the plugin: nothing is
+  scheduled, auto-clicked or replayed, and no key or command is ever sent from a test or smoke
+  run.
 - A workspace without an id is dropped and one without a label names itself after its folder; a
   chat without a pane id is dropped, its name falls back to what the agent calls itself and then
   to the pane id, and a missing status reads `unknown`. A list that is not an array is
   `Alma 返回的终端工作区无法读取`; a 502 on launch reads `Herdr 离线，无法启动终端会话`, a 502
   on a screen read reads `Herdr 离线，无法读取终端屏幕`, a 502 on continuing a chat reads
   `Herdr 离线，无法把任务交给这个会话`, and a 502 on answering reads
-  `Herdr 离线，无法回答这个会话`; a 502 on closing reads `Herdr 离线，无法关闭这个会话`, and a
-  502 on following reads `Herdr 离线，无法跟随这个会话`.
+  `Herdr 离线，无法回答这个会话`; a 502 on closing reads `Herdr 离线，无法关闭这个会话`, a
+  502 on following reads `Herdr 离线，无法跟随这个会话`, a 502 on a key reads
+  `Herdr 离线，无法发送按键`, and a 502 while proving a bare shell or running a command reads
+  `Herdr 离线，无法确认这个终端会话` / `Herdr 离线，无法在这台终端运行命令`. For keys and
+  运行命令, `pane_not_found` reads `终端会话不存在，请刷新后重试`, `bad_request` shows Alma's
+  message (or `Alma 认为这个请求无效`), and a result without `ok:true` reads
+  `Alma 返回的按键结果无法读取` / `Alma 返回的命令结果无法读取`; a failed answer is never
+  treated as success.
 
 ### Memories (记忆)
 
@@ -837,6 +868,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
         │       POST /api/herdr/task                                           (opens or reuses a chat)
         │       POST /api/herdr/rpc  (pane.read)                               (a chat's visible screen)
+        │       POST /api/herdr/rpc  (pane.send_keys)                          (a key into a chat's terminal)
+        │       POST /api/herdr/rpc  (pane.send_text then pane.send_keys)      (runs a line in a bare shell)
         │       POST /api/herdr/task  (pane)                                   (continues an open chat)
         │       POST /api/herdr/answer                                        (answers a choice on screen)
         │       POST /api/herdr/close                                         (ends a chat, and its solo workspace)
@@ -1009,7 +1042,59 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
-### 0.32.1 — choosing the Alma conversation that follows a herdr chat
+### 0.33.0 — typing keys and running a line from a chat's screen
+
+- A chat's screen dialog now has a key row: `Enter`, `Esc`, `Tab`, `↑`, `↓`, `←`, `→` and
+  `Ctrl-C`. It posts `POST /api/herdr/rpc` with `{method:'pane.send_keys', params:{pane_id,
+  keys:[…]}}` through the new `alma.herdr.keys`. The worker trims and lowercases each name and
+  accepts only herdr's fixed list (`enter`, `esc`, `tab`, `up`, `down`, `left`, `right`, `space`,
+  `backspace`, `ctrl+c`), at most four per request; an unknown name, an empty list or more than
+  four is refused before any request is made. Only `pane.send_keys` is ever sent.
+- Each key button asks twice: the first click arms it (`确认 Enter`, red), and a second click
+  within five seconds sends it. After a send the dialog shows a brief `已向「…」发送 …` and
+  re-reads the screen. A failed send is reported and never retried.
+- A bare shell — a pane whose roster entry has no agent — also gets a command box, through
+  `alma.herdr.run`. The worker proves on the spot from `GET /api/herdr/workspaces` that the pane
+  exists and has no agent; a pane with an agent is refused with
+  `这个终端正在运行 agent，不能用「运行命令」；请用「发送任务」` and nothing is sent. A missing
+  pane reads `终端会话不存在，请刷新后重试`; the command is trimmed, must be non-empty and at
+  most 2000 characters. It types the line with `pane.send_text`, waits 150 ms, then sends
+  `pane.send_keys` `['enter']` — the same pause Alma's own CLI uses. When typing the text fails,
+  Enter is not pressed. The form says the line runs in this terminal and cannot be undone, and
+  **运行命令** is armed by a first click (`确认运行`).
+- Keys and 运行命令 are real terminal input: they reach the agent's own process, Ctrl-C
+  interrupts it, and nothing undoes it. They are local, manual actions only — never scheduled,
+  auto-clicked or replayed — and neither a unit test nor a smoke run ever sends a key or command
+  to a real pane.
+- Errors are never treated as success: a 502 on a key reads `Herdr 离线，无法发送按键`; a 502
+  while proving a bare shell reads `Herdr 离线，无法确认这个终端会话`; a 502 on a run reads
+  `Herdr 离线，无法在这台终端运行命令`; `pane_not_found` reads
+  `终端会话不存在，请刷新后重试`; `bad_request` shows Alma's message (or
+  `Alma 认为这个请求无效`); and an answer without `result.ok:true` reads
+  `Alma 返回的按键结果无法读取` / `Alma 返回的命令结果无法读取`.
+- Verified 2026-12-02 from this tree with local sources, mock hosts and fixtures only:
+  - `orca plugin test plugin --json`: **127 tests passed**, none failed or skipped. Five are
+    new: the allow-list (mixed case and spaces normalized, all names accepted, an empty/non-array/
+    over-four/unknown/empty/non-string key refused without any request), key error mapping (502,
+    `pane_not_found`, `bad_request` with and without a message, a result without `ok:true`), a
+    bare-shell run (roster proof, exact `pane.send_text` then `pane.send_keys` `['enter']`, the
+    150 ms pause), run refusals (an agent chat, a missing pane, empty and over-long text, with no
+    request sent) and run error mapping (offline roster and RPC, an unreadable roster,
+    `pane_not_found`, `bad_request`, a failed `send_text` that never presses Enter, a failed
+    Enter that is not retried).
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin validate plugin --json` and `orca plugin check plugin --json`: valid, no errors
+    or warnings, reporting 0.33.0.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 25 startup checks passed**. The herdr check
+    sees all eight key buttons, clicks Ctrl-C once to see `确认 Ctrl-C` with no request, clicks it
+    again to send exactly `{paneId:'hc:t1', keys:['ctrl+c']}` and re-read the screen; on a bare
+    shell it sees the command box, refuses an empty command, fills `echo hi`, arms `确认运行`,
+    then sends exactly `{paneId:'hc:t3', text:'echo hi'}`; on an agent chat the command box is
+    hidden. The live browser smoke (`run.mjs`) was not run against a real Alma; its herdr step
+    now only asserts that the key row has eight buttons and that the command box is shown or
+    hidden where it belongs. It never clicks a key and never runs a command.
+
+
 
 - **跟随** and **新建会话** now carry an Alma `thread_id`, chosen explicitly by the person. The
   panel reads the eligible conversations with the new `alma.herdr.followTargets`: the personal
@@ -1975,7 +2060,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0` and `v0.32.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0` and `v0.32.1`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

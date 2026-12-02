@@ -2861,6 +2861,155 @@ test('alma.herdr.read names a missing pane, an offline herdr and Alma\'s own ref
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.keys sends only the fixed key names, four at most, and maps herdr answers', async () => {
+  let seen: any = null
+  let count = 0
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/rpc$/, body => {
+      seen = body
+      count += 1
+      return ok({ result: { ok: true } })
+    }]
+  ])
+  // The panel may pass mixed case and surrounding spaces; herdr only ever sees lowercase names.
+  assert.deepEqual(
+    await entry.worker.request('alma.herdr.keys', { paneId: '  hc:t9  ', keys: ['enter', 'Ctrl+C', ' tab '] }),
+    { paneId: 'hc:t9', keys: ['enter', 'ctrl+c', 'tab'] }
+  )
+  assert.deepEqual(seen, { method: 'pane.send_keys', params: { pane_id: 'hc:t9', keys: ['enter', 'ctrl+c', 'tab'] } })
+  assert.equal(count, 1)
+
+  // Every name on the fixed list is accepted, four at a time.
+  await entry.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['up', 'down', 'left', 'right'] })
+  assert.deepEqual(seen, { method: 'pane.send_keys', params: { pane_id: 'hc:t9', keys: ['up', 'down', 'left', 'right'] } })
+
+  const before = count
+  assert.equal(await entry.worker.request('alma.herdr.keys', bad<{ paneId: string; keys: string[] }>({ paneId: ' ', keys: ['enter'] })).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.keys', bad<{ paneId: string; keys: string[] }>({ paneId: 'hc:t9', keys: [] })).catch((error: Error) => error.message), '先选择要发送的按键')
+  assert.equal(await entry.worker.request('alma.herdr.keys', bad<{ paneId: string; keys: string[] }>({ paneId: 'hc:t9', keys: 'enter' })).catch((error: Error) => error.message), '先选择要发送的按键')
+  assert.equal(await entry.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter', 'esc', 'tab', 'up', 'down'] }).catch((error: Error) => error.message), '一次最多发送 4 个按键')
+  assert.equal(await entry.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['ctrl+z'] }).catch((error: Error) => error.message), '不支持的按键：ctrl+z')
+  assert.equal(await entry.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: [''] }).catch((error: Error) => error.message), '不支持的按键：（空）')
+  assert.equal(await entry.worker.request('alma.herdr.keys', bad<{ paneId: string; keys: string[] }>({ paneId: 'hc:t9', keys: [7] })).catch((error: Error) => error.message), '不支持的按键：（空）')
+  // A refused key never reaches herdr.
+  assert.equal(count, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.keys maps an offline herdr, pane_not_found, bad_request and a missing ok', async () => {
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), 'Herdr 离线，无法发送按键')
+
+  const gone = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'pane_not_found', message: 'no such pane' } })]])
+  assert.equal(await gone.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), '终端会话不存在，请刷新后重试')
+
+  const badRequest = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'bad_request', message: 'expected {pane_id, keys}' } })]])
+  assert.equal(await badRequest.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), 'expected {pane_id, keys}')
+  const silentBad = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'bad_request' } })]])
+  assert.equal(await silentBad.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), 'Alma 认为这个请求无效')
+
+  // HTTP 200 without `result.ok:true` is a failure, not a success.
+  const noOk = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ result: {} })]])
+  assert.equal(await noOk.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), 'Alma 返回的按键结果无法读取')
+  const empty = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({})]])
+  assert.equal(await empty.worker.request('alma.herdr.keys', { paneId: 'hc:t9', keys: ['enter'] }).catch((error: Error) => error.message), 'Alma 返回的按键结果无法读取')
+})
+
+test('alma.herdr.run proves a bare shell, types the command then presses Enter', async () => {
+  const rpc: any[] = []
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/workspaces$/, () => ok({
+      workspaces: [{
+        workspace_id: 'hc:w1', label: 'Alma-work', folder: '/tmp/alma-work',
+        chats: [
+          { pane_id: 'hc:t1', agent: '', status: 'unknown' },
+          { pane_id: 'hc:t2', agent: 'claude', status: 'idle' }
+        ]
+      }]
+    })],
+    [/^POST \/api\/herdr\/rpc$/, body => {
+      rpc.push(body)
+      return ok({ result: { ok: true } })
+    }]
+  ])
+  const started = Date.now()
+  const result = await entry.worker.request('alma.herdr.run', { paneId: '  hc:t1  ', text: '  npm test  ' })
+  assert.deepEqual(result, { paneId: 'hc:t1', text: 'npm test' })
+  // The text is typed first, then Enter after the same 150 ms pause Alma's answer route uses.
+  assert.deepEqual(rpc, [
+    { method: 'pane.send_text', params: { pane_id: 'hc:t1', text: 'npm test' } },
+    { method: 'pane.send_keys', params: { pane_id: 'hc:t1', keys: ['enter'] } }
+  ])
+  assert.ok(Date.now() - started >= 140, 'the Enter key followed the text without the pause')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.run refuses an agent chat, a missing pane and bad text without sending anything', async () => {
+  const rpc: any[] = []
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/workspaces$/, () => ok({
+      workspaces: [{ workspace_id: 'hc:w1', chats: [{ pane_id: 'hc:t2', agent: 'claude', status: 'idle' }] }]
+    })],
+    [/^POST \/api\/herdr\/rpc$/, body => { rpc.push(body); return ok({ result: { ok: true } }) }]
+  ])
+  assert.equal(await entry.worker.request('alma.herdr.run', { paneId: 'hc:t2', text: 'echo hi' }).catch((error: Error) => error.message), '这个终端正在运行 agent，不能用「运行命令」；请用「发送任务」')
+  assert.equal(await entry.worker.request('alma.herdr.run', { paneId: 'hc:t9', text: 'echo hi' }).catch((error: Error) => error.message), '终端会话不存在，请刷新后重试')
+  assert.equal(await entry.worker.request('alma.herdr.run', { paneId: ' ', text: 'echo hi' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.run', { paneId: 'hc:t2', text: '  ' }).catch((error: Error) => error.message), '命令 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.run', { paneId: 'hc:t2', text: 'x'.repeat(2001) }).catch((error: Error) => error.message), '命令太长了')
+  // None of those refusals typed anything into a pane.
+  assert.deepEqual(rpc, [])
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.run maps an offline herdr, pane_not_found, bad_request and a missing ok', async () => {
+  const roster = (): Route => ok({
+    workspaces: [{ workspace_id: 'hc:w1', chats: [{ pane_id: 'hc:t1', agent: null, status: 'unknown' }] }]
+  })
+
+  const offlineRoster = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offlineRoster.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'Herdr 离线，无法确认这个终端会话')
+
+  const unreadableRoster = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, () => ok({ workspaces: null })]])
+  assert.equal(await unreadableRoster.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'Alma 返回的终端工作区无法读取')
+
+  const offlineRpc = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, roster], [/^POST \/api\/herdr\/rpc$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable' } } })]])
+  assert.equal(await offlineRpc.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'Herdr 离线，无法在这台终端运行命令')
+
+  const gone = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, roster], [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'pane_not_found' } })]])
+  assert.equal(await gone.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), '终端会话不存在，请刷新后重试')
+
+  const badRequest = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, roster], [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'bad_request', message: 'bad params' } })]])
+  assert.equal(await badRequest.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'bad params')
+
+  // A send_text without ok:true must not be followed by Enter.
+  const rpc: any[] = []
+  const noOk = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/workspaces$/, roster],
+    [/^POST \/api\/herdr\/rpc$/, body => { rpc.push(body); return ok({ result: body.method === 'pane.send_text' ? {} : { ok: true } }) }]
+  ])
+  assert.equal(await noOk.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'Alma 返回的命令结果无法读取')
+  assert.deepEqual(rpc.map(body => body.method), ['pane.send_text'])
+
+  // A failed Enter is reported too, and nothing is retried.
+  const rpc2: any[] = []
+  const enterFails = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/workspaces$/, roster],
+    [/^POST \/api\/herdr\/rpc$/, body => {
+      rpc2.push(body)
+      return body.method === 'pane.send_keys' ? ok({ error: { code: 'bad_request' } }) : ok({ result: { ok: true } })
+    }]
+  ])
+  assert.equal(await enterFails.worker.request('alma.herdr.run', { paneId: 'hc:t1', text: 'ls' }).catch((error: Error) => error.message), 'Alma 认为这个请求无效')
+  assert.deepEqual(rpc2.map(body => body.method), ['pane.send_text', 'pane.send_keys'])
+})
+
+
 test('alma.herdr.send hands the task to the chosen pane and maps Alma\'s answer', async () => {
   let seen: any = null
   const entry = await mount([

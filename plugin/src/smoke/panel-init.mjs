@@ -443,6 +443,22 @@ const shim = mode => `(() => {
           pane.status = 'working'
           return { paneId: pane.paneId, workspaceId: 'hc:w1', workspace: 'Alma-work', agent: pane.agent }
         }
+        // Keys and a shell command both type into the pane; the shim only records them.
+        window.__smoke.herdrKeys ||= []
+        if (name === 'alma.herdr.keys') {
+          window.__smoke.herdrKeys.push(input)
+          const pane = window.__smoke.workspaces.flatMap(item => item.chats).find(chat => chat.paneId === input?.paneId)
+          if (!pane) throw new Error('终端会话不存在')
+          return { paneId: pane.paneId, keys: input?.keys || [] }
+        }
+        window.__smoke.herdrRuns ||= []
+        if (name === 'alma.herdr.run') {
+          window.__smoke.herdrRuns.push(input)
+          const pane = window.__smoke.workspaces.flatMap(item => item.chats).find(chat => chat.paneId === input?.paneId)
+          if (!pane) throw new Error('终端会话不存在')
+          if (pane.agent) throw new Error('这个终端正在运行 agent，不能用「运行命令」；请用「发送任务」')
+          return { paneId: pane.paneId, text: input?.text }
+        }
         window.__smoke.herdrAnswers ||= []
         if (name === 'alma.herdr.answer') {
           window.__smoke.herdrAnswers.push(input)
@@ -2258,6 +2274,24 @@ async function checkHerdr() {
     await page.click('#herdr-screen-refresh')
     const refreshed = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!refreshed) return fail('the screen did not refresh')
+    // Keys are real terminal input: every button is there, arms on the first click and sends only
+    // on the second. A chat with an agent has no free-form command entry.
+    if (await page.locator('#herdr-keys').isHidden()) return fail('the key row is missing on a chat screen')
+    const keyLabels = await page.locator('#herdr-keys [data-key]').allTextContents()
+    if (keyLabels.join(',') !== 'Enter,Esc,Tab,↑,↓,←,→,Ctrl-C') return fail(`the key buttons read ${keyLabels.join(',')}`)
+    if (await page.locator('#herdr-run-form').isVisible()) return fail('the run form is shown for a chat with an agent')
+    const keyCalls = () => page.evaluate(() => window.__smoke.herdrKeys || [])
+    await page.click('#herdr-keys [data-key="ctrl+c"]')
+    if ((await page.textContent('#herdr-keys [data-key="ctrl+c"]')) !== '确认 Ctrl-C') return fail('the first click did not arm Ctrl-C')
+    if ((await keyCalls()).length) return fail('the first click sent a key')
+    await page.click('#herdr-keys [data-key="ctrl+c"]')
+    const keySeen = await page.waitForFunction(() => (window.__smoke.herdrKeys || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!keySeen) return fail('the second click did not send the key')
+    const keyCall = (await keyCalls())[0]
+    if (keyCall?.paneId !== 'hc:t1' || JSON.stringify(keyCall?.keys) !== '["ctrl+c"]') return fail(`keys sent ${JSON.stringify(keyCall)}`)
+    if ((await page.textContent('#herdr-keys [data-key="ctrl+c"]')) !== 'Ctrl-C') return fail('the key stayed armed after sending')
+    const keyReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!keyReread) return fail('the screen did not refresh after a key')
     // The composer hands the next task to this chat, trims it, and re-reads the screen afterwards.
     if (await page.locator('#herdr-send-form').isHidden()) return fail('the composer is hidden for a chat with an agent')
     await page.fill('#herdr-send-text', '  继续跑测试 ')
@@ -2267,7 +2301,7 @@ async function checkHerdr() {
     const sent = (await page.evaluate(() => window.__smoke.herdrSends || []))[0]
     if (sent?.paneId !== 'hc:t1' || sent?.text !== '继续跑测试') return fail(`send read ${JSON.stringify(sent)}`)
     if ((await page.inputValue('#herdr-send-text')) !== '') return fail('the sent task was not cleared')
-    const reread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    const reread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 4, null, { timeout: 5000 }).then(() => true, () => false)
     if (!reread) return fail('the screen did not refresh after sending')
     // Answering the choice on the screen sends the option and any words; 提交 presses Enter alone.
     if (await page.locator('#herdr-answer-form').isHidden()) return fail('the answer form is hidden for a chat with an agent')
@@ -2284,14 +2318,14 @@ async function checkHerdr() {
       return node && !node.hidden && node.textContent.includes('还要继续吗？') && node.textContent.includes('1. 是')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!nextShown) return fail('the next choice was not shown')
-    const answerReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 4, null, { timeout: 5000 }).then(() => true, () => false)
+    const answerReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 5, null, { timeout: 5000 }).then(() => true, () => false)
     if (!answerReread) return fail('the screen did not refresh after answering')
     await page.click('#herdr-answer-submit')
     const submitted = await page.waitForFunction(() => (window.__smoke.herdrAnswers || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!submitted) return fail('提交 did not reach the worker')
     const submitCall = (await page.evaluate(() => window.__smoke.herdrAnswers || []))[1]
     if (submitCall?.paneId !== 'hc:t1' || submitCall?.submit !== true || submitCall?.option !== undefined) return fail(`提交 sent ${JSON.stringify(submitCall)}`)
-    const submitReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 5, null, { timeout: 5000 }).then(() => true, () => false)
+    const submitReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 6, null, { timeout: 5000 }).then(() => true, () => false)
     if (!submitReread) return fail('the screen did not refresh after 提交')
     // Following hands the chat to Alma's personal agent; 取消跟随 takes it back.
     if (await page.locator('#herdr-follow-form').isHidden()) return fail('the follow form is hidden for an agent chat')
@@ -2322,11 +2356,30 @@ async function checkHerdr() {
     await page.waitForSelector('#herdr-follow-form', { state: 'visible', timeout: 5000 })
     await page.click('#herdr-screen-close')
     if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the screen dialog did not close')
-    // A bare shell has no agent to hand work to, so it stays read-only.
+    // A bare shell has no agent to hand work to, so it stays read-only for tasks and following —
+    // but it is the one pane that accepts a free-form command. That command is typed for real,
+    // so the first click only arms it and the second runs it.
     await page.locator('#herdr-workspaces .herdr-chat-view').nth(2).click()
     await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
     if (await page.locator('#herdr-send-form').isVisible()) return fail('the composer is shown for a bare shell')
     if (await page.locator('#herdr-follow-form').isVisible()) return fail('the follow form is shown for a bare shell')
+    if (await page.locator('#herdr-keys').isHidden()) return fail('the key row is missing for a bare shell')
+    if (await page.locator('#herdr-run-form').isHidden()) return fail('the run form is hidden for a bare shell')
+    const runCalls = () => page.evaluate(() => window.__smoke.herdrRuns || [])
+    await page.click('#herdr-run')
+    if (!((await page.textContent('#herdr-run-error')) || '').includes('先写下')) return fail('an empty command was accepted')
+    if ((await runCalls()).length) return fail('an empty command reached the worker')
+    await page.fill('#herdr-run-text', '  echo hi  ')
+    await page.click('#herdr-run')
+    if ((await page.textContent('#herdr-run')) !== '确认运行') return fail('the first click did not arm the command')
+    if ((await runCalls()).length) return fail('the first click ran the command')
+    await page.click('#herdr-run')
+    const runSeen = await page.waitForFunction(() => (window.__smoke.herdrRuns || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!runSeen) return fail('the second click did not run the command')
+    const runCall = (await runCalls())[0]
+    if (runCall?.paneId !== 'hc:t3' || runCall?.text !== 'echo hi') return fail(`run sent ${JSON.stringify(runCall)}`)
+    const runReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 8, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!runReread) return fail('the screen did not refresh after running a command')
     // Closing a chat takes two clicks, then the chat leaves the roster.
     await page.click('#herdr-close-chat')
     if ((await page.textContent('#herdr-close-chat')) !== '确认关闭') return fail('the first click did not arm the close')
@@ -2351,18 +2404,20 @@ async function checkHerdr() {
     // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.followTargets' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.followTargets' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.keys' && name !== 'alma.herdr.run' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
     if (herdrRoutes.filter(name => name === 'alma.herdr.followTargets').length !== 1) return fail('the follow targets were not read exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
-    if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 6) return fail('the screens were not read at each step')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 8) return fail('the screens were not read at each step')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.keys').length !== 1) return fail('the key was not sent exactly once')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.run').length !== 1) return fail('the command was not run exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.send').length !== 1) return fail('the task was not sent exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.answer').length !== 2) return fail('the choice was not answered twice')
     if (herdrRoutes.filter(name => name === 'alma.herdr.close').length !== 1) return fail('the chat was not closed exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.follow').length !== 2) return fail('the chat was not followed and unfollowed exactly once each')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, two answers, one follow and unfollow, a two-click close and the empty states`)
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, one armed key, one armed bare-shell command, two answers, one follow and unfollow, a two-click close and the empty states`)
   } finally {
     if (errors.length) {
       failed = true

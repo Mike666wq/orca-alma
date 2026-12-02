@@ -52,7 +52,7 @@ const state = {
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
-  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '' },
+  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -1750,6 +1750,8 @@ let confirmStopTimer = 0
 let boardConfirmTimer = 0
 let boardRemoveTimer = 0
 let herdrCloseTimer = 0
+let herdrKeyTimer = 0
+let herdrRunTimer = 0
 // One roster read at a time: a second caller during a refresh shares the answer instead of asking
 // Alma twice, and board screens can wait for it before deciding whether a chat is followed.
 let herdrLoadPromise = null
@@ -2854,6 +2856,91 @@ function stripAnsi(value) {
     .replace(/\r/g, '')
 }
 
+// The key buttons the dialog offers. Every one is a real key press in the terminal: the first
+// click only arms it for five seconds, the second one sends it, and nothing is ever retried.
+const herdrKeyLabels = { enter: 'Enter', esc: 'Esc', tab: 'Tab', up: '↑', down: '↓', left: '←', right: '→', 'ctrl+c': 'Ctrl-C' }
+
+function sendHerdrKey(key) {
+  const screen = state.herdrScreen
+  if (screen.keyBusy || screen.running || screen.sending || screen.answering || screen.following || screen.closing) return
+  screen.keyError = ''
+  if (screen.keyConfirm !== key) {
+    screen.keyConfirm = key
+    renderHerdrScreen()
+    clearTimeout(herdrKeyTimer)
+    herdrKeyTimer = setTimeout(() => {
+      if (state.herdrScreen.keyConfirm !== key) return
+      state.herdrScreen.keyConfirm = ''
+      renderHerdrScreen()
+    }, 5000)
+    return
+  }
+  clearTimeout(herdrKeyTimer)
+  screen.keyConfirm = ''
+  screen.keyBusy = true
+  renderHerdrScreen()
+  const title = screen.title
+  call('alma.herdr.keys', { paneId: screen.paneId, keys: [key] })
+    .then(() => {
+      showFeedback(`已向「${title}」发送 ${herdrKeyLabels[key] || key}`)
+      // The screen may have moved on; read it again, but never send the key twice.
+      void loadHerdrScreen()
+    })
+    .catch(error => { screen.keyError = errorText(error) })
+    .finally(() => {
+      screen.keyBusy = false
+      renderHerdrScreen()
+    })
+}
+
+// Running a command is offered only for a pane with no agent: the worker proves that from the
+// roster before typing. The first click arms, the second runs; the form says what will happen.
+async function runHerdrShellCommand() {
+  const screen = state.herdrScreen
+  if (screen.running || screen.agent || screen.keyBusy) return
+  const command = $('herdr-run-text').value.trim()
+  screen.runError = ''
+  if (!command) {
+    screen.runError = '先写下要运行的命令'
+    renderHerdrScreen()
+    $('herdr-run-text').focus()
+    return
+  }
+  if (command.length > 2000) {
+    screen.runError = '命令太长了'
+    renderHerdrScreen()
+    return
+  }
+  if (!screen.runConfirm) {
+    screen.runConfirm = true
+    renderHerdrScreen()
+    clearTimeout(herdrRunTimer)
+    herdrRunTimer = setTimeout(() => {
+      if (!state.herdrScreen.runConfirm) return
+      state.herdrScreen.runConfirm = false
+      renderHerdrScreen()
+    }, 5000)
+    return
+  }
+  clearTimeout(herdrRunTimer)
+  screen.runConfirm = false
+  screen.running = true
+  renderHerdrScreen()
+  try {
+    await call('alma.herdr.run', { paneId: screen.paneId, text: command })
+    $('herdr-run-text').value = ''
+    showFeedback(`已在「${screen.title}」运行命令`)
+    // The command may change the chat's status or screen; refresh both.
+    void loadHerdr()
+    void loadHerdrScreen()
+  } catch (error) {
+    screen.runError = errorText(error)
+  } finally {
+    screen.running = false
+    renderHerdrScreen()
+  }
+}
+
 function renderHerdrScreen() {
   const screen = state.herdrScreen
   $('herdr-screen-title').textContent = screen.title
@@ -2865,12 +2952,32 @@ function renderHerdrScreen() {
   // A bare shell or a chat whose agent exited has no agent to hand work to.
   $('herdr-send-form').hidden = !screen.agent
   $('herdr-screen-hint').textContent = screen.agent
-    ? '显示这个终端当前可见的屏幕；在下面可以把下一步任务交给它。'
-    : '只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。'
+    ? '显示这个终端当前可见的屏幕；在下面可以把下一步任务交给它，也可以发送按键。'
+    : '显示这个终端当前可见的屏幕；这个裸 shell 可以在下面运行命令，按键会真实输入到终端。'
   $('herdr-send-error').textContent = screen.sendError
   $('herdr-send-error').hidden = !screen.sendError
   $('herdr-send').disabled = screen.sending
   $('herdr-send').textContent = screen.sending ? '发送中…' : '发送'
+  // Keys reach every pane, including a bare shell; each button arms on the first click and sends
+  // on the second. While a key or command is in flight nothing else in the row is clickable.
+  const keyBusy = screen.keyBusy || screen.running || screen.sending || screen.answering || screen.following || screen.closing
+  for (const node of document.querySelectorAll('#herdr-keys [data-key]')) {
+    const key = node.dataset.key
+    node.disabled = keyBusy
+    node.textContent = screen.keyConfirm === key ? `确认 ${herdrKeyLabels[key] || key}` : (herdrKeyLabels[key] || key)
+    node.classList.toggle('confirm', screen.keyConfirm === key)
+  }
+  $('herdr-keys-error').textContent = screen.keyError
+  $('herdr-keys-error').hidden = !screen.keyError
+  // A command may only be typed into a pane the roster reports without an agent; an agent chat
+  // gets the task composer above instead.
+  $('herdr-run-form').hidden = Boolean(screen.agent)
+  $('herdr-run').textContent = screen.running ? '运行中…' : screen.runConfirm ? '确认运行' : '运行命令'
+  $('herdr-run').classList.toggle('confirm', screen.runConfirm)
+  $('herdr-run').disabled = screen.running || screen.keyBusy
+  $('herdr-run-text').disabled = screen.running || screen.keyBusy
+  $('herdr-run-error').textContent = screen.runError
+  $('herdr-run-error').hidden = !screen.runError
   // The answer row is offered to any agent chat; Alma says when nothing is waiting on its screen.
   $('herdr-answer-form').hidden = !screen.agent
   $('herdr-answer-error').textContent = screen.answerError
@@ -3100,10 +3207,19 @@ function openHerdrScreen(chat) {
   screen.closing = false
   screen.closeConfirm = false
   screen.closeError = ''
+  screen.keyConfirm = ''
+  screen.keyBusy = false
+  screen.keyError = ''
+  screen.runConfirm = false
+  screen.running = false
+  screen.runError = ''
+  clearTimeout(herdrKeyTimer)
+  clearTimeout(herdrRunTimer)
   $('herdr-send-text').value = ''
   $('herdr-answer-option').value = ''
   $('herdr-answer-text').value = ''
   $('herdr-follow-task').value = ''
+  $('herdr-run-text').value = ''
   if (!screen.followed) {
     if (!dialogState.herdrTargets && !dialogState.herdrTargetsLoading) void loadHerdrTargets()
     else {
@@ -3119,8 +3235,10 @@ function openHerdrScreen(chat) {
 }
 
 function closeHerdrScreen() {
-  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing) return
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing || state.herdrScreen.keyBusy || state.herdrScreen.running) return
   clearTimeout(herdrCloseTimer)
+  clearTimeout(herdrKeyTimer)
+  clearTimeout(herdrRunTimer)
   herdrScreenDialog.close()
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
@@ -4786,16 +4904,30 @@ $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr()
 $('herdr-screen-refresh').onclick = () => { state.herdrScreen.loading = false; void loadHerdrScreen() }
 $('herdr-screen-close').onclick = closeHerdrScreen
 $('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
+$('herdr-keys').addEventListener('click', event => {
+  const button = event.target.closest('[data-key]')
+  if (!button) return
+  sendHerdrKey(button.dataset.key)
+})
+$('herdr-run-form').onsubmit = event => { event.preventDefault(); void runHerdrShellCommand() }
+$('herdr-run-text').addEventListener('input', () => {
+  if (!state.herdrScreen.runConfirm) return
+  clearTimeout(herdrRunTimer)
+  state.herdrScreen.runConfirm = false
+  renderHerdrScreen()
+})
 $('herdr-answer-form').onsubmit = event => { event.preventDefault(); void answerHerdrChoice(false) }
 $('herdr-answer-submit').onclick = () => void answerHerdrChoice(true)
 $('herdr-follow-form').onsubmit = event => { event.preventDefault(); void followHerdrChat() }
 $('herdr-unfollow').onclick = () => void stopFollowingHerdrChat()
 $('herdr-close-chat').onclick = () => void requestCloseHerdrChat()
 herdrScreenDialog.addEventListener('cancel', event => {
-  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing) event.preventDefault()
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing || state.herdrScreen.keyBusy || state.herdrScreen.running) event.preventDefault()
 })
 herdrScreenDialog.addEventListener('close', () => {
   clearTimeout(herdrCloseTimer)
+  clearTimeout(herdrKeyTimer)
+  clearTimeout(herdrRunTimer)
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
   state.herdrScreen.error = ''
@@ -4807,6 +4939,12 @@ herdrScreenDialog.addEventListener('close', () => {
   state.herdrScreen.followError = ''
   state.herdrScreen.closeConfirm = false
   state.herdrScreen.closeError = ''
+  state.herdrScreen.keyConfirm = ''
+  state.herdrScreen.keyBusy = false
+  state.herdrScreen.keyError = ''
+  state.herdrScreen.runConfirm = false
+  state.herdrScreen.running = false
+  state.herdrScreen.runError = ''
 })
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {

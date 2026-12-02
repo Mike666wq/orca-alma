@@ -558,6 +558,17 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .herdr-send-form .herdr-form-actions { justify-content: flex-end; }
 .herdr-send-form #herdr-send { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .herdr-send-form #herdr-send:disabled { opacity: .55; }
+.herdr-keys { display: grid; gap: 5px; margin: 8px 0 0; }
+.herdr-keys-label { color: var(--muted); font-size: 11px; }
+.herdr-keys-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.herdr-keys-row button { padding: 3px 9px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 11px; }
+.herdr-keys-row button.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.herdr-keys-row button:disabled { opacity: .55; }
+.herdr-keys .project-hint { margin: 0; }
+.herdr-run-form { margin: 8px 0 0; }
+.herdr-run-form .herdr-form-actions { justify-content: flex-end; }
+.herdr-run-form #herdr-run { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-weight: 600; }
+.herdr-run-form #herdr-run:disabled { opacity: .55; }
 .herdr-follow-form { margin: 8px 0 0; }
 .herdr-follow-form .herdr-form-actions { justify-content: flex-end; }
 .herdr-follow-form #herdr-follow { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }

@@ -340,6 +340,17 @@ export type AlmaHerdrSend = {
   workspace: string | null
   agent: string | null
 }
+// A single key or a short sequence typed into an existing pane. `keys` are herdr's lowercase
+// names (enter, esc, tab, up, down, left, right, space, backspace, ctrl+c), never free text.
+export type AlmaHerdrKeys = {
+  paneId: string
+  keys: string[]
+}
+// One command run in a bare shell: the text is typed, then Enter is sent after a short pause.
+export type AlmaHerdrRun = {
+  paneId: string
+  text: string
+}
 // What Alma reports after closing a chat: whether the workspace closed with it, and why it stayed.
 export type AlmaHerdrClose = {
   paneId: string
@@ -675,6 +686,12 @@ export type AlmaRequests = {
     output: AlmaHerdrLaunch
   }
   'alma.herdr.read': { input: { paneId: string }; output: AlmaHerdrScreen }
+  // Only the fixed key names below reach herdr, at most four per call. A real key press cannot be
+  // undone, so the panel asks for a second click before sending one.
+  'alma.herdr.keys': { input: { paneId: string; keys: string[] }; output: AlmaHerdrKeys }
+  // Runs one short command in a bare shell (a pane the roster reports without an agent): the worker
+  // proves that from the roster, types the text and then presses Enter. Not for agent chats.
+  'alma.herdr.run': { input: { paneId: string; text: string }; output: AlmaHerdrRun }
   'alma.herdr.send': { input: { paneId: string; text: string }; output: AlmaHerdrSend }
   'alma.herdr.answer': {
     input: { paneId: string; option?: number; text?: string; submit?: boolean }
