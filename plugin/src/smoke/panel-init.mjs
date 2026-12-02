@@ -355,6 +355,15 @@ const shim = mode => `(() => {
           pane.status = 'working'
           return { paneId: pane.paneId, workspaceId: 'hc:w1', workspace: 'Alma-work', agent: pane.agent }
         }
+        window.__smoke.herdrAnswers ||= []
+        if (name === 'alma.herdr.answer') {
+          window.__smoke.herdrAnswers.push(input)
+          const pane = window.__smoke.workspaces.flatMap(item => item.chats).find(chat => chat.paneId === input?.paneId)
+          if (!pane) throw new Error('终端会话不存在')
+          if (!pane.agent) throw new Error('这个终端没有 agent')
+          pane.status = 'working'
+          return { chosen: '2. No', next: { question: '还要继续吗？', options: [{ number: 1, label: '是', checked: null }, { number: 2, label: '否', checked: null }] } }
+        }
         ` : ''}
         ${mode === 'memories' ? `
         if (name === 'alma.models') return []
@@ -532,7 +541,7 @@ const labels = {
   swarms: 'herdr status and the swarm roster with a worker shim',
   boards: 'boards, per-column cards, a card screen, move and two-click run with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
-  herdr: 'herdr workspaces, chats, a pane screen and its composer with a worker shim'
+  herdr: 'herdr workspaces, chats, a pane screen, its composer and answer form with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1957,6 +1966,30 @@ async function checkHerdr() {
     if ((await page.inputValue('#herdr-send-text')) !== '') return fail('the sent task was not cleared')
     const reread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 3, null, { timeout: 5000 }).then(() => true, () => false)
     if (!reread) return fail('the screen did not refresh after sending')
+    // Answering the choice on the screen sends the option and any words; 提交 presses Enter alone.
+    if (await page.locator('#herdr-answer-form').isHidden()) return fail('the answer form is hidden for a chat with an agent')
+    await page.fill('#herdr-answer-option', '1')
+    await page.fill('#herdr-answer-text', '没问题')
+    await page.click('#herdr-answer')
+    const answered = await page.waitForFunction(() => (window.__smoke.herdrAnswers || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!answered) return fail('the answer did not reach the worker')
+    const answerCall = (await page.evaluate(() => window.__smoke.herdrAnswers || []))[0]
+    if (answerCall?.paneId !== 'hc:t1' || answerCall?.option !== 1 || answerCall?.text !== '没问题' || answerCall?.submit !== false) return fail(`answer sent ${JSON.stringify(answerCall)}`)
+    if ((await page.inputValue('#herdr-answer-option')) !== '' || (await page.inputValue('#herdr-answer-text')) !== '') return fail('the answered choice was not cleared')
+    const nextShown = await page.waitForFunction(() => {
+      const node = document.querySelector('#herdr-answer-next')
+      return node && !node.hidden && node.textContent.includes('还要继续吗？') && node.textContent.includes('1. 是')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!nextShown) return fail('the next choice was not shown')
+    const answerReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 4, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!answerReread) return fail('the screen did not refresh after answering')
+    await page.click('#herdr-answer-submit')
+    const submitted = await page.waitForFunction(() => (window.__smoke.herdrAnswers || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!submitted) return fail('提交 did not reach the worker')
+    const submitCall = (await page.evaluate(() => window.__smoke.herdrAnswers || []))[1]
+    if (submitCall?.paneId !== 'hc:t1' || submitCall?.submit !== true || submitCall?.option !== undefined) return fail(`提交 sent ${JSON.stringify(submitCall)}`)
+    const submitReread = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 5, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!submitReread) return fail('the screen did not refresh after 提交')
     await page.click('#herdr-screen-close')
     if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the screen dialog did not close')
     // A bare shell has no agent to hand work to, so it stays read-only.
@@ -1973,14 +2006,15 @@ async function checkHerdr() {
     // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
-    if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 4) return fail('the screens were not read four times')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 6) return fail('the screens were not read at each step')
     if (herdrRoutes.filter(name => name === 'alma.herdr.send').length !== 1) return fail('the task was not sent exactly once')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.answer').length !== 2) return fail('the choice was not answered twice')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, a clean screen read, one continued task and the empty states`)
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, two answers and the empty states`)
   } finally {
     if (errors.length) {
       failed = true

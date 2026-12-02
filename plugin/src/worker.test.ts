@@ -2163,6 +2163,58 @@ test('alma.herdr.send names a missing pane or task, an offline herdr and Alma\'s
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.answer sends the chosen option, maps the answer and any next prompt', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/answer$/, body => {
+      seen = body
+      return ok({
+        chosen: '2. No ',
+        next: {
+          question: ' Next? ',
+          options: [
+            { number: '1', label: ' A ', checked: true },
+            { number: 2, label: '', checked: false },
+            { number: 3, label: 'C', checked: null }
+          ]
+        }
+      })
+    }]
+  ])
+  const answer = await entry.worker.request('alma.herdr.answer', { paneId: ' hc:t9 ', option: 2, text: '  no thanks ', submit: false })
+  assert.deepEqual(seen, { pane: 'hc:t9', option: 2, text: 'no thanks', submit: false })
+  assert.deepEqual(answer, {
+    chosen: '2. No',
+    next: { question: 'Next?', options: [{ number: 1, label: 'A', checked: true }, { number: 3, label: 'C', checked: null }] }
+  })
+
+  // 提交 presses Enter with no option and no words.
+  const submitted = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/answer$/, body => { seen = body; return ok({}) }]])
+  assert.deepEqual(await submitted.worker.request('alma.herdr.answer', { paneId: 'hc:t9', submit: true }), { chosen: null, next: null })
+  assert.deepEqual(seen, { pane: 'hc:t9', submit: true })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.answer names a missing pane or answer, a bad option number, an offline herdr and Alma\'s refusal', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.herdr.answer', { paneId: ' ', option: 1 }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.answer', { paneId: 'hc:t9' }).catch((error: Error) => error.message), '先选一个选项编号，或直接提交')
+  assert.equal(await entry.worker.request('alma.herdr.answer', { paneId: 'hc:t9', option: 0 }).catch((error: Error) => error.message), '选项编号看起来不对')
+  assert.equal(await entry.worker.request('alma.herdr.answer', { paneId: 'hc:t9', option: 21 }).catch((error: Error) => error.message), '选项编号看起来不对')
+  assert.equal(await entry.worker.request('alma.herdr.answer', { paneId: 'hc:t9', option: 1.5 }).catch((error: Error) => error.message), '选项编号看起来不对')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/answer$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.answer', { paneId: 'hc:t9', submit: true }).catch((error: Error) => error.message), 'Herdr 离线，无法回答这个会话')
+
+  const noPrompt = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/answer$/, () => ok({ error: { code: 'no_prompt', message: 'no choice is waiting on hc:t9' } })]])
+  assert.equal(await noPrompt.worker.request('alma.herdr.answer', { paneId: 'hc:t9', submit: true }).catch((error: Error) => error.message), 'no choice is waiting on hc:t9')
+
+  const bad = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/answer$/, () => ok({ error: { code: 'bad_answer', message: 'option 9 is not on screen' }, prompt: 'ignored' })]])
+  assert.equal(await bad.worker.request('alma.herdr.answer', { paneId: 'hc:t9', option: 9 }).catch((error: Error) => error.message), 'option 9 is not on screen')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

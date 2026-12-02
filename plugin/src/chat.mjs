@@ -52,7 +52,7 @@ const state = {
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
-  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '' },
+  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -2324,6 +2324,19 @@ function renderHerdrScreen() {
   $('herdr-send-error').hidden = !screen.sendError
   $('herdr-send').disabled = screen.sending
   $('herdr-send').textContent = screen.sending ? '发送中…' : '发送'
+  // The answer row is offered to any agent chat; Alma says when nothing is waiting on its screen.
+  $('herdr-answer-form').hidden = !screen.agent
+  $('herdr-answer-error').textContent = screen.answerError
+  $('herdr-answer-error').hidden = !screen.answerError
+  $('herdr-answer').disabled = screen.answering
+  $('herdr-answer-submit').disabled = screen.answering
+  $('herdr-answer').textContent = screen.answering ? '回答中…' : '回答'
+  const next = screen.next
+  const nextText = next
+    ? `${next.question ? `${next.question}：` : ''}${next.options.map(option => `${option.number}. ${option.label}${option.checked === true ? ' ✓' : option.checked === false ? ' ▢' : ''}`).join(' · ')}`
+    : ''
+  $('herdr-answer-next').textContent = nextText
+  $('herdr-answer-next').hidden = !nextText
 }
 
 async function loadHerdrScreen() {
@@ -2371,6 +2384,43 @@ async function sendHerdrTask() {
   }
 }
 
+async function answerHerdrChoice(submit) {
+  const screen = state.herdrScreen
+  if (screen.answering) return
+  const rawOption = $('herdr-answer-option').value.trim()
+  const option = rawOption ? Number(rawOption) : undefined
+  const words = $('herdr-answer-text').value.trim()
+  screen.answerError = ''
+  if (!submit && option === undefined && !words) {
+    screen.answerError = '先填选项编号，或直接提交'
+    renderHerdrScreen()
+    $('herdr-answer-option').focus()
+    return
+  }
+  screen.answering = true
+  renderHerdrScreen()
+  try {
+    const result = await call('alma.herdr.answer', {
+      paneId: screen.paneId,
+      ...(option !== undefined && { option }),
+      ...(words && { text: words }),
+      submit
+    })
+    screen.next = result.next
+    $('herdr-answer-option').value = ''
+    $('herdr-answer-text').value = ''
+    showFeedback(result.chosen ? `已回答「${screen.title}」` : `已提交「${screen.title}」的回答`)
+    // The chat's status and screen change once it takes the answer.
+    void loadHerdr()
+    void loadHerdrScreen()
+  } catch (error) {
+    screen.answerError = errorText(error)
+  } finally {
+    screen.answering = false
+    renderHerdrScreen()
+  }
+}
+
 function openHerdrScreen(chat) {
   const screen = state.herdrScreen
   screen.paneId = chat.paneId
@@ -2381,14 +2431,19 @@ function openHerdrScreen(chat) {
   screen.loading = false
   screen.sending = false
   screen.sendError = ''
+  screen.answering = false
+  screen.answerError = ''
+  screen.next = null
   $('herdr-send-text').value = ''
+  $('herdr-answer-option').value = ''
+  $('herdr-answer-text').value = ''
   renderHerdrScreen()
   if (!herdrScreenDialog.open) herdrScreenDialog.showModal()
   void loadHerdrScreen()
 }
 
 function closeHerdrScreen() {
-  if (state.herdrScreen.sending) return
+  if (state.herdrScreen.sending || state.herdrScreen.answering) return
   herdrScreenDialog.close()
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
@@ -4038,14 +4093,18 @@ $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr()
 $('herdr-screen-refresh').onclick = () => { state.herdrScreen.loading = false; void loadHerdrScreen() }
 $('herdr-screen-close').onclick = closeHerdrScreen
 $('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
+$('herdr-answer-form').onsubmit = event => { event.preventDefault(); void answerHerdrChoice(false) }
+$('herdr-answer-submit').onclick = () => void answerHerdrChoice(true)
 herdrScreenDialog.addEventListener('cancel', event => {
-  if (state.herdrScreen.sending) event.preventDefault()
+  if (state.herdrScreen.sending || state.herdrScreen.answering) event.preventDefault()
 })
 herdrScreenDialog.addEventListener('close', () => {
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
   state.herdrScreen.error = ''
   state.herdrScreen.sendError = ''
+  state.herdrScreen.answerError = ''
+  state.herdrScreen.next = null
 })
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {

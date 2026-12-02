@@ -760,9 +760,14 @@ try {
         assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
         if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
         else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
-        // The composer is offered only to a chat with an agent; this run never sends a task.
-        if (panes[0].agent) assert(await page.locator('#herdr-send-form').isVisible(), 'the composer is hidden for a chat with an agent')
-        else assert(await page.locator('#herdr-send-form').isHidden(), 'the composer is shown for a bare shell')
+        // The composer and answer form are offered only to a chat with an agent; this run writes to neither.
+        if (panes[0].agent) {
+          assert(await page.locator('#herdr-send-form').isVisible(), 'the composer is hidden for a chat with an agent')
+          assert(await page.locator('#herdr-answer-form').isVisible(), 'the answer form is hidden for a chat with an agent')
+        } else {
+          assert(await page.locator('#herdr-send-form').isHidden(), 'the composer is shown for a bare shell')
+          assert(await page.locator('#herdr-answer-form').isHidden(), 'the answer form is shown for a bare shell')
+        }
         await page.click('#herdr-screen-close')
         await page.waitForFunction(() => !document.querySelector('#herdr-screen-dialog')?.open, null, { timeout: 5000 })
       }
@@ -860,7 +865,8 @@ try {
     await page.click('#older')
     await page.waitForFunction(() => document.querySelector('#messages')?.firstElementChild?.textContent?.includes('SMOKE-OLDER-PAGE'), null, { timeout: 15000 })
     await page.waitForSelector('#older', { state: 'hidden' })
-    const loads = await since('alma.history', id)
+    // A four-second poll can refresh the tail while the older page loads; only the older page counts.
+    const loads = (await since('alma.history', id)).filter(load => load.input.before)
     assert(loads.length === 1 && loads[0].input.before === 'smoke-cursor-1', `older load ${JSON.stringify(loads.map(load => load.input))}`)
     await control('inject', {})
     const tails = (await state()).requests.filter(entry => entry.name === 'alma.history' && !entry.input.before && entry.input.threadId === mainId)

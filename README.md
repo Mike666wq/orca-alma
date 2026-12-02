@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.25.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.26.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -48,7 +48,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it and a two-click **运行** to start it. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
-| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen and a composer to hand that chat its next task. See [Herdr workspaces](#herdr-workspaces-终端会话). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task and a form to answer a choice waiting on its screen. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
@@ -593,15 +593,24 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   `done`) takes work; a busy or waiting one comes back as Alma's HTTP 200 `error` object and its
   message is shown in the form. Sending consumes that agent's own quota, so the form says so. A
   bare shell or a chat whose agent exited hides the composer and stays read-only.
-- **Nothing else writes**: there is no answer, follow, run, keys, close or workspace button,
-  and the worker builds no other mutating herdr route. Reading a screen is read-only; answering
-  a prompt on a chat, following it and closing it still belong to Alma's own herdr panel.
+- **回答选择**: a chat with an agent also gets an answer row — type the option number shown on the
+  screen, an optional note, then **回答**; **提交** is the same as pressing Enter on the
+  highlighted choice. It posts `POST /api/herdr/answer` with `{pane, option?, text?, submit}`
+  (`alma.herdr.answer`). Alma parses the screen itself, so when nothing is waiting its own
+  message (for example `no choice is waiting on hc:t9's screen`) is shown rather than typing a
+  stray key; a refused number comes back with its own reason.
+  After an answer the input clears, the screen and the roster reload, and any next choice Alma
+  reports is shown under the form. The option numbers and wording are the screen's own.
+- **Nothing else writes**: there is no follow, run, keys, close or workspace button, and the
+  worker builds no other mutating herdr route. Reading a screen is read-only; following a chat
+  and closing it still belong to Alma's own herdr panel.
 - A workspace without an id is dropped and one without a label names itself after its folder; a
   chat without a pane id is dropped, its name falls back to what the agent calls itself and then
   to the pane id, and a missing status reads `unknown`. A list that is not an array is
   `Alma 返回的终端工作区无法读取`; a 502 on launch reads `Herdr 离线，无法启动终端会话`, a 502
-  on a screen read reads `Herdr 离线，无法读取终端屏幕`, and a 502 on continuing a chat reads
-  `Herdr 离线，无法把任务交给这个会话`.
+  on a screen read reads `Herdr 离线，无法读取终端屏幕`, a 502 on continuing a chat reads
+  `Herdr 离线，无法把任务交给这个会话`, and a 502 on answering reads
+  `Herdr 离线，无法回答这个会话`.
 
 ### Memories (记忆)
 
@@ -702,6 +711,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       POST /api/herdr/task                                           (opens or reuses a chat)
         │       POST /api/herdr/rpc  (pane.read)                               (a chat's visible screen)
         │       POST /api/herdr/task  (pane)                                   (continues an open chat)
+        │       POST /api/herdr/answer                                        (answers a choice on screen)
         │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
         │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
@@ -865,6 +875,28 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.26.0 — answering a choice on a chat's screen
+
+- The **查看** dialog for a chat with an agent now carries an answer row: type the option number
+  from the screen, an optional note, then **回答**; **提交** presses Enter on the highlighted
+  choice. The form posts `POST /api/herdr/answer` with `{pane, option?, text?, submit}` through
+  the new `alma.herdr.answer` request. After an answer the inputs clear, the screen and the
+  roster reload, and any next choice Alma reports is listed under the form.
+- Alma parses the screen itself. When nothing is waiting its own message (for example
+  `no choice is waiting on hc:t9's screen`) is shown instead of typing a stray key, and a number
+  the screen does not offer comes back with Alma's reason. The worker requires a pane and at
+  least one of an option, words or 提交 (`先选一个选项编号，或直接提交`), accepts only whole numbers
+  from 1 to 20 (`选项编号看起来不对`), and reads a 502 as `Herdr 离线，无法回答这个会话`. The
+  option numbers and wording remain the screen's own; nothing is guessed or re-typed.
+- Verified 2026-12-02 from this tree: 92 plugin tests passed (two new: the option/text body,
+  trimmed answer and mapped next prompt; and the submit body plus the missing answer, bad
+  numbers, offline 502, no-prompt message and refused number). TypeScript reported zero errors.
+  `orca plugin check` was valid with no errors or warnings. All twenty-four startup checks
+  passed; the herdr check now answers one choice with an option and note, proves the next prompt
+  is drawn and the screen reloads, then sends 提交 alone and proves the form clears. The live
+  browser smoke run passed all 26 checks without answering anything: it checks that an agent
+  chat is offered the answer form (and a bare shell is not) and asserts no answer route was sent.
 
 ### 0.25.0 — moving and starting board cards
 
@@ -1571,7 +1603,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0` and `v0.25.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0` and `v0.26.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

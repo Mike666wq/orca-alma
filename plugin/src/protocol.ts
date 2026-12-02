@@ -331,6 +331,11 @@ export type AlmaHerdrSend = {
   workspace: string | null
   agent: string | null
 }
+// A choice waiting on a chat's screen, and what Alma answered. `checked` is the current mark on a
+// multi-select choice, or null when the prompt is a single choice.
+export type AlmaHerdrAnswerOption = { number: number; label: string; checked: boolean | null }
+export type AlmaHerdrAnswerPrompt = { question: string | null; options: AlmaHerdrAnswerOption[] }
+export type AlmaHerdrAnswer = { chosen: string | null; next: AlmaHerdrAnswerPrompt | null }
 // One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
 // draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
 // on a semantic search answer.
@@ -579,6 +584,10 @@ export type AlmaRequests = {
   }
   'alma.herdr.read': { input: { paneId: string }; output: AlmaHerdrScreen }
   'alma.herdr.send': { input: { paneId: string; text: string }; output: AlmaHerdrSend }
+  'alma.herdr.answer': {
+    input: { paneId: string; option?: number; text?: string; submit?: boolean }
+    output: AlmaHerdrAnswer
+  }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

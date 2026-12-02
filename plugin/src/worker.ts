@@ -8,7 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
-  AlmaHerdrSend,
+  AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1191,6 +1191,55 @@ async function sendHerdrTask(base: string, input: { paneId?: unknown; text?: unk
   }
 }
 
+// The choice waiting on a chat's screen, as Alma reports it after an answer. An empty prompt is null.
+function mapHerdrPrompt(value: any): AlmaHerdrAnswerPrompt | null {
+  if (!value || typeof value !== 'object') return null
+  const options: AlmaHerdrAnswerOption[] = (Array.isArray(value.options) ? value.options : [])
+    .map((option: any): AlmaHerdrAnswerOption | null => {
+      if (!option || typeof option !== 'object') return null
+      const label = text(option.label).trim()
+      if (!label) return null
+      return {
+        number: count(option.number),
+        label,
+        checked: option.checked === true ? true : option.checked === false ? false : null
+      }
+    })
+    .filter((option: AlmaHerdrAnswerOption | null): option is AlmaHerdrAnswerOption => option !== null)
+  const question = text(value.question).trim() || null
+  if (!question && !options.length) return null
+  return { question, options }
+}
+
+// Answering the choice on a chat's screen: an option number, some words, or just Enter. Alma parses
+// the screen itself, so a stale screen comes back as its own refusal instead of a wrong keypress.
+async function answerHerdrPrompt(base: string, input: { paneId?: unknown; option?: unknown; text?: unknown; submit?: unknown }): Promise<AlmaHerdrAnswer> {
+  const pane = required(input?.paneId, '终端会话 ID ').trim()
+  const submit = input?.submit === true
+  const rawOption = input?.option
+  let option: number | undefined
+  if (rawOption !== undefined && rawOption !== null && !(typeof rawOption === 'string' && !rawOption.trim())) {
+    const parsed = typeof rawOption === 'number' ? rawOption : Number(rawOption)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 20) throw new Error('选项编号看起来不对')
+    option = parsed
+  }
+  const words = typeof input?.text === 'string' ? input.text.trim() : ''
+  if (!submit && option === undefined && !words) throw new Error('先选一个选项编号，或直接提交')
+  const result = await api<any>(base, '/api/herdr/answer', 'POST', json({
+    pane,
+    option,
+    text: words || undefined,
+    submit
+  })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法回答这个会话')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || 'Alma 无法回答这个选择')
+  }
+  return { chosen: text(result?.chosen).trim() || null, next: mapHerdrPrompt(result?.next) }
+}
+
 // A pane's visible screen comes from herdr's own RPC. Reading it never types into the terminal.
 async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrScreen> {
   const pane = required(paneId, '终端会话 ID ').trim()
@@ -2272,6 +2321,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.send', async input => {
     const base = await baseUrl(orca)
     return sendHerdrTask(base, input)
+  })
+  orca.panels.handle('alma.herdr.answer', async input => {
+    const base = await baseUrl(orca)
+    return answerHerdrPrompt(base, input)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

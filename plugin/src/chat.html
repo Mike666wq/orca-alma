@@ -424,6 +424,19 @@
       </div>
       <p class="project-hint">只有空闲或完成的会话能接手；发送会消耗该 agent 自己的额度。</p>
     </form>
+    <form id="herdr-answer-form" class="herdr-form herdr-answer-form" hidden>
+      <div class="herdr-form-row">
+        <input id="herdr-answer-option" type="number" min="1" max="20" inputmode="numeric" placeholder="选项编号" aria-label="选项编号">
+        <input id="herdr-answer-text" type="text" placeholder="补充文字（可选）" aria-label="补充文字" autocomplete="off">
+      </div>
+      <div id="herdr-answer-error" class="dialog-error" role="alert" hidden></div>
+      <div class="herdr-form-actions">
+        <button type="submit" id="herdr-answer">回答</button>
+        <button type="button" id="herdr-answer-submit">提交</button>
+      </div>
+      <div id="herdr-answer-next" class="herdr-answer-next" hidden></div>
+      <p class="project-hint">回答屏幕上正在等待的选择；「提交」等于按回车。选项以屏幕上的为准，没有选择在等待时 Alma 会说明。</p>
+    </form>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>
