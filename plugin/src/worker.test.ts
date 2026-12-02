@@ -1910,6 +1910,50 @@ test('alma.memory.update keeps Alma\'s source, and alma.memory.delete accepts a 
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.workspaces keeps Alma order, maps panes and drops rows without ids', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/workspaces$/, () => ok({
+      workspaces: [
+        {
+          workspace_id: 'hc:w1', label: ' Alma-work ', folder: '/tmp/alma-work', chats: [
+            { pane_id: 'hc:t1', tab: ' doro ', agent: ' claude ', status: 'idle', title: 'Claude Code', cwd: '/tmp/alma-work', followed: true },
+            { pane_id: 'hc:t2', tab: '', agent: '', status: '', title: ' Codex ', cwd: null },
+            { pane_id: ' ' },
+            'nonsense'
+          ]
+        },
+        { workspace_id: 'hc:w2', label: '', folder: '/tmp/skate', chats: 'nope' },
+        { workspace_id: ' ' },
+        'nonsense'
+      ]
+    })]
+  ])
+  const data = await entry.worker.request('alma.herdr.workspaces', {})
+  assert.deepEqual(data.workspaces.map(workspace => workspace.id), ['hc:w1', 'hc:w2'])
+  assert.equal(data.workspaces[0].label, 'Alma-work')
+  assert.equal(data.workspaces[0].folder, '/tmp/alma-work')
+  // A pane without a name falls back to what its agent calls itself; a missing status reads unknown.
+  assert.deepEqual(data.workspaces[0].chats, [
+    { paneId: 'hc:t1', tab: 'doro', agent: 'claude', status: 'idle', title: 'Claude Code', cwd: '/tmp/alma-work', followed: true },
+    { paneId: 'hc:t2', tab: 'Codex', agent: null, status: 'unknown', title: 'Codex', cwd: null, followed: false }
+  ])
+  // A workspace without a label names itself after its folder; a broken chat list reads as empty.
+  assert.equal(data.workspaces[1].label, '/tmp/skate')
+  assert.deepEqual(data.workspaces[1].chats, [])
+  assert.ok(!JSON.stringify(data).includes('undefined'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.workspaces accepts an empty herdr and names an unreadable list', async () => {
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, () => ok({ workspaces: [] })]])
+  assert.deepEqual(await empty.worker.request('alma.herdr.workspaces', {}), { workspaces: [] })
+
+  const broken = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/workspaces$/, () => ok({ workspaces: null })]])
+  assert.equal(await broken.worker.request('alma.herdr.workspaces', {}).catch((error: Error) => error.message), 'Alma 返回的终端工作区无法读取')
+  assert.deepEqual(broken.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

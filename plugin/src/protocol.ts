@@ -287,6 +287,26 @@ export type AlmaSwarms = {
   agents: string[]
   swarms: AlmaSwarm[]
 }
+// A herdr workspace and the chats (panes) open in it. `agent` is null for a bare shell or a chat
+// whose agent exited; `tab` is the pane's name and `title` what the agent calls itself.
+export type AlmaHerdrChat = {
+  paneId: string
+  tab: string
+  agent: string | null
+  status: string
+  title: string
+  cwd: string | null
+  followed: boolean
+}
+export type AlmaHerdrWorkspace = {
+  id: string
+  label: string
+  folder: string
+  chats: AlmaHerdrChat[]
+}
+export type AlmaHerdrWorkspaces = {
+  workspaces: AlmaHerdrWorkspace[]
+}
 // One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
 // draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
 // on a semantic search answer.
@@ -525,6 +545,7 @@ export type AlmaRequests = {
   'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
+  'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

@@ -292,6 +292,22 @@ const shim = mode => `(() => {
           ]
         }
         ` : ''}
+        ${mode === 'herdr' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.workspaces ||= [
+          {
+            id: 'hc:w1', label: 'Alma-work', folder: '/tmp/alma-work', chats: [
+              { paneId: 'hc:t1', tab: '发布 0.21.0', agent: 'claude', status: 'idle', title: 'Claude Code', cwd: '/tmp/alma-work', followed: false },
+              { paneId: 'hc:t2', tab: '写文档', agent: 'codex', status: 'working', title: 'Codex', cwd: '/tmp/alma-work/sub', followed: true },
+              { paneId: 'hc:t3', tab: 'Shell', agent: null, status: 'unknown', title: '', cwd: null, followed: false }
+            ]
+          },
+          { id: 'hc:w2', label: 'skate-dev', folder: '/tmp/skate-dev', chats: [] }
+        ]
+        window.__smoke.workspaceRequests ||= 0
+        if (name === 'alma.herdr.workspaces') { window.__smoke.workspaceRequests += 1; return { workspaces: window.__smoke.workspaces } }
+        ` : ''}
         ${mode === 'memories' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -428,7 +444,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -467,7 +483,8 @@ const labels = {
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
   boards: 'read-only boards, per-column cards and needs-you with a worker shim',
-  memories: 'read-only memory list, paging and semantic search with a worker shim'
+  memories: 'read-only memory list, paging and semantic search with a worker shim',
+  herdr: 'herdr workspaces, expandable chats and statuses with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1737,6 +1754,93 @@ async function checkMemories() {
   }
 }
 
+// Herdr's workspaces sit under the swarm roster, read-only: a workspace row counts its chats and
+// free panes, expanding it draws each pane's name, agent and status, and collapsing keeps them
+// cached, so reopening a workspace asks Alma for nothing.
+async function checkHerdr() {
+  const label = 'herdr workspaces'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=herdr`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#herdr-workspaces .herdr-workspace').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the herdr workspaces did not load')
+    if ((await page.textContent('#herdr-heading')) !== '终端会话 · 2') return fail(`the heading reads ${await page.textContent('#herdr-heading')}`)
+    const names = await page.locator('#herdr-workspaces .herdr-workspace-name').allTextContents()
+    if (names.join(',') !== 'Alma-work,skate-dev') return fail(`the workspace order is ${names.join(',')}`)
+    const firstRow = page.locator('#herdr-workspaces .herdr-workspace').first()
+    const row = firstRow.locator('.herdr-workspace-row')
+    if ((await row.getAttribute('aria-expanded')) !== 'false') return fail('the workspace started expanded')
+    if ((await firstRow.locator('.herdr-workspace-count').textContent()) !== '3 个会话 · 1 空闲') return fail(`the workspace count reads ${await firstRow.locator('.herdr-workspace-count').textContent()}`)
+    if ((await firstRow.locator('.herdr-workspace-folder').textContent()) !== 'alma-work') return fail('the folder name did not render')
+    await row.click()
+    const expanded = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'Alma-work')
+      return item?.querySelector('.herdr-workspace-row')?.getAttribute('aria-expanded') === 'true' && item.querySelectorAll('.herdr-chat').length === 3
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('the chats did not expand')
+    const tabs = await firstRow.locator('.herdr-chat-tab').allTextContents()
+    if (tabs.join(',') !== '发布 0.21.0,写文档,Shell') return fail(`the chat order is ${tabs.join(',')}`)
+    const chats = firstRow.locator('.herdr-chat')
+    const statuses = await chats.locator('.herdr-chat-status').allTextContents()
+    if (statuses.join(',') !== '空闲,工作中,状态未知') return fail(`the statuses read ${statuses.join(',')}`)
+    if ((await chats.nth(1).locator('.herdr-chat-follow').textContent()) !== '跟随中') return fail('the followed chat is not marked')
+    if ((await chats.nth(2).locator('.herdr-chat-agent').textContent()) !== '无 agent') return fail('a bare shell did not read as no agent')
+    const panes = await chats.locator('.herdr-chat-pane').allTextContents()
+    if (panes.join(',') !== 'hc:t1,hc:t2,hc:t3') return fail(`the pane ids read ${panes.join(',')}`)
+    // Collapsing keeps the chats cached; reopening them asks Alma for nothing.
+    await row.click()
+    const collapsed = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'Alma-work')
+      return item?.querySelector('.herdr-workspace-row')?.getAttribute('aria-expanded') === 'false' && !item.querySelector('.herdr-chats')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!collapsed) return fail('the workspace did not collapse')
+    await row.click()
+    const reopened = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'Alma-work')
+      return item?.querySelectorAll('.herdr-chat').length === 3
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!reopened) return fail('the cached chats did not reopen')
+    const reads = await page.evaluate(() => window.__smoke.workspaceRequests)
+    if (reads !== 1) return fail(`expanding asked for the workspaces ${reads} times`)
+    // A workspace with no chats explains itself.
+    const emptyRow = page.locator('#herdr-workspaces .herdr-workspace', { hasText: 'skate-dev' })
+    await emptyRow.locator('.herdr-workspace-row').click()
+    const empty = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'skate-dev')
+      return item?.textContent.includes('这个工作区还没有会话')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('an empty workspace did not explain itself')
+    // An empty herdr explains itself too.
+    await page.evaluate(() => { window.__smoke.workspaces.length = 0 })
+    await page.click('#orchestration-refresh')
+    const emptyAll = await page.waitForFunction(() => document.querySelector('#herdr-workspaces')?.textContent.includes('还没有终端会话'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptyAll) return fail('an empty herdr did not explain itself')
+    // Read-only: no herdr route other than the workspace read was sent.
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
+    if (herdrRoutes.some(name => name !== 'alma.herdr.workspaces')) return fail(`a herdr route was sent: ${herdrRoutes.join(',')}`)
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse and the empty states all read only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1758,6 +1862,7 @@ try {
   await checkSwarms()
   await checkBoards()
   await checkMemories()
+  await checkHerdr()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

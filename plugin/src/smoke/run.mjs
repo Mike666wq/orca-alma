@@ -708,6 +708,42 @@ try {
     return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }
   })
 
+  await step('herdr workspaces and their chats match Alma, read-only', async () => {
+    const listed = await (await fetch(`${baseUrl}/api/herdr/workspaces`)).json()
+    const expected = (Array.isArray(listed?.workspaces) ? listed.workspaces : [])
+      .filter(workspace => workspace && typeof workspace.workspace_id === 'string' && workspace.workspace_id.trim())
+    const workspacesMark = await mark()
+    await page.click('#open-orchestration')
+    const read = await settled('alma.herdr.workspaces', workspacesMark)
+    assert(read?.ok, `alma.herdr.workspaces failed: ${read?.error}`)
+    assert(read.result.workspaces.length === expected.length, `the dialog lists ${read.result.workspaces.length} of ${expected.length} workspaces`)
+    assert(read.result.workspaces.map(workspace => workspace.id).join() === expected.map(workspace => workspace.workspace_id).join(), 'the workspace order does not follow Alma')
+    await page.waitForFunction(count => document.querySelectorAll('#herdr-workspaces .herdr-workspace').length === count, expected.length, { timeout: 10000 })
+    const heading = (await page.textContent('#herdr-heading')) || ''
+    assert(heading === (expected.length ? `终端会话 · ${expected.length}` : '终端会话'), `the herdr heading reads ${heading}`)
+    let chats = 0
+    if (expected.length === 0) {
+      assert(((await page.textContent('#herdr-workspaces')) || '').includes('还没有终端会话'), 'the empty herdr state is missing')
+    } else {
+      const first = expected[0]
+      const panes = (Array.isArray(first.chats) ? first.chats : [])
+        .filter(chat => chat && typeof chat.pane_id === 'string' && chat.pane_id.trim())
+      chats = panes.length
+      await page.locator('#herdr-workspaces .herdr-workspace-row').first().click()
+      await page.waitForFunction(count => document.querySelectorAll('#herdr-workspaces .herdr-workspace .herdr-chat').length === count, panes.length, { timeout: 10000 })
+      const drawn = await page.locator('#herdr-workspaces .herdr-workspace .herdr-chat-pane').allTextContents()
+      assert(drawn.join() === panes.map(chat => chat.pane_id).join(), 'the expanded chats do not follow Alma')
+    }
+    // The workspaces are read-only: no other herdr route was sent.
+    const requests = (await state()).requests.map(entry => entry.name)
+    const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
+    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces'), `a herdr route was sent: ${herdrRoutes.join(',')}`)
+    await shot('08j-herdr-workspaces')
+    await page.click('#close-orchestration')
+    await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+    return { workspaces: expected.length, chats }
+  })
+
   await step('the memory list matches Alma page by page, read-only', async () => {
     const listed = await (await fetch(`${baseUrl}/api/memories?limit=20&offset=0`)).json()
     const expectedIds = (Array.isArray(listed?.items) ? listed.items : [])

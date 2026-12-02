@@ -7,6 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
+  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1069,6 +1070,50 @@ async function getSwarms(base: string): Promise<AlmaSwarms> {
   }
 }
 
+// Herdr's workspaces hold the chats a person can hand work to. The list is read-only: `pane_id` is
+// the chat's identity, `tab` its human name, and an empty agent is a shell or an exited agent.
+function mapHerdrChat(item: any): AlmaHerdrChat | null {
+  if (!item || typeof item !== 'object') return null
+  const paneId = text(item.pane_id).trim()
+  if (!paneId) return null
+  const tab = text(item.tab).trim()
+  const title = text(item.title).trim()
+  const agent = text(item.agent).trim()
+  return {
+    paneId,
+    tab: tab || title || paneId,
+    agent: agent || null,
+    status: text(item.status).trim() || 'unknown',
+    title,
+    cwd: text(item.cwd).trim() || null,
+    followed: item.followed === true
+  }
+}
+
+function mapHerdrWorkspace(item: any): AlmaHerdrWorkspace | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.workspace_id).trim()
+  if (!id) return null
+  const label = text(item.label).trim()
+  const folder = text(item.folder).trim()
+  return {
+    id,
+    label: label || folder || id,
+    folder,
+    chats: Array.isArray(item.chats)
+      ? item.chats.map(mapHerdrChat).filter((chat: AlmaHerdrChat | null): chat is AlmaHerdrChat => chat !== null)
+      : []
+  }
+}
+
+async function getHerdrWorkspaces(base: string): Promise<AlmaHerdrWorkspaces> {
+  const result = await api<any>(base, '/api/herdr/workspaces')
+  if (!Array.isArray(result?.workspaces)) throw new Error('Alma 返回的终端工作区无法读取')
+  return {
+    workspaces: result.workspaces.map(mapHerdrWorkspace).filter((workspace: AlmaHerdrWorkspace | null): workspace is AlmaHerdrWorkspace => workspace !== null)
+  }
+}
+
 // Alma stores a memory's extra fields as one bag; the panel draws only the source, durability and
 // tags, so everything else stays in the worker. Older rows may hold that bag as a JSON string.
 function memoryMetadata(value: unknown): Record<string, any> {
@@ -2110,7 +2155,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     return getSwarms(base)
   })
-  // Alma's memory store: a page of it, or a semantic search. Read-only: nothing adds or deletes one.
+  orca.panels.handle('alma.herdr.workspaces', async () => {
+    const base = await baseUrl(orca)
+    return getHerdrWorkspaces(base)
+  })
+  // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {
     const base = await baseUrl(orca)
     return getMemories(base, limit, offset)

@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.20.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.21.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -48,6 +48,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them, read-only: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
@@ -548,6 +549,31 @@ roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`
   button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Steering a swarm
   belongs to Alma's own swarm panel.
 
+### Herdr workspaces (终端会话)
+
+Under the swarm roster, **终端会话** lists the herdr workspaces Alma can hand work to and the
+chats open in them, read-only, from `GET /api/herdr/workspaces` (one worker answer,
+`alma.herdr.workspaces`).
+
+- A workspace row shows its label, `n 个会话 · m 空闲` (a chat counts as free when its status is
+  `idle` or `done`) and its folder's last path segment; the full folder is the row's tooltip.
+  Clicking it expands the chats, and collapsing keeps them cached, so reopening asks Alma for
+  nothing.
+- A chat row shows its tab name, pane id (`hc:t1`), agent, and a status chip (`空闲`, `完成`,
+  `工作中`, `等待`, `等待你`, `启动中`, `已停止`, `出错`, `状态未知`), plus `跟随中` when Alma is
+  following it. A pane with no agent — a bare shell or an agent that exited — reads `无 agent`
+  rather than vanishing. The full `cwd` is the row's tooltip when it differs from the workspace.
+- An empty workspace says `这个工作区还没有会话`; an empty herdr says `还没有终端会话` (or
+  `Herdr 离线，暂无终端会话` when the roster already knows herdr is unreachable). The list is read
+  on open and on refresh, not by the four-second poll.
+- **Nothing here writes**: there is no new-chat, send, answer, follow, run, keys, close or
+  workspace button, and the worker never builds a mutating herdr route. Launching a coding chat
+  belongs to Alma's own herdr panel for now.
+- A workspace without an id is dropped and one without a label names itself after its folder; a
+  chat without a pane id is dropped, its name falls back to what the agent calls itself and then
+  to the pane id, and a missing status reads `unknown`. A list that is not an array is
+  `Alma 返回的终端工作区无法读取`.
+
 ### Memories (记忆)
 
 The thread menu's **记忆** opens Alma's long-term memory store. Memory is what Alma keeps between
@@ -642,6 +668,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
+        │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
         │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
         │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
@@ -805,6 +832,29 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.21.0 — herdr workspaces
+
+- **终端会话** in the **编排** dialog lists herdr's workspaces and the coding chats open in them,
+  read-only: each workspace's label, folder and `n 个会话 · m 空闲`, expanding to its panes with
+  their tab name, pane id, agent and status chip (`空闲`, `完成`, `工作中`, `等待`, `等待你`,
+  `启动中`, `已停止`, `出错`, `状态未知`), plus `跟随中` for a followed chat. A bare shell reads
+  `无 agent`; an empty workspace and an empty or offline herdr each explain themselves.
+- The new worker request `alma.herdr.workspaces` reads `GET /api/herdr/workspaces` and keeps
+  Alma's order. It drops a workspace without an id (label falling back to the folder and then the
+  id) and a chat without a pane id (name falling back to the agent's title and then the pane id),
+  reads a missing status as `unknown`, and raises `Alma 返回的终端工作区无法读取` when the list is
+  not an array. Collapsing a workspace keeps its chats, and nothing sends a herdr write.
+- Verified 2026-12-02 from this tree: 80 plugin tests passed (two new: the workspace and pane
+  mapping with fallbacks and row dropping, and the empty/unreadable list). TypeScript reported
+  zero errors. `orca plugin check` was valid with no errors or warnings. All twenty-four startup
+  checks passed, including the new herdr check (order, counts, expansion, statuses, the followed
+  mark, a bare shell, cached collapse, both empty states and no other herdr route). The live
+  browser smoke run passed all 26 checks: a new step compares the workspace order with
+  `GET /api/herdr/workspaces`, expands the first workspace and compares its pane ids
+  (`08j-herdr-workspaces.png`). This machine has two workspaces (one with a single chat and one
+  with nineteen), so the live run exercised both an expanded chat and a collapsed workspace. The
+  live run writes nothing to herdr.
 
 ### 0.20.0 — writing memories
 
@@ -1394,7 +1444,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0` and `v0.20.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0` and `v0.21.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

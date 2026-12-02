@@ -504,6 +504,25 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .swarm-count[data-kind="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .swarm-count[data-kind="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
 .swarm-meta { color: var(--muted); font-size: 9.5px; }
+/* Herdr workspaces and their chats: read-only, one workspace expanding to its panes. */
+.herdr-workspaces { display: grid; gap: 3px; }
+.herdr-workspace { border: 1px solid transparent; border-radius: 8px; }
+.herdr-workspace:hover { border-color: var(--line); background: var(--hover); }
+.herdr-workspace-row { display: flex; align-items: baseline; gap: 6px; width: 100%; padding: 5px 6px; text-align: left; background: none; color: inherit; }
+.herdr-workspace-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.herdr-workspace-count { flex: none; color: var(--muted); font-size: 10px; }
+.herdr-workspace-folder { flex: none; margin-left: auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 9.5px; }
+.herdr-chats { display: grid; gap: 2px; padding: 2px 6px 6px 14px; }
+.herdr-chat { padding: 3px 4px; border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
+.herdr-chat-main { display: grid; gap: 1px; min-width: 0; }
+.herdr-chat-tab { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+.herdr-chat-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; color: var(--muted); font-size: 9.5px; }
+.herdr-chat-pane { font-variant-numeric: tabular-nums; }
+.herdr-chat-status { padding: 0 5px; border-radius: 999px; background: var(--hover); font-weight: 600; }
+.herdr-chat-status[data-state="working"] { background: var(--accent-soft); color: var(--accent); }
+.herdr-chat-status[data-state="blocked"], .herdr-chat-status[data-state="waiting"] { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+.herdr-chat-status[data-state="done"], .herdr-chat-status[data-state="idle"] { background: color-mix(in srgb, var(--good) 12%, transparent); color: var(--good); }
+.herdr-chat-follow { color: var(--accent); }
 /* Boards: read-only rows above the routines, each expanding to its cards grouped by column. */
 .boards-list { display: grid; gap: 3px; }
 .board-item { border: 1px solid transparent; border-radius: 8px; }

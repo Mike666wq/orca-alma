@@ -63,7 +63,10 @@ const state = {
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
-    swarms: null, swarmLoading: false, swarmError: ''
+    swarms: null, swarmLoading: false, swarmError: '',
+    // Herdr's workspaces and the chats in them, also read-only. `herdrOpen` says which workspace is
+    // expanded; a workspace's chats stay cached when it collapses.
+    herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -2039,6 +2042,93 @@ async function loadSwarms() {
   } finally {
     dialogState.swarmLoading = false
     renderSwarms()
+    // The empty terminal list says "Herdr 离线" when the roster knows it, so redraw it too.
+    renderHerdr()
+  }
+}
+
+// Herdr's workspaces hold the chats a person can hand work to. Read-only like the roster: the panel
+// draws the panes Alma already runs, and a workspace collapses with its chats cached.
+const herdrStatusLabels = {
+  idle: '空闲', done: '完成', working: '工作中', waiting: '等待', blocked: '等待你',
+  starting: '启动中', stopped: '已停止', error: '出错', unknown: '状态未知'
+}
+const folderName = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path
+
+function herdrChatRow(chat) {
+  const row = make('div', '', 'herdr-chat')
+  const main = make('div', '', 'herdr-chat-main')
+  main.append(make('span', chat.tab, 'herdr-chat-tab'))
+  const meta = make('div', '', 'herdr-chat-meta')
+  meta.append(make('span', chat.paneId, 'herdr-chat-pane'))
+  meta.append(make('span', chat.agent || '无 agent', 'herdr-chat-agent'))
+  const status = make('span', herdrStatusLabels[chat.status] || chat.status, 'herdr-chat-status')
+  status.dataset.state = chat.status
+  meta.append(status)
+  if (chat.followed) meta.append(make('span', '跟随中', 'herdr-chat-follow'))
+  main.append(meta)
+  row.append(main)
+  if (chat.cwd) row.title = chat.cwd
+  return row
+}
+
+function herdrWorkspaceRow(workspace) {
+  const dialogState = state.orchestrationDialog
+  const open = dialogState.herdrOpen[workspace.id] === true
+  const item = make('div', '', 'herdr-workspace')
+  item.setAttribute('role', 'listitem')
+  const row = make('button', '', 'herdr-workspace-row')
+  row.type = 'button'
+  row.setAttribute('aria-expanded', String(open))
+  row.append(make('span', workspace.label, 'herdr-workspace-name'))
+  const free = workspace.chats.filter(chat => chat.status === 'idle' || chat.status === 'done').length
+  row.append(make('span', `${workspace.chats.length} 个会话 · ${free} 空闲`, 'herdr-workspace-count'))
+  if (workspace.folder) row.append(make('span', folderName(workspace.folder), 'herdr-workspace-folder'))
+  row.title = workspace.folder || workspace.label
+  row.onclick = () => {
+    dialogState.herdrOpen[workspace.id] = !open
+    renderHerdr()
+  }
+  item.append(row)
+  if (open) {
+    const list = make('div', '', 'herdr-chats')
+    list.append(...(workspace.chats.length ? workspace.chats.map(herdrChatRow) : [make('div', '这个工作区还没有会话', 'nav-empty')]))
+    item.append(list)
+  }
+  return item
+}
+
+function renderHerdr() {
+  const dialogState = state.orchestrationDialog
+  const data = dialogState.herdr
+  $('herdr-heading').textContent = data ? `终端会话 · ${data.workspaces.length}` : '终端会话'
+  $('herdr-workspaces-error').textContent = dialogState.herdrError
+  $('herdr-workspaces-error').hidden = !dialogState.herdrError
+  const children = []
+  if (!data) {
+    children.push(make('div', dialogState.herdrLoading ? '正在读取 Herdr…' : '', 'nav-empty'))
+  } else if (!data.workspaces.length) {
+    const offline = dialogState.swarms?.online === false
+    children.push(make('div', offline ? 'Herdr 离线，暂无终端会话' : '还没有终端会话。在 Alma 里打开一个 herdr 终端后会显示。', 'nav-empty'))
+  } else {
+    children.push(...data.workspaces.map(herdrWorkspaceRow))
+  }
+  $('herdr-workspaces').replaceChildren(...children)
+}
+
+async function loadHerdr() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.herdrLoading) return
+  dialogState.herdrLoading = true
+  dialogState.herdrError = ''
+  renderHerdr()
+  try {
+    dialogState.herdr = await call('alma.herdr.workspaces')
+  } catch (error) {
+    dialogState.herdrError = `读取终端会话失败：${errorText(error)}`
+  } finally {
+    dialogState.herdrLoading = false
+    renderHerdr()
   }
 }
 
@@ -2173,6 +2263,8 @@ function openOrchestrationDialog() {
   dialogState.boardOpen = {}
   dialogState.boardBusy = ''
   dialogState.swarmError = ''
+  dialogState.herdrError = ''
+  dialogState.herdrOpen = {}
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
@@ -2180,6 +2272,7 @@ function openOrchestrationDialog() {
   void loadRoutines()
   void loadBoards()
   void loadSwarms()
+  void loadHerdr()
   startOrchestrationPoll()
   $('dispatch-task').focus()
 }
@@ -2192,6 +2285,7 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.routineConfirm = ''
   state.orchestrationDialog.boardBusy = ''
   state.orchestrationDialog.boardOpen = {}
+  state.orchestrationDialog.herdrOpen = {}
   orchestrationDialog.close()
   $('open-orchestration').focus()
 }
@@ -3670,7 +3764,7 @@ promptsDialog.addEventListener('cancel', event => {
 })
 $('open-orchestration').onclick = openOrchestrationDialog
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms(); void loadHerdr() }
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
