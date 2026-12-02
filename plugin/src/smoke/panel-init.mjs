@@ -1089,6 +1089,32 @@ const shim = (mode, config = {}) => `(() => {
           return { uri: 'alma://screen/notes', mimeType: 'text/plain', text: '第一行\\n第二行\\n第三行', binary: false, size: 11 }
         }
         ` : ''}
+        ${mode === 'providers' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: no key, URL or headers, only whether a key exists.
+        window.__smoke.providers ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          list: [
+            { id: 'deepseek', name: 'DeepSeek', type: 'deepseek', enabled: true, keyConfigured: true, updatedAt: 1700000000000, models: [
+              { id: 'deepseek-flash', name: 'deepseek-flash', enabled: true, contextWindow: 1048576, vision: true, functionCalling: true, reasoning: true },
+              { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', enabled: false, contextWindow: 65536, vision: false, functionCalling: true, reasoning: false }
+            ] },
+            { id: 'Local', name: 'Local', type: 'custom', enabled: false, keyConfigured: false, updatedAt: null, models: [
+              { id: 'llama', name: 'Llama', enabled: true, contextWindow: null, vision: false, functionCalling: false, reasoning: false }
+            ] }
+          ],
+          reads: 0, fails: false
+        }
+        const providers = window.__smoke.providers
+        if (name === 'alma.catalog') return { threads: providers.catalogThreads, workspaces: providers.catalogWorkspaces }
+        if (name === 'alma.providers') {
+          providers.reads += 1
+          if (providers.fails) throw new Error('烟雾测试：模型供应商读取失败')
+          return { providers: providers.list.map(item => ({ ...item, models: item.models.map(model => ({ ...model })) })) }
+        }
+        ` : ''}
         ${mode === 'rearview' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1266,7 +1292,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -4965,6 +4991,74 @@ async function checkMcp() {
   }
 }
 
+async function checkProviders() {
+  const label = 'providers'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=providers`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The seventh footer button must stay clickable at the narrowest panel width.
+    if (!(await page.locator('#open-providers').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-providers').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    await page.click('#open-providers')
+    const opened = await page.waitForFunction(() => document.querySelector('#providers-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#providers-list .provider-row').length === 2, null, { timeout: 5000 })
+    if ((await page.textContent('#providers-summary')) !== '2 个供应商 · 2 个已启用模型') return fail(`the summary reads ${await page.textContent('#providers-summary')}`)
+    // Each row carries its enabled badge, type, model counts and whether a key is present, but no
+    // key, URL or header ever reached the panel.
+    const first = page.locator('#providers-list .provider-row', { hasText: 'DeepSeek' })
+    const firstText = await first.innerText()
+    if (!firstText.includes('已启用') || !firstText.includes('deepseek · 1/2 个模型 · 已配置密钥')) return fail(`the first row reads ${JSON.stringify(firstText)}`)
+    const second = page.locator('#providers-list .provider-row', { hasText: 'Local' })
+    const secondText = await second.innerText()
+    if (!secondText.includes('未启用') || !secondText.includes('custom · 1/1 个模型 · 未配置密钥')) return fail(`the second row reads ${JSON.stringify(secondText)}`)
+    // 模型 expands the cached list: each model's name, id, enabled badge, context window and
+    // capabilities; a second click collapses it without another read.
+    await first.locator('.provider-toggle').click()
+    const expanded = await page.waitForFunction(() => document.querySelectorAll('#providers-list .provider-row:nth-child(1) .provider-model').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('模型 did not expand the row\'s models')
+    const modelsText = await first.locator('.provider-models').innerText()
+    if (!modelsText.includes('deepseek-v4-pro') || !modelsText.includes('DeepSeek V4 Pro')) return fail(`the models read ${JSON.stringify(modelsText)}`)
+    if (!modelsText.includes('上下文 1.0M · 视觉 · 工具 · 推理') || !modelsText.includes('上下文 66K · 工具')) return fail('the model facts are wrong')
+    if ((await first.locator('.provider-model').count()) !== 2 || (await first.locator('.provider-model-badge').count()) !== 2 || (await first.locator('.provider-model-badge.on').count()) !== 1) return fail('the model badges are wrong')
+    if ((await page.evaluate(() => window.__smoke.providers.reads)) !== 1) return fail('expanding sent another read')
+    await first.locator('.provider-toggle').click()
+    const collapsed = await page.waitForFunction(() => document.querySelectorAll('#providers-list .provider-models').length === 0, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!collapsed) return fail('a second click did not collapse the models')
+    // A failed read explains itself and offers 重试; the retry loads the rows and hides the error.
+    await page.evaluate(() => { window.__smoke.providers.fails = true })
+    await page.click('#providers-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#providers-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取模型供应商失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed provider read was not explained')
+    if (!(await page.locator('.provider-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.providers.fails = false })
+    await page.click('.provider-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#providers-list .provider-row').length === 2 && document.querySelector('#providers-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the rows')
+    await page.click('#close-providers')
+    await page.waitForFunction(() => !document.querySelector('#providers-dialog')?.open, null, { timeout: 5000 })
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.providers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
+    const writes = requests.filter(name => !/^alma\.(providers|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the seventh footer button opens the dialog, both rows carry badges, counts and key state, 模型 expands the cached models with their facts and badges, and a failed read retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkRearview() {
   const label = 'rearview'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -5168,6 +5262,7 @@ try {
   await checkTrash()
   await checkLoops()
   await checkMcp()
+  await checkProviders()
   await checkRearview()
   await checkTraces()
 } finally {

@@ -616,6 +616,18 @@ export type AlmaMcpResource = {
 export type AlmaMcpResourceContent = {
   uri: string; mimeType: string; text: string; binary: boolean; size: number | null
 }
+// One model a provider offers, with only what a chooser shows: its identity, whether Alma has it
+// enabled, and the capabilities that usually decide a fit. Pricing stays in the worker.
+export type AlmaProviderModel = {
+  id: string; name: string; enabled: boolean; contextWindow: number | null
+  vision: boolean; functionCalling: boolean; reasoning: boolean
+}
+// One model provider Alma has configured. Its api key, base URL, headers, ACP command and account
+// ids never cross; only whether a key is present.
+export type AlmaProvider = {
+  id: string; name: string; type: string; enabled: boolean; keyConfigured: boolean
+  models: AlmaProviderModel[]; updatedAt: number | null
+}
 // Alma's rearview bookkeeping: how many turns the ledger holds and where its milestones are.
 export type AlmaRearviewStatus = {
   count: number; lastMilestone: number; nextMilestone: number | null; pendingAck: boolean
@@ -1092,6 +1104,9 @@ export type AlmaRequests = {
   // Read-only: one MCP resource's content, addressed by its server and uri. Text crosses with its
   // newlines; a binary resource crosses as its size alone, never its blob.
   'alma.mcp.resource': { input: { server: string; uri: string }; output: AlmaMcpResourceContent }
+  // Read-only: Alma's model providers and the models each offers, with Alma's enabled set marked.
+  // Keys, base URLs, headers, ACP commands and account ids never cross.
+  'alma.providers': { input: Record<string, never>; output: { providers: AlmaProvider[] } }
   // Read-only: Alma's rearview ledger — the counts and milestones behind it, the whole ledger's
   // totals, and its newest turns. The ledger records fixed waypoints and marks only: no prompt,
   // output, argument or identity crosses.

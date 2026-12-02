@@ -5433,6 +5433,91 @@ test('alma.mcp.resource reads one resource by server and uri, keeps text newline
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.providers reads one path, marks Alma\'s enabled models and never carries a key or config', async () => {
+  const providers = [
+    {
+      id: 'deepseek', name: 'DeepSeek', type: 'deepseek',
+      // `models` is the enabled set; a blank entry is not a model.
+      models: ['deepseek-flash', '  '],
+      availableModels: [
+        { id: 'deepseek-flash', name: 'deepseek-flash', capabilities: { contextWindow: 1048576, vision: true, functionCalling: true, reasoning: true, pricing: { input: 0.15 } } },
+        { id: 'deepseek-v4-pro', name: '  DeepSeek V4 Pro  ', capabilities: { contextWindow: '65536', vision: false, functionCalling: true } }
+      ],
+      apiKey: 'SECRET-KEY', baseURL: 'https://api.SECRET.example', customHeaders: { Authorization: 'SECRET-HEADER' },
+      acpCommand: 'SECRET-ACP', acpArgs: ['SECRET-ARG'], copilotAccountId: 'SECRET-ACCOUNT',
+      enabled: true, updatedAt: '2026-01-02T00:00:00.000Z', internal: 'SECRET-ROW'
+    },
+    // Only a name: it becomes the id too. An enabled model missing from availableModels still
+    // appears, without capabilities; `enabled` is trusted only on an exact true.
+    { name: 'Local', models: ['llama', 'ghost'], availableModels: [{ id: 'llama', name: 'Llama', capabilities: {} }], enabled: 'true' },
+    // Only an id, with neither list in a usable shape.
+    { id: 'by-id', type: '', models: 'not an array', availableModels: 'nope' },
+    // Nothing to name it, so it is dropped; a non-object row is dropped too.
+    { name: '   ' },
+    'not an object'
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/providers$/, () => ok(providers)]
+  ])
+  const result = await entry.worker.request('alma.providers', {}) as { providers: any[] }
+  assert.deepEqual(entry.calls.filter(call => call.path === '/api/providers').map(call => `${call.method} ${call.path}`), ['GET /api/providers'])
+  assert.deepEqual(result.providers, [
+    {
+      id: 'deepseek', name: 'DeepSeek', type: 'deepseek', enabled: true, keyConfigured: true,
+      models: [
+        { id: 'deepseek-flash', name: 'deepseek-flash', enabled: true, contextWindow: 1048576, vision: true, functionCalling: true, reasoning: true },
+        { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', enabled: false, contextWindow: 65536, vision: false, functionCalling: true, reasoning: false }
+      ],
+      updatedAt: Date.parse('2026-01-02T00:00:00.000Z')
+    },
+    {
+      id: 'Local', name: 'Local', type: '', enabled: false, keyConfigured: false,
+      models: [
+        { id: 'llama', name: 'Llama', enabled: true, contextWindow: null, vision: false, functionCalling: false, reasoning: false },
+        { id: 'ghost', name: 'ghost', enabled: true, contextWindow: null, vision: false, functionCalling: false, reasoning: false }
+      ],
+      updatedAt: null
+    },
+    { id: 'by-id', name: 'by-id', type: '', enabled: false, keyConfigured: false, models: [], updatedAt: null }
+  ])
+  // No key, base URL, header, ACP command or account id reaches the panel.
+  assert.ok(!JSON.stringify(result).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.providers bounds the list and every field and keeps Alma\'s message for a failed read', async () => {
+  const many = Array.from({ length: 60 }, (_, index) => ({ id: `p${index}`, name: `Provider ${index}` }))
+  const wide = [{
+    id: 'w'.repeat(200), name: 'n'.repeat(200), type: 't'.repeat(100),
+    availableModels: Array.from({ length: 350 }, (_, index) => ({ id: `m${index}`.padEnd(300, 'x'), name: 'N'.repeat(300) }))
+  }]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/providers$/, () => ok(many)]
+  ])
+  const capped = await entry.worker.request('alma.providers', {}) as { providers: any[] }
+  assert.equal(capped.providers.length, 50)
+
+  const long = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/providers$/, () => ok(wide)]
+  ])
+  const bounded = await long.worker.request('alma.providers', {}) as { providers: any[] }
+  assert.equal(bounded.providers.length, 1)
+  assert.equal(bounded.providers[0].id.length, 80)
+  assert.equal(bounded.providers[0].name.length, 120)
+  assert.equal(bounded.providers[0].type.length, 40)
+  assert.equal(bounded.providers[0].models.length, 300)
+  assert.equal(bounded.providers[0].models[0].id.length, 200)
+  assert.equal(bounded.providers[0].models[0].name.length, 200)
+
+  const malformed = await mount([...catalogRoutes(), [/^GET \/api\/providers$/, () => ok({ providers: [] })]])
+  assert.equal(await malformed.worker.request('alma.providers', {}).catch((error: Error) => error.message), 'Alma 返回的模型供应商列表无法读取')
+  const down = await mount([...catalogRoutes(), [/^GET \/api\/providers$/, () => ({ status: 500, body: { error: 'provider store is unavailable' } })]])
+  assert.equal(await down.worker.request('alma.providers', {}).catch((error: Error) => error.message), 'provider store is unavailable')
+})
+
 test('alma.rearview reads status, stats and the newest entries in that order and maps every field', async () => {
   const entries = [
     { i: 'rv_a', t: '2026-12-02T20:44Z', c: 'turn>bash>read', m: '✓', x: { threadId: 't1' }, prompt: 'SECRET-PROMPT', output: 'SECRET-OUTPUT' },

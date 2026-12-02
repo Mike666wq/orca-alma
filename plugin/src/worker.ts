@@ -18,7 +18,7 @@ import type {
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
   AlmaThreadTrace, AlmaTraceStep,
   AlmaLoop,
-  AlmaMcpServer, AlmaMcpTool, AlmaMcpResource, AlmaMcpResourceContent,
+  AlmaMcpServer, AlmaMcpTool, AlmaMcpResource, AlmaMcpResourceContent, AlmaProvider, AlmaProviderModel,
   AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -976,6 +976,84 @@ async function getMcpResource(base: string, server: string, uri: string): Promis
     binary,
     size
   }
+}
+
+// Alma's model providers, read-only. A provider's record holds its api key, base URL, headers, ACP
+// command and account ids, so none of those crosses: a row carries only its identity, whether Alma
+// has it enabled, whether a key is present, and the models it offers. `models` is the enabled set
+// and `availableModels` the full list; a model present only in the first is still drawn.
+const providerLimits = { providers: 50, models: 300 }
+const providerIdMax = 80
+const providerNameMax = 120
+const providerTypeMax = 40
+const providerModelIdMax = 200
+const providerModelNameMax = 200
+
+const providerFlag = (value: unknown): boolean => value === true
+
+// A context window is a positive token count; anything else means Alma did not give one.
+function providerWindow(value: unknown): number | null {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? Math.trunc(number) : null
+}
+
+async function getProviders(base: string): Promise<{ providers: AlmaProvider[] }> {
+  const rows = await api<any>(base, '/api/providers')
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的模型供应商列表无法读取')
+  const providers: AlmaProvider[] = []
+  let totalModels = 0
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const rawId = activityText(row.id, providerIdMax)
+    const rawName = activityText(row.name, providerNameMax)
+    if (!rawId && !rawName) continue
+    // Either half may be missing; the other names the provider, with that field's own bound.
+    const id = rawId || rawName.slice(0, providerIdMax)
+    const name = rawName || rawId
+    const enabledIds = new Set<string>(
+      (Array.isArray(row.models) ? row.models : [])
+        .slice(0, providerLimits.models)
+        .map((value: unknown) => activityText(value, providerModelIdMax))
+        .filter((value: string) => value !== '')
+    )
+    const models: AlmaProviderModel[] = []
+    const available = Array.isArray(row.availableModels) ? row.availableModels : []
+    for (const entry of available) {
+      if (totalModels + models.length >= providerLimits.models) break
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const modelId = activityText(entry.id, providerModelIdMax)
+      if (!modelId) continue
+      const capabilities = entry.capabilities && typeof entry.capabilities === 'object' && !Array.isArray(entry.capabilities) ? entry.capabilities : {}
+      models.push({
+        id: modelId,
+        name: activityText(entry.name, providerModelNameMax) || modelId,
+        enabled: enabledIds.has(modelId),
+        contextWindow: providerWindow(capabilities.contextWindow),
+        vision: providerFlag(capabilities.vision),
+        functionCalling: providerFlag(capabilities.functionCalling),
+        reasoning: providerFlag(capabilities.reasoning)
+      })
+    }
+    // An enabled model Alma did not list as available still exists; draw it without capabilities.
+    const seen = new Set(models.map(model => model.id))
+    for (const modelId of enabledIds) {
+      if (totalModels + models.length >= providerLimits.models) break
+      if (seen.has(modelId)) continue
+      models.push({ id: modelId, name: modelId, enabled: true, contextWindow: null, vision: false, functionCalling: false, reasoning: false })
+    }
+    totalModels += models.length
+    providers.push({
+      id,
+      name,
+      type: activityText(row.type, providerTypeMax),
+      enabled: providerFlag(row.enabled),
+      keyConfigured: typeof row.apiKey === 'string' && row.apiKey.trim() !== '',
+      models,
+      updatedAt: stamp(row.updatedAt)
+    })
+    if (providers.length === providerLimits.providers || totalModels >= providerLimits.models) break
+  }
+  return { providers }
 }
 
 // Alma's rearview ledger, read-only. It records one row per turn: the fixed waypoints that turn
@@ -4975,6 +5053,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const address = required(uri, '资源地址')
     return getMcpResource(base, name, address)
   })
+  // Alma's model providers and the models each offers. Read-only; the api keys, base URLs, headers
+  // and account ids are dropped in the worker.
+  orca.panels.handle('alma.providers', async () => getProviders(await baseUrl(orca)))
   // Alma's rearview ledger: its counts, the whole ledger's totals and the newest rows. Read-only;
   // the ledger itself carries no prompt, output, argument or identity.
   orca.panels.handle('alma.rearview', async () => getRearview(await baseUrl(orca)))

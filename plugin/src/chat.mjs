@@ -16,6 +16,7 @@ const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
 const mcpDialog = $('mcp-dialog')
+const providersDialog = $('providers-dialog')
 const rearviewDialog = $('rearview-dialog')
 const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
@@ -80,6 +81,10 @@ const state = {
   // refresh, never cached between opens. `open` maps a server id to whether its cached tools are
   // expanded; the tools arrived with the same read, so expanding never asks Alma again.
   mcp: { servers: [], tools: [], resources: [], loading: false, error: '', open: {}, openResources: {}, reads: {} },
+  // Alma's model providers and the models each offers, read on every open and refresh, never
+  // cached. `open` maps a provider id to whether its cached model list is expanded; the models
+  // arrived with the same read, so expanding never asks Alma again.
+  providers: { list: [], loading: false, error: '', open: {} },
   // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
@@ -2480,6 +2485,119 @@ function closeMcpDialog() {
   state.mcp.reads = {}
   mcpDialog.close()
   $('open-mcp').focus()
+}
+
+// Alma's model providers, read-only. The worker drops every provider's api key, base URL, headers
+// and account ids, so a row can only show its identity, whether it is enabled, whether a key is
+// present, and the models it offers. The models came with the same read and stay cached: expanding
+// a row never asks Alma again.
+function providerRow(provider) {
+  const row = make('article', '', 'provider-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.providerId = provider.id
+  const head = make('div', '', 'provider-head')
+  head.append(make('b', provider.name), make('span', provider.enabled ? '已启用' : '未启用', provider.enabled ? 'provider-badge on' : 'provider-badge'))
+  const enabled = provider.models.filter(model => model.enabled).length
+  const meta = [provider.type, `${enabled}/${provider.models.length} 个模型`, provider.keyConfigured ? '已配置密钥' : '未配置密钥'].filter(Boolean).join(' · ')
+  row.append(head, make('div', meta, 'provider-meta'))
+  if (provider.models.length) {
+    const open = !!state.providers.open[provider.id]
+    const toggle = button('模型', 'provider-toggle', () => {
+      state.providers.open[provider.id] = !state.providers.open[provider.id]
+      renderProviders()
+    })
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.setAttribute('aria-label', `${open ? '收起' : '查看'} ${provider.name} 的模型`)
+    row.append(toggle)
+    if (open) {
+      const box = make('div', '', 'provider-models')
+      for (const model of provider.models) box.append(providerModelItem(model))
+      row.append(box)
+    }
+  }
+  return row
+}
+
+function providerModelItem(model) {
+  const item = make('div', '', 'provider-model')
+  const head = make('div', '', 'provider-model-head')
+  head.append(make('b', model.name), make('span', model.enabled ? '已启用' : '未启用', model.enabled ? 'provider-model-badge on' : 'provider-model-badge'))
+  item.append(head)
+  if (model.name !== model.id) item.append(make('div', model.id, 'provider-model-id'))
+  const facts = [
+    model.contextWindow === null ? '' : `上下文 ${formatTokens(model.contextWindow)}`,
+    model.vision ? '视觉' : '',
+    model.functionCalling ? '工具' : '',
+    model.reasoning ? '推理' : ''
+  ].filter(Boolean).join(' · ')
+  if (facts) item.append(make('div', facts, 'provider-model-meta'))
+  return item
+}
+
+function renderProviders() {
+  const dialogState = state.providers
+  const count = dialogState.list.length
+  const enabled = dialogState.list.reduce((total, provider) => total + provider.models.filter(model => model.enabled).length, 0)
+  $('providers-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !count ? '读取失败'
+    : count ? `${count} 个供应商 · ${enabled} 个已启用模型` : 'Alma 还没有配置模型供应商'
+  const error = $('providers-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'provider-retry', () => void refreshProvidersDialog()))
+  }
+  const list = $('providers-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取模型供应商…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', 'Alma 还没有配置模型供应商', 'nav-empty')]))
+    return
+  }
+  list.replaceChildren(...dialogState.list.map(providerRow))
+}
+
+async function refreshProvidersDialog() {
+  const dialogState = state.providers
+  dialogState.loading = true
+  dialogState.error = ''
+  // A refresh re-reads the providers, so every expansion collapses.
+  dialogState.open = {}
+  renderProviders()
+  try {
+    const result = await call('alma.providers')
+    if (!Array.isArray(result?.providers)) throw new Error('Alma 返回的模型供应商列表无法读取')
+    dialogState.list = result.providers
+  } catch (error) {
+    dialogState.list = []
+    dialogState.error = `读取模型供应商失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  if (!providersDialog.open) return
+  renderProviders()
+}
+
+function openProvidersDialog() {
+  state.providers.list = []
+  state.providers.loading = false
+  state.providers.error = ''
+  state.providers.open = {}
+  renderProviders()
+  if (!providersDialog.open) providersDialog.showModal()
+  $('close-providers').focus()
+  void refreshProvidersDialog()
+}
+
+function closeProvidersDialog() {
+  state.providers.list = []
+  state.providers.loading = false
+  state.providers.error = ''
+  state.providers.open = {}
+  providersDialog.close()
+  $('open-providers').focus()
 }
 
 // Alma's rearview ledger, read-only. The worker maps the fixed waypoint keys and mark characters,
@@ -8273,6 +8391,13 @@ mcpDialog.addEventListener('cancel', () => {
   state.mcp.reads = {}
 })
 mcpDialog.addEventListener('close', () => $('open-mcp').focus())
+$('open-providers').onclick = openProvidersDialog
+$('close-providers').onclick = closeProvidersDialog
+$('providers-refresh').onclick = () => void refreshProvidersDialog()
+providersDialog.addEventListener('cancel', () => {
+  state.providers.open = {}
+})
+providersDialog.addEventListener('close', () => $('open-providers').focus())
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()
@@ -8592,7 +8717,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || rearviewDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

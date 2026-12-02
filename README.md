@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.55.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.56.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -43,6 +43,7 @@ contain Alma; it only talks to it.
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, **删除会话** (two clicks, moves the conversation to Alma's recycle bin), and **项目卡片与设置**. |
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
+| Model providers | Rail footer **模型** | Alma's configured providers, read-only: each one's name, type, enabled state, whether a key is present, its enabled/total model count, and a cached expansion of every model with its context window and vision/tool/reasoning capabilities. See [模型供应商](#模型供应商). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. **新建例程** adds one with a name, prompt, schedule and enabled switch; **编辑** reuses that form prefilled; **删除** takes two clicks. See [Routines](#routines). |
@@ -712,6 +713,28 @@ dialog.
 The worker keeps at most 50 servers, 300 tools and 200 resources, and bounds every string. It never
 carries a server's command, args, url, headers or env, a tool's input schema, or a resource's id and
 annotations: any of those can hold a token.
+
+### 模型供应商
+
+**模型** in the rail's footer opens a read-only dialog listing the model providers Alma has
+configured. It is one request per open and per refresh (`alma.providers`), plus a re-read from
+**重试** after a failure, over one Alma endpoint: `GET /api/providers`. A failure or a non-array
+reply is the request's error, with Alma's own message.
+
+- The summary reads `N 个供应商 · M 个已启用模型` (M counts the models Alma lists as enabled), or
+  `Alma 还没有配置模型供应商` when Alma has none.
+- Each row, in Alma's order, shows the provider's name and a badge (已启用 or 未启用), then a muted
+  line with Alma's type word (`deepseek`, `custom`, …), `N/M 个模型` (enabled of all) and whether a
+  key is configured (已配置密钥 or 未配置密钥).
+- **模型** on a row expands that provider's models from the same read: each model's name, its id
+  when it differs, a 已启用/未启用 badge, and a muted line with the context window (`上下文 1.0M`)
+  and the capabilities Alma reports (视觉, 工具, 推理). An enabled model Alma did not list as
+  available is still drawn, without capabilities. Expanding never asks Alma again, and **↻**
+  collapses every expansion.
+
+The worker keeps at most 50 providers and 300 models, and bounds every string. It never carries a
+provider's api key, base URL, custom headers, ACP command or account ids: a row only says whether a
+key is present. Nothing here writes; enabling, disabling or adding a provider stays in Alma.
 
 ### 回顾
 
@@ -1530,6 +1553,23 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.56.0 — model providers
+
+- **模型** in the rail's footer opens a read-only list of Alma's configured providers over one
+  request (`alma.providers` → `GET /api/providers`): each row's name and 已启用/未启用 badge, Alma's
+  type word, `N/M 个模型` and whether a key is present.
+- **模型** on a row expands that provider's models from the same read — name, id when it differs, an
+  enabled badge, and the context window and vision/tool/reasoning capabilities Alma reports. An
+  enabled model missing from Alma's available list is still drawn, without capabilities. Expanding
+  never asks Alma again; **↻** collapses every expansion.
+- The worker keeps at most 50 providers and 300 models, bounds every string, and never carries a
+  provider's api key, base URL, custom headers, ACP command or account ids — only whether a key is
+  present. Nothing is written.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **193 tests**, `orca plugin
+  check plugin` valid for 0.56.0, `tsc` clean, the startup harness **39 checks** (the new `providers`
+  mode covers the seventh footer link at the narrow width, both rows, the cached expansion with its
+  facts and badges, and a failed read with 重试) and the live browser harness **30 checks**.
 
 ### 0.55.0 — MCP resources
 
@@ -3318,7 +3358,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0` and `v0.54.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0` and `v0.55.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

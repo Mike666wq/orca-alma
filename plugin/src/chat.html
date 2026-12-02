@@ -32,6 +32,7 @@
         <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
         <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
         <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
+        <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -376,6 +377,19 @@
     <div id="mcp-error" class="dialog-error" role="alert" hidden></div>
     <div id="mcp-list" class="mcp-list" role="list" aria-live="polite"></div>
     <p class="project-hint">这些是 Alma 配置的 MCP 服务器；这里只读取名称、连接状态和工具，不显示命令、地址或密钥。</p>
+  </dialog>
+  <dialog id="providers-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>模型供应商</h2>
+        <span id="providers-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="providers-refresh" class="icon" aria-label="刷新模型供应商" title="刷新模型供应商">↻</button>
+      <button type="button" id="close-providers" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="providers-error" class="dialog-error" role="alert" hidden></div>
+    <div id="providers-list" class="provider-list" role="list" aria-live="polite"></div>
+    <p class="project-hint">这些是 Alma 配置的模型供应商；这里只读取名称、类型、模型和是否配置了密钥，不显示密钥、地址或请求头。</p>
   </dialog>
   <dialog id="rearview-dialog">
     <header class="project-dialog-head">
