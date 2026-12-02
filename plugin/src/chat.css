@@ -560,14 +560,26 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .mcp-badge.connected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .mcp-meta { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .mcp-error { margin: 0; color: var(--danger); font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
-.mcp-toggle { justify-self: end; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10.5px; }
-.mcp-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.mcp-toggle, .mcp-resource-toggle { justify-self: end; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10.5px; }
+.mcp-toggle:hover, .mcp-resource-toggle:hover { border-color: var(--accent); color: var(--accent); }
 .mcp-tools { display: grid; gap: 4px; margin: 2px 0 0; padding: 6px 0 2px 10px; border-left: 2px solid var(--line); }
 .mcp-tool { display: grid; gap: 2px; }
 .mcp-tool-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
 .mcp-tool-description { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.45; overflow-wrap: anywhere; }
 .mcp-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
 .mcp-retry:hover { border-color: var(--accent); color: var(--accent); }
+.mcp-resources { display: grid; gap: 6px; margin: 2px 0 0; padding: 6px 0 2px 10px; border-left: 2px solid var(--line); }
+.mcp-resource { display: grid; gap: 3px; min-width: 0; }
+.mcp-resource-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; }
+.mcp-resource-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-resource-uri { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.45; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-resource-meta { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.mcp-resource-read { justify-self: start; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10.5px; }
+.mcp-resource-read:hover { border-color: var(--accent); color: var(--accent); }
+.mcp-resource-content { margin: 0; max-height: 220px; overflow: auto; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--canvas) 50%, transparent); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mcp-resource-error { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--danger); font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.mcp-resource-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.mcp-resource-retry:hover { border-color: var(--accent); color: var(--accent); }
 #rearview-dialog { width: min(520px, calc(100% - 26px)); }
 .rearview-stats { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .rearview-stats:empty { display: none; }

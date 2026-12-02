@@ -18,7 +18,7 @@ import type {
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
   AlmaThreadTrace, AlmaTraceStep,
   AlmaLoop,
-  AlmaMcpServer, AlmaMcpTool,
+  AlmaMcpServer, AlmaMcpTool, AlmaMcpResource, AlmaMcpResourceContent,
   AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -853,12 +853,13 @@ async function getLoops(base: string): Promise<{ loops: AlmaLoop[] }> {
   return { loops }
 }
 
-// Alma's configured MCP servers, read with their runtime status and tools. The configured list is
-// the spine: without it there is nothing to draw, so its failure and a non-array reply both fail the
-// request with Alma's own message. Status and tools are extras an older Alma may not have, so each
-// degrades to nothing rather than failing the read. The config never crosses: command, args, url,
-// headers and env can carry a token, and a tool's input schema is never needed.
-const mcpLimits = { servers: 50, tools: 300 }
+// Alma's configured MCP servers, read with their runtime status, tools and resources. The configured
+// list is the spine: without it there is nothing to draw, so its failure and a non-array reply both
+// fail the request with Alma's own message. Status, tools and resources are extras an older Alma may
+// not have, so each degrades to nothing rather than failing the read. The config never crosses:
+// command, args, url, headers and env can carry a token, and a tool's input schema, a resource's id
+// and its annotations are never needed.
+const mcpLimits = { servers: 50, tools: 300, resources: 200 }
 const mcpIdMax = 80
 const mcpNameMax = 120
 const mcpStatusMax = 40
@@ -866,13 +867,22 @@ const mcpErrorMax = 400
 const mcpToolServerMax = 80
 const mcpToolNameMax = 80
 const mcpToolDescriptionMax = 160
+const mcpResourceServerMax = 80
+const mcpResourceUriMax = 400
+const mcpResourceNameMax = 80
+const mcpResourceTitleMax = 120
+const mcpResourceDescriptionMax = 200
+const mcpResourceMimeMax = 80
+const mcpResourceContentMimeMax = 120
+const mcpResourceTextMax = 4000
 
-async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; tools: AlmaMcpTool[] }> {
+async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; tools: AlmaMcpTool[]; resources: AlmaMcpResource[] }> {
   const rows = await api<any>(base, '/api/mcp-servers')
   if (!Array.isArray(rows)) throw new Error('Alma 返回的 MCP 服务器列表无法读取')
-  const [statusReply, toolsReply] = await Promise.all([
+  const [statusReply, toolsReply, resourcesReply] = await Promise.all([
     api<any>(base, '/api/mcp-client/status').catch(() => null),
-    api<any>(base, '/api/mcp-client/tools').catch(() => null)
+    api<any>(base, '/api/mcp-client/tools').catch(() => null),
+    api<any>(base, '/api/mcp-client/resources').catch(() => null)
   ])
   const statusRows: any[] = Array.isArray(statusReply?.servers) ? statusReply.servers : []
   const servers: AlmaMcpServer[] = []
@@ -913,7 +923,59 @@ async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; 
     tools.push({ server, name, description: activityText(row.description, mcpToolDescriptionMax) })
     if (tools.length === mcpLimits.tools) break
   }
-  return { servers, tools }
+  const resourceRows: any[] = Array.isArray(resourcesReply?.resources) ? resourcesReply.resources : []
+  const resources: AlmaMcpResource[] = []
+  for (const row of resourceRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const server = activityText(row.serverName, mcpResourceServerMax)
+    const uri = activityText(row.uri, mcpResourceUriMax)
+    if (!server || !uri) continue
+    // The id and annotations never leave the worker; the size is reported only when Alma gave one.
+    resources.push({
+      server,
+      uri,
+      name: activityText(row.name, mcpResourceNameMax),
+      title: activityText(row.title, mcpResourceTitleMax),
+      description: activityText(row.description, mcpResourceDescriptionMax),
+      mimeType: activityText(row.mimeType, mcpResourceMimeMax),
+      size: activityBytes(row.size)
+    })
+    if (resources.length === mcpLimits.resources) break
+  }
+  return { servers, tools, resources }
+}
+
+// One MCP resource's content. Text crosses with its newlines, bounded; a binary resource crosses as
+// a flag and its size alone, never its blob. A failed read is thrown as-is so Alma's own message
+// reaches the panel, and a reply with no content object is named in Chinese.
+// MCP sends a blob as base64, so its byte count is the decoded length, not the string's length.
+function base64Bytes(value: string): number {
+  const clean = value.replace(/\s+/g, '')
+  if (!clean) return 0
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor(clean.length * 3 / 4) - padding)
+}
+
+async function getMcpResource(base: string, server: string, uri: string): Promise<AlmaMcpResourceContent> {
+  const serverName = server.trim()
+  const address = uri.trim()
+  const reply = await api<any>(base, '/api/mcp-client/resources/read', 'POST', { serverName, uri: address })
+  const content = reply?.content
+  if (!content || typeof content !== 'object' || Array.isArray(content)) throw new Error('Alma 返回的资源内容无法读取')
+  const rawText = typeof content.text === 'string' ? content.text : ''
+  const text = rawText.slice(0, mcpResourceTextMax)
+  // Only a resource with no text at all and a blob key is binary; a text resource is never one.
+  const blob = content.blob
+  const binary = !rawText && Object.prototype.hasOwnProperty.call(content, 'blob')
+  // The size is the whole text's length even when the panel only shows its first 4000 characters.
+  const size = rawText ? rawText.length : typeof blob === 'string' ? base64Bytes(blob) : null
+  return {
+    uri: activityText(content.uri, mcpResourceUriMax) || address.slice(0, mcpResourceUriMax),
+    mimeType: activityText(content.mimeType, mcpResourceContentMimeMax),
+    text,
+    binary,
+    size
+  }
 }
 
 // Alma's rearview ledger, read-only. It records one row per turn: the fixed waypoints that turn
@@ -4902,9 +4964,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   // Every loop Alma's timer is running, across threads. One read; nothing is written here.
   orca.panels.handle('alma.loops', async () => getLoops(await baseUrl(orca)))
-  // Every MCP server Alma has configured, with its live counters and tools. Read-only; the config
-  // and tool schemas are dropped in the worker and never reach the panel.
+  // Every MCP server Alma has configured, with its live counters, tools and resources. Read-only;
+  // the config, tool schemas and resource annotations are dropped in the worker.
   orca.panels.handle('alma.mcp.servers', async () => getMcpServers(await baseUrl(orca)))
+  // One MCP resource's content, by server and uri. Read-only; a binary blob never crosses, only its
+  // size does.
+  orca.panels.handle('alma.mcp.resource', async ({ server, uri }) => {
+    const base = await baseUrl(orca)
+    const name = required(server, '服务器')
+    const address = required(uri, '资源地址')
+    return getMcpResource(base, name, address)
+  })
   // Alma's rearview ledger: its counts, the whole ledger's totals and the newest rows. Read-only;
   // the ledger itself carries no prompt, output, argument or identity.
   orca.panels.handle('alma.rearview', async () => getRearview(await baseUrl(orca)))

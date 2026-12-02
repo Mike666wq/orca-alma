@@ -79,7 +79,7 @@ const state = {
   // Alma's configured MCP servers and the tools they expose, read on every open and on every
   // refresh, never cached between opens. `open` maps a server id to whether its cached tools are
   // expanded; the tools arrived with the same read, so expanding never asks Alma again.
-  mcp: { servers: [], tools: [], loading: false, error: '', open: {} },
+  mcp: { servers: [], tools: [], resources: [], loading: false, error: '', open: {}, openResources: {}, reads: {} },
   // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
@@ -2300,6 +2300,58 @@ const mcpBadge = server => server.connected
   : server.status === 'connecting' ? '连接中' : server.status && server.status !== 'disconnected' ? server.status : '未连接'
 
 const mcpToolsFor = server => state.mcp.tools.filter(tool => tool.server === server.id || tool.server === server.name)
+const mcpResourcesFor = server => state.mcp.resources.filter(resource => resource.server === server.id || resource.server === server.name)
+// One cached read per server and uri: the content is kept when a resource is collapsed, so a second
+// 读取 only toggles the box. Only 读取 ever asks Alma.
+const mcpReadKey = (server, uri) => `${server}\n${uri}`
+
+function readMcpResource(server, resource) {
+  const key = mcpReadKey(server.id, resource.uri)
+  const known = state.mcp.reads[key]
+  if (known?.loading) return
+  // A cached read collapses and reopens from memory; it never asks Alma twice.
+  if (known?.content) {
+    known.open = !known.open
+    renderMcp()
+    return
+  }
+  state.mcp.reads[key] = { loading: true, error: '', content: null, open: true }
+  renderMcp()
+  call('alma.mcp.resource', { server: server.id, uri: resource.uri }).then(result => {
+    state.mcp.reads[key] = { loading: false, error: '', content: result, open: true }
+    if (mcpDialog.open) renderMcp()
+  }, error => {
+    state.mcp.reads[key] = { loading: false, error: errorText(error), content: null, open: true }
+    if (mcpDialog.open) renderMcp()
+  })
+}
+
+function mcpResourceItem(server, resource) {
+  const item = make('div', '', 'mcp-resource')
+  item.dataset.uri = resource.uri
+  const head = make('div', '', 'mcp-resource-head')
+  head.append(make('b', resource.title || resource.name))
+  item.append(head, make('div', resource.uri, 'mcp-resource-uri'))
+  const meta = [resource.mimeType, resource.size === null ? '' : `${resource.size} 字节`].filter(Boolean).join(' · ')
+  if (meta) item.append(make('div', meta, 'mcp-resource-meta'))
+  const read = state.mcp.reads[mcpReadKey(server.id, resource.uri)]
+  const open = !!read?.content && !!read.open
+  const readButton = button(read?.loading ? '读取中…' : open ? '收起' : '读取', 'mcp-resource-read', () => readMcpResource(server, resource))
+  readButton.setAttribute('aria-expanded', String(open))
+  readButton.setAttribute('aria-label', `${open ? '收起' : '读取'} ${resource.title || resource.name} 的内容`)
+  item.append(readButton)
+  if (read?.error) {
+    const error = make('div', '', 'mcp-resource-error')
+    error.append(make('span', read.error), button('重试', 'mcp-resource-retry', () => readMcpResource(server, resource)))
+    item.append(error)
+  } else if (open) {
+    const note = read.content.binary
+      ? read.content.size === null ? '二进制内容，不显示' : `二进制内容（${read.content.size} 字节），不显示`
+      : read.content.text
+    item.append(make('div', note, 'mcp-resource-content'))
+  }
+  return item
+}
 
 function mcpRow(server) {
   const row = make('article', '', 'mcp-row')
@@ -2311,24 +2363,42 @@ function mcpRow(server) {
   row.append(head, make('div', meta, 'mcp-meta'))
   if (server.error) row.append(make('p', server.error, 'mcp-error'))
   const tools = mcpToolsFor(server)
-  if (!tools.length) return row
-  const open = !!state.mcp.open[server.id]
-  const toggle = button('工具', 'mcp-toggle', () => {
-    state.mcp.open[server.id] = !state.mcp.open[server.id]
-    renderMcp()
-  })
-  toggle.setAttribute('aria-expanded', String(open))
-  toggle.setAttribute('aria-label', `${open ? '收起' : '查看'} ${server.name} 的工具`)
-  row.append(toggle)
-  if (!open) return row
-  const box = make('div', '', 'mcp-tools')
-  for (const tool of tools) {
-    const item = make('div', '', 'mcp-tool')
-    item.append(make('div', tool.name, 'mcp-tool-name'))
-    if (tool.description) item.append(make('p', tool.description, 'mcp-tool-description'))
-    box.append(item)
+  if (tools.length) {
+    const open = !!state.mcp.open[server.id]
+    const toggle = button('工具', 'mcp-toggle', () => {
+      state.mcp.open[server.id] = !state.mcp.open[server.id]
+      renderMcp()
+    })
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.setAttribute('aria-label', `${open ? '收起' : '查看'} ${server.name} 的工具`)
+    row.append(toggle)
+    if (open) {
+      const box = make('div', '', 'mcp-tools')
+      for (const tool of tools) {
+        const item = make('div', '', 'mcp-tool')
+        item.append(make('div', tool.name, 'mcp-tool-name'))
+        if (tool.description) item.append(make('p', tool.description, 'mcp-tool-description'))
+        box.append(item)
+      }
+      row.append(box)
+    }
   }
-  row.append(box)
+  const resources = mcpResourcesFor(server)
+  if (resources.length) {
+    const open = !!state.mcp.openResources[server.id]
+    const toggle = button('资源', 'mcp-resource-toggle', () => {
+      state.mcp.openResources[server.id] = !state.mcp.openResources[server.id]
+      renderMcp()
+    })
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.setAttribute('aria-label', `${open ? '收起' : '查看'} ${server.name} 的资源`)
+    row.append(toggle)
+    if (open) {
+      const box = make('div', '', 'mcp-resources')
+      for (const resource of resources) box.append(mcpResourceItem(server, resource))
+      row.append(box)
+    }
+  }
   return row
 }
 
@@ -2361,17 +2431,21 @@ async function refreshMcpDialog() {
   const dialogState = state.mcp
   dialogState.loading = true
   dialogState.error = ''
-  // A refresh re-reads both lists, so every expansion collapses with the old tools.
+  // A refresh re-reads every list, so every expansion collapses and every cached read is dropped.
   dialogState.open = {}
+  dialogState.openResources = {}
+  dialogState.reads = {}
   renderMcp()
   try {
     const result = await call('alma.mcp.servers')
-    if (!Array.isArray(result?.servers) || !Array.isArray(result?.tools)) throw new Error('Alma 返回的 MCP 服务器列表无法读取')
+    if (!Array.isArray(result?.servers) || !Array.isArray(result?.tools) || !Array.isArray(result?.resources)) throw new Error('Alma 返回的 MCP 服务器列表无法读取')
     dialogState.servers = result.servers
     dialogState.tools = result.tools
+    dialogState.resources = result.resources
   } catch (error) {
     dialogState.servers = []
     dialogState.tools = []
+    dialogState.resources = []
     dialogState.error = `读取 MCP 服务器失败：${errorText(error)}`
   }
   dialogState.loading = false
@@ -2383,9 +2457,12 @@ function openMcpDialog() {
   const dialogState = state.mcp
   dialogState.servers = []
   dialogState.tools = []
+  dialogState.resources = []
   dialogState.loading = false
   dialogState.error = ''
   dialogState.open = {}
+  dialogState.openResources = {}
+  dialogState.reads = {}
   renderMcp()
   if (!mcpDialog.open) mcpDialog.showModal()
   $('close-mcp').focus()
@@ -2395,9 +2472,12 @@ function openMcpDialog() {
 function closeMcpDialog() {
   state.mcp.servers = []
   state.mcp.tools = []
+  state.mcp.resources = []
   state.mcp.loading = false
   state.mcp.error = ''
   state.mcp.open = {}
+  state.mcp.openResources = {}
+  state.mcp.reads = {}
   mcpDialog.close()
   $('open-mcp').focus()
 }
@@ -8187,7 +8267,11 @@ loopsDialog.addEventListener('close', () => $('open-loops').focus())
 $('open-mcp').onclick = openMcpDialog
 $('close-mcp').onclick = closeMcpDialog
 $('mcp-refresh').onclick = () => void refreshMcpDialog()
-mcpDialog.addEventListener('cancel', () => { state.mcp.open = {} })
+mcpDialog.addEventListener('cancel', () => {
+  state.mcp.open = {}
+  state.mcp.openResources = {}
+  state.mcp.reads = {}
+})
 mcpDialog.addEventListener('close', () => $('open-mcp').focus())
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog

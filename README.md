@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.54.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.55.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -683,11 +683,13 @@ Alma's error with a **重试** button. Alma stops a loop by itself after seven d
 
 **MCP** in the rail's footer opens a read-only dialog listing the MCP servers Alma has configured.
 It is one request per open and per refresh (`alma.mcp.servers`), plus a re-read from **重试** after a
-failure. Behind it the worker reads three Alma endpoints: `GET /api/mcp-servers` for the configured
-servers (required — a failure or a non-array reply is the request's error, with Alma's own message),
-and the best-effort `GET /api/mcp-client/status` and `GET /api/mcp-client/tools` for each server's
-runtime state and tools. A failed status read leaves every server drawn as 未连接 with zero counters;
-a failed tools read leaves no expandable rows. Neither fails the dialog.
+failure and one more per **读取** of a resource. Behind it the worker reads four Alma endpoints:
+`GET /api/mcp-servers` for the configured servers (required — a failure or a non-array reply is the
+request's error, with Alma's own message), and the best-effort `GET /api/mcp-client/status`,
+`GET /api/mcp-client/tools` and `GET /api/mcp-client/resources` for each server's runtime state, its
+tools and its resources. A failed status read leaves every server drawn as 未连接 with zero counters;
+a failed tools or resources read leaves no expandable rows or resources. None of the three fails the
+dialog.
 
 - The summary reads `N 个服务器 · M 个工具` (M counts the tools the read returned), or
   `Alma 还没有配置 MCP 服务器` when Alma has none.
@@ -696,10 +698,20 @@ a failed tools read leaves no expandable rows. Neither fails the dialog.
   and `N 个工具 · M 个资源`. Alma's last error, when it has one, is drawn under the row in red.
 - **工具** on a row that has tools expands that server's tools — each tool's name and its one-line
   description — and a second click collapses it. The tools came with the same read, so expanding
-  never asks Alma again; **↻** re-reads both lists and collapses every expansion.
+  never asks Alma again; **↻** re-reads every list and collapses every expansion.
+- **资源** on a row that has resources expands that server's resources — each resource's title (or
+  name), its uri in monospace, and a muted `mimeType · N 字节` line (the size only when Alma gave
+  one) — without asking Alma for anything. **读取** then reads that one resource
+  (`alma.mcp.resource` → `POST /api/mcp-client/resources/read` with `{serverName, uri}`) and draws
+  its text in a wrapped monospace box with its newlines kept, up to 4000 characters. A binary
+  resource is reported by its size only (`二进制内容（N 字节），不显示`): its blob never crosses. A
+  second click on **读取** collapses the box from the cache without another request; a failed read
+  draws Alma's own message with its own **重试**, which reads again. Expanding 资源 never asks Alma
+  anything; only **读取** does. **↻** drops every expansion and cached read as well.
 
-The worker keeps at most 50 servers and 300 tools, and bounds every string. It never carries a
-server's command, args, url, headers or env, or a tool's input schema: any of those can hold a token.
+The worker keeps at most 50 servers, 300 tools and 200 resources, and bounds every string. It never
+carries a server's command, args, url, headers or env, a tool's input schema, or a resource's id and
+annotations: any of those can hold a token.
 
 ### 回顾
 
@@ -1518,6 +1530,28 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.55.0 — MCP resources
+
+- The **MCP** dialog now lists resources beside tools: **资源** on a server row expands the
+  resources that server exposes — title (or name), uri, and a muted `mimeType · N 字节` line when
+  Alma gave a size — from the same read that already loaded the servers and tools, so expanding
+  never asks Alma again.
+- **读取** reads one resource (`alma.mcp.resource` → `POST /api/mcp-client/resources/read` with
+  `{serverName, uri}`) and draws its text in a wrapped monospace box with the newlines kept, up to
+  4000 characters. A binary resource shows only its size (`二进制内容（N 字节），不显示`) — the blob
+  itself never crosses, and the size is the decoded byte count, not the base64 string's length. A
+  text resource's size is the whole text's length even when the panel truncates it. A second click
+  collapses from the cache without another request; a failed read draws Alma's own message with its
+  own **重试**. **↻** drops every expansion and cached read.
+- The worker keeps at most 50 servers, 300 tools and 200 resources, and bounds every string
+  (server 80, uri 400, name 80, title 120, description 200, mime 80, content mime 120, text 4000).
+  It still never carries a server's config, a tool's input schema, or a resource's id and
+  annotations.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **191 tests**, `orca plugin
+  check plugin` valid for 0.55.0, `tsc` clean, the startup harness **38 checks** (the extended `mcp`
+  mode covers 资源 expansion, a text read with its newlines, the cached collapse, a failed read with
+  重试, and a binary size) and the live browser harness **30 checks**.
 
 ### 0.54.0 — token savings in the usage dialog
 
@@ -3284,7 +3318,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0` and `v0.53.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0` and `v0.54.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

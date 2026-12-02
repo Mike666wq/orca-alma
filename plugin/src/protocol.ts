@@ -606,6 +606,16 @@ export type AlmaMcpServer = {
 }
 // One tool an MCP server exposes: its name and one-line description only.
 export type AlmaMcpTool = { server: string; name: string; description: string }
+// One resource an MCP server exposes: its address and metadata only. Reading it is a second request.
+export type AlmaMcpResource = {
+  server: string; uri: string; name: string; title: string; description: string
+  mimeType: string; size: number | null
+}
+// One resource's content: text when the server sent text, otherwise a note that it is binary. The
+// blob itself never crosses; only its size does.
+export type AlmaMcpResourceContent = {
+  uri: string; mimeType: string; text: string; binary: boolean; size: number | null
+}
 // Alma's rearview bookkeeping: how many turns the ledger holds and where its milestones are.
 export type AlmaRearviewStatus = {
   count: number; lastMilestone: number; nextMilestone: number | null; pendingAck: boolean
@@ -1075,10 +1085,13 @@ export type AlmaRequests = {
   // Read-only: every loop timer Alma is running, across all threads, newest state first as Alma
   // lists them. The worker bounds the list and maps each row; an empty list is not an error.
   'alma.loops': { input: Record<string, never>; output: { loops: AlmaLoop[] } }
-  // Read-only: Alma's configured MCP servers and the tools they expose, with their live runtime
-  // counters. The worker never carries a server's config (command, args, url, headers, env) or a
-  // tool's input schema: those can hold a token.
-  'alma.mcp.servers': { input: Record<string, never>; output: { servers: AlmaMcpServer[]; tools: AlmaMcpTool[] } }
+  // Read-only: Alma's configured MCP servers and the tools and resources they expose, with their
+  // live runtime counters. The worker never carries a server's config (command, args, url, headers,
+  // env), a tool's input schema or a resource's id and annotations: those can hold a token.
+  'alma.mcp.servers': { input: Record<string, never>; output: { servers: AlmaMcpServer[]; tools: AlmaMcpTool[]; resources: AlmaMcpResource[] } }
+  // Read-only: one MCP resource's content, addressed by its server and uri. Text crosses with its
+  // newlines; a binary resource crosses as its size alone, never its blob.
+  'alma.mcp.resource': { input: { server: string; uri: string }; output: AlmaMcpResourceContent }
   // Read-only: Alma's rearview ledger — the counts and milestones behind it, the whole ledger's
   // totals, and its newest turns. The ledger records fixed waypoints and marks only: no prompt,
   // output, argument or identity crosses.

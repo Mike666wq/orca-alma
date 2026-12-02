@@ -5219,7 +5219,7 @@ test('alma.loops maps Alma\'s running loops, drops unusable rows, caps at 50 and
   assert.equal(await down.worker.request('alma.loops', {}).catch((error: Error) => error.message), 'loop store is unavailable')
 })
 
-test('alma.mcp.servers reads three paths, maps stdio and http servers, joins status and never carries config', async () => {
+test('alma.mcp.servers reads four paths, maps stdio and http servers, joins status and never carries config', async () => {
   const servers = [
     {
       id: 'computer-use', name: 'computer-use', description: 'screen tools',
@@ -5244,6 +5244,16 @@ test('alma.mcp.servers reads three paths, maps stdio and http servers, joins sta
     { serverName: '   ', name: 'orphan', description: 'no server' },
     { serverName: 'remote', name: 'search', description: 'search things' }
   ]
+  const resources = [
+    {
+      id: 'SECRET-RESOURCE-ID', serverName: 'computer-use', uri: 'alma://screen/notes', name: 'notes', title: 'Screen notes',
+      description: '  A\nnote  ', mimeType: 'text/plain', size: 42, annotations: { secret: 'SECRET-ANNOTATION' }
+    },
+    { serverName: 'remote', uri: 'alma://remote/logo', name: 'logo', title: '', description: '', mimeType: 'image/png', size: '85' },
+    // A server and a uri are both required: each row missing one is dropped.
+    { serverName: '', uri: 'alma://orphan', name: 'orphan' },
+    { serverName: 'remote', name: 'no-uri' }
+  ]
   const entry = await mount([
     ...catalogRoutes(),
     [/^GET \/api\/mcp-servers$/, () => ok(servers)],
@@ -5254,12 +5264,13 @@ test('alma.mcp.servers reads three paths, maps stdio and http servers, joins sta
         { name: 'by-name', initialized: true, toolCount: '4', resourceCount: null }
       ]
     })],
-    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })]
+    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })],
+    [/^GET \/api\/mcp-client\/resources$/, () => ok({ resources })]
   ])
-  const result = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[] }
-  // Exactly three reads, in the order the worker makes them.
+  const result = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[]; resources: any[] }
+  // Exactly four reads, in the order the worker makes them; the resources read comes last.
   assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/mcp')).map(call => `${call.method} ${call.path}`), [
-    'GET /api/mcp-servers', 'GET /api/mcp-client/status', 'GET /api/mcp-client/tools'
+    'GET /api/mcp-servers', 'GET /api/mcp-client/status', 'GET /api/mcp-client/tools', 'GET /api/mcp-client/resources'
   ])
   // Alma's order, the transport word only, the status row joined by name, and the counters mapped:
   // a negative count clamps to zero and a numeric string counts.
@@ -5274,13 +5285,23 @@ test('alma.mcp.servers reads three paths, maps stdio and http servers, joins sta
     { server: 'computer-use', name: 'screenshot', description: 'Capture the screen' },
     { server: 'remote', name: 'search', description: 'search things' }
   ])
-  // Nothing from command, args, env, url, headers, inputSchema or an unknown row field reaches the panel.
+  // The usable resources in Alma's order; the description is flattened and the numeric size counts.
+  assert.deepEqual(result.resources, [
+    { server: 'computer-use', uri: 'alma://screen/notes', name: 'notes', title: 'Screen notes', description: 'A note', mimeType: 'text/plain', size: 42 },
+    { server: 'remote', uri: 'alma://remote/logo', name: 'logo', title: '', description: '', mimeType: 'image/png', size: 85 }
+  ])
+  // Nothing from command, args, env, url, headers, inputSchema, annotations or an unknown row field
+  // reaches the panel.
   const serialized = JSON.stringify(result)
   assert.ok(!serialized.includes('SECRET'), `a config field reached the panel: ${serialized}`)
+  // A resource carries its listed fields only: no id and no annotations.
+  for (const resource of result.resources) {
+    assert.deepEqual(Object.keys(resource).sort(), ['description', 'mimeType', 'name', 'server', 'size', 'title', 'uri'])
+  }
   assert.deepEqual(entry.worker.refusals, [])
 })
 
-test('alma.mcp.servers bounds every field and keeps at most 50 servers and 300 tools', async () => {
+test('alma.mcp.servers bounds every field and keeps at most 50 servers, 300 tools and 200 resources', async () => {
   const servers = [
     {
       id: `  ${'i'.repeat(120)}\t`, name: `  ${'n'.repeat(300)}\n`, config: { command: 'cmd' },
@@ -5292,13 +5313,21 @@ test('alma.mcp.servers bounds every field and keeps at most 50 servers and 300 t
     { serverName: ` ${'n'.repeat(120)}\t`, name: ` ${'t'.repeat(120)}\n`, description: ` ${'d'.repeat(300)}\t` },
     ...Array.from({ length: 320 }, (_, index) => ({ serverName: 's', name: `tool-${index}`, description: 'd' }))
   ]
+  const resources = [
+    {
+      serverName: ` ${'n'.repeat(120)}\t`, uri: ` ${'u'.repeat(500)}\n`, name: ` ${'m'.repeat(120)}\t`,
+      title: ` ${'t'.repeat(200)}\n`, description: ` ${'d'.repeat(300)}\t`, mimeType: ` ${'x'.repeat(120)}\n`, size: -5
+    },
+    ...Array.from({ length: 210 }, (_, index) => ({ serverName: 's', uri: `alma://r/${index}`, name: `r-${index}`, title: '', description: '', mimeType: 'text/plain', size: index }))
+  ]
   const entry = await mount([
     ...catalogRoutes(),
     [/^GET \/api\/mcp-servers$/, () => ok(servers)],
     [/^GET \/api\/mcp-client\/status$/, () => ok({ servers: [] })],
-    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })]
+    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })],
+    [/^GET \/api\/mcp-client\/resources$/, () => ok({ resources })]
   ])
-  const { servers: mapped, tools: mappedTools } = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[] }
+  const { servers: mapped, tools: mappedTools, resources: mappedResources } = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[]; resources: any[] }
   // 61 usable rows cap at 50; the first keeps its id and name caps, status cap and error cap.
   assert.equal(mapped.length, 50)
   assert.equal(mapped[0].id.length, 80)
@@ -5315,21 +5344,34 @@ test('alma.mcp.servers bounds every field and keeps at most 50 servers and 300 t
   assert.equal(mappedTools[0].name.length, 80)
   assert.equal(mappedTools[0].description.length, 160)
   assert.equal(mappedTools.at(-1).name, 'tool-298')
+  // 211 usable resources cap at 200; the first keeps every field bound, and a negative size is no size.
+  assert.equal(mappedResources.length, 200)
+  assert.equal(mappedResources[0].server.length, 80)
+  assert.equal(mappedResources[0].uri.length, 400)
+  assert.equal(mappedResources[0].name.length, 80)
+  assert.equal(mappedResources[0].title.length, 120)
+  assert.equal(mappedResources[0].description.length, 200)
+  assert.equal(mappedResources[0].mimeType.length, 80)
+  assert.equal(mappedResources[0].size, null)
+  assert.equal(mappedResources.at(-1).uri, 'alma://r/198')
 })
 
-test('alma.mcp.servers degrades a failed status or tools read and keeps Alma\'s message for the server list', async () => {
+test('alma.mcp.servers degrades a failed status, tools or resources read and keeps Alma\'s message for the server list', async () => {
   const entry = await mount([
     ...catalogRoutes(),
     [/^GET \/api\/mcp-servers$/, () => ok([
       { id: 'one', name: 'one', config: { command: 'SECRET-COMMAND' }, status: 'connected', lastError: 'row boom' }
     ])],
     [/^GET \/api\/mcp-client\/status$/, () => ({ status: 500, body: { error: 'status store is down' } })],
-    [/^GET \/api\/mcp-client\/tools$/, () => ({ status: 500, body: { error: 'tool store is down' } })]
+    [/^GET \/api\/mcp-client\/tools$/, () => ({ status: 500, body: { error: 'tool store is down' } })],
+    [/^GET \/api\/mcp-client\/resources$/, () => ({ status: 500, body: { error: 'resource store is down' } })]
   ])
-  // Neither extra read fails the request: the server draws disconnected with zero counters and no tools.
+  // None of the extras fails the request: the server draws disconnected with zero counters and no
+  // tools or resources.
   assert.deepEqual(await entry.worker.request('alma.mcp.servers', {}), {
     servers: [{ id: 'one', name: 'one', transport: 'stdio', connected: false, status: 'connected', tools: 0, resources: 0, error: 'row boom', updatedAt: null }],
-    tools: []
+    tools: [],
+    resources: []
   })
 
   // The configured list is required: a 500 keeps Alma's own message and a non-array 200 is an error.
@@ -5343,6 +5385,52 @@ test('alma.mcp.servers degrades a failed status or tools read and keeps Alma\'s 
     [/^GET \/api\/mcp-servers$/, () => ok({ servers: [] })]
   ])
   assert.equal(await malformed.worker.request('alma.mcp.servers', {}).catch((error: Error) => error.message), 'Alma 返回的 MCP 服务器列表无法读取')
+})
+
+test('alma.mcp.resource reads one resource by server and uri, keeps text newlines and never carries a blob', async () => {
+  const longText = '第一行\n第二行\n' + 'x'.repeat(5000)
+  const longMime = `text/${'m'.repeat(200)}`
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/mcp-client\/resources\/read$/, body => {
+      if (body.uri === 'alma://image') return ok({ content: { uri: 'alma://image', mimeType: 'image/png', blob: 'QUJDRA==' } })
+      if (body.uri === 'alma://no-uri') return ok({ content: { mimeType: 'text/plain', text: 'kept' } })
+      if (body.uri === 'alma://missing') return ok({})
+      if (body.uri === 'alma://boom') return { status: 500, body: { error: 'Resource not found: alma://boom' } }
+      return ok({ content: { uri: 'alma://notes/long', mimeType: longMime, text: longText } })
+    }]
+  ])
+
+  // Text: trimmed server and uri go into the body, newlines are kept and the text is capped at 4000.
+  const textResult = await entry.worker.request('alma.mcp.resource', { server: ' computer-use ', uri: ' alma://notes/long ' }) as any
+  const posts = entry.calls.filter(call => call.path === '/api/mcp-client/resources/read')
+  assert.deepEqual(posts.map(call => `${call.method} ${call.path}`), ['POST /api/mcp-client/resources/read'])
+  assert.deepEqual(posts.at(-1)!.body, { serverName: 'computer-use', uri: 'alma://notes/long' })
+  assert.deepEqual(textResult, {
+    uri: 'alma://notes/long', mimeType: longMime.slice(0, 120), text: longText.slice(0, 4000), binary: false, size: longText.length
+  })
+
+  // A blob resource reports only that it is binary and how many bytes it decodes to; the blob
+  // itself never crosses.
+  const binaryResult = await entry.worker.request('alma.mcp.resource', { server: 'computer-use', uri: 'alma://image' }) as any
+  assert.deepEqual(binaryResult, { uri: 'alma://image', mimeType: 'image/png', text: '', binary: true, size: 4 })
+  assert.ok(!JSON.stringify(binaryResult).includes('QUJDRA'))
+
+  // With no uri in the content, the requested one is reported back.
+  assert.deepEqual(await entry.worker.request('alma.mcp.resource', { server: 'computer-use', uri: 'alma://no-uri' }), {
+    uri: 'alma://no-uri', mimeType: 'text/plain', text: 'kept', binary: false, size: 4
+  })
+
+  // A reply with no content object is named in Chinese; a 500 keeps Alma's own message.
+  assert.equal(await entry.worker.request('alma.mcp.resource', { server: 'computer-use', uri: 'alma://missing' }).catch((error: Error) => error.message), 'Alma 返回的资源内容无法读取')
+  assert.equal(await entry.worker.request('alma.mcp.resource', { server: 'computer-use', uri: 'alma://boom' }).catch((error: Error) => error.message), 'Resource not found: alma://boom')
+
+  // An empty server or uri is refused before any request is sent.
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.mcp.resource', { server: '  ', uri: 'alma://x' }).catch((error: Error) => error.message), '服务器不能为空')
+  assert.equal(await entry.worker.request('alma.mcp.resource', { server: 'computer-use', uri: ' ' }).catch((error: Error) => error.message), '资源地址不能为空')
+  assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
 })
 
 test('alma.rearview reads status, stats and the newest entries in that order and maps every field', async () => {

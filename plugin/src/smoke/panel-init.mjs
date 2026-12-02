@@ -1065,14 +1065,28 @@ const shim = (mode, config = {}) => `(() => {
             { server: 'computer-use', name: 'screenshot', description: '截取当前屏幕' },
             { server: 'computer-use', name: 'click', description: '' }
           ],
-          reads: 0, fails: false
+          resources: [
+            { server: 'computer-use', uri: 'alma://screen/notes', name: 'notes', title: '屏幕笔记', description: '当前屏幕的文字', mimeType: 'text/plain', size: 21 },
+            { server: 'computer-use', uri: 'alma://screen/shot', name: 'shot', title: '屏幕截图', description: '当前屏幕的图像', mimeType: 'image/png', size: 2048 }
+          ],
+          reads: 0, fails: false, resourceReads: [], readFails: false
         }
         const mcp = window.__smoke.mcp
         if (name === 'alma.catalog') return { threads: mcp.catalogThreads, workspaces: mcp.catalogWorkspaces }
         if (name === 'alma.mcp.servers') {
           mcp.reads += 1
           if (mcp.fails) throw new Error('烟雾测试：MCP 读取失败')
-          return { servers: mcp.servers.map(item => ({ ...item })), tools: mcp.tools.map(item => ({ ...item })) }
+          return {
+            servers: mcp.servers.map(item => ({ ...item })),
+            tools: mcp.tools.map(item => ({ ...item })),
+            resources: mcp.resources.map(item => ({ ...item }))
+          }
+        }
+        if (name === 'alma.mcp.resource') {
+          mcp.resourceReads.push(input)
+          if (mcp.readFails) throw new Error('烟雾测试：资源读取失败')
+          if (input?.uri === 'alma://screen/shot') return { uri: 'alma://screen/shot', mimeType: 'image/png', text: '', binary: true, size: 2048 }
+          return { uri: 'alma://screen/notes', mimeType: 'text/plain', text: '第一行\\n第二行\\n第三行', binary: false, size: 11 }
         }
         ` : ''}
         ${mode === 'rearview' ? `
@@ -1308,7 +1322,7 @@ const labels = {
   boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim',
-  mcp: 'MCP servers: two rows with badges, transport and counters, a cached 工具 expansion, and a failed read with retry',
+  mcp: 'MCP servers: two rows with badges, transport and counters, cached 工具 and 资源 expansions, text and binary 读取, and a failed read with retry',
   rearview: 'rearview: three rows with badges, chips and a thread title, 打开 opens it once, and a failed read retries',
   traces: 'per-turn traces: both turns, step expansion, a failed read with retry and a failed step read with retry'
 }
@@ -4887,6 +4901,41 @@ async function checkMcp() {
     await first.locator('.mcp-toggle').click()
     const collapsed = await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-tools').length === 0, null, { timeout: 5000 }).then(() => true, () => false)
     if (!collapsed) return fail('a second click did not collapse the tools')
+    // 资源 expands the connected server's resources with their uris and metas; it asks Alma for
+    // nothing until 读取.
+    await first.locator('.mcp-resource-toggle').click()
+    const resourcesShown = await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-row:nth-child(1) .mcp-resource').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!resourcesShown) return fail('资源 did not expand the row\'s resources')
+    const resourcesText = await first.locator('.mcp-resources').innerText()
+    if (!resourcesText.includes('alma://screen/notes') || !resourcesText.includes('alma://screen/shot')) return fail(`the resources read ${JSON.stringify(resourcesText)}`)
+    if (!resourcesText.includes('text/plain · 21 字节') || !resourcesText.includes('image/png · 2048 字节')) return fail('the resource metas are wrong')
+    if ((await page.evaluate(() => window.__smoke.mcp.resourceReads.length)) !== 0) return fail('expanding 资源 sent a read')
+    // 读取 draws the text resource with its newlines.
+    const notes = first.locator('.mcp-resource', { hasText: 'alma://screen/notes' })
+    await notes.locator('.mcp-resource-read').click()
+    const textShown = await page.waitForFunction(() => document.querySelector('.mcp-resource[data-uri="alma://screen/notes"] .mcp-resource-content')?.textContent.includes('第二行'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!textShown) return fail('读取 did not draw the text resource')
+    if ((await notes.locator('.mcp-resource-content').textContent()) !== '第一行\n第二行\n第三行') return fail('the text resource lost its newlines')
+    if ((await page.evaluate(() => window.__smoke.mcp.resourceReads.length)) !== 1) return fail('读取 did not send exactly one read')
+    // A second click collapses from the cache: the content stays and no second read is sent.
+    await notes.locator('.mcp-resource-read').click()
+    const hidden = await page.waitForFunction(() => !document.querySelector('.mcp-resource[data-uri="alma://screen/notes"] .mcp-resource-content'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!hidden) return fail('a second click did not collapse the resource')
+    if ((await page.evaluate(() => window.__smoke.mcp.resourceReads.length)) !== 1) return fail('collapsing the resource sent another read')
+    // A failed read explains itself and offers 重试; the retry reads again and draws the binary note.
+    await page.evaluate(() => { window.__smoke.mcp.readFails = true })
+    const shot = first.locator('.mcp-resource', { hasText: 'alma://screen/shot' })
+    await shot.locator('.mcp-resource-read').click()
+    const readFailed = await page.waitForFunction(() => {
+      const error = document.querySelector('.mcp-resource[data-uri="alma://screen/shot"] .mcp-resource-error')
+      return error && (error.textContent || '').includes('资源读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!readFailed) return fail('a failed resource read was not explained')
+    if (!(await shot.locator('.mcp-resource-retry').isVisible())) return fail('a failed resource read offered no retry')
+    await page.evaluate(() => { window.__smoke.mcp.readFails = false })
+    await shot.locator('.mcp-resource-retry').click()
+    const binaryShown = await page.waitForFunction(() => document.querySelector('.mcp-resource[data-uri="alma://screen/shot"] .mcp-resource-content')?.textContent === '二进制内容（2048 字节），不显示', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!binaryShown) return fail('the binary resource did not draw its size note')
     // A failed read explains itself and offers 重试; the retry reads both lists again.
     await page.evaluate(() => { window.__smoke.mcp.fails = true })
     await page.click('#mcp-refresh')
@@ -4904,9 +4953,9 @@ async function checkMcp() {
     await page.waitForFunction(() => !document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.mcp.servers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(mcp\.servers|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(mcp\.servers|mcp\.resource|catalog|history|status|models|approvals|questions)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
-    console.log(`ok    ${label}: the footer opens the dialog, both rows carry badges, transport and counters, 工具 expands and collapses with no second read, and a failed read retries`)
+    console.log(`ok    ${label}: the footer opens the dialog, both rows carry badges, transport and counters, 工具 and 资源 expand and collapse with no second read, 读取 draws text and a binary size, and a failed read retries`)
   } finally {
     if (errors.length) {
       failed = true
