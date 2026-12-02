@@ -567,9 +567,45 @@ try {
       assert((await page.textContent('#dispatch-error')).includes('先写下'), 'the empty task was not explained')
       assert((await since('alma.personal.dispatch', refusedMark)).length === 0, 'an empty task reached Alma')
     }
+    // A running run offers guidance; open the form and cancel it, without writing to Alma.
+    const runningRow = page.locator('#runs-list .run-row').filter({ has: page.locator('.run-status[data-state="running"]') }).first()
+    if (await runningRow.count()) {
+      const steerMark = await mark()
+      await runningRow.locator('.run-action', { hasText: '跟进' }).click()
+      await page.waitForFunction(() => document.querySelector('#runs-list .run-steer input') === document.activeElement, null, { timeout: 5000 })
+      await page.click('#runs-list .run-steer .run-steer-cancel')
+      await page.waitForFunction(() => !document.querySelector('#runs-list .run-steer'), null, { timeout: 5000 })
+      assert((await since('alma.personal.steer', steerMark)).length === 0, 'cancelling the steer form wrote to Alma')
+    }
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
     return { runs: expectedRuns.length, approvals: (listed.approvals || []).length, running: overview.running }
+  })
+
+  await step("routines dialog lists Alma's cron jobs without touching them", async () => {
+    const jobs = await (await fetch(`${baseUrl}/api/cron/jobs`)).json()
+    // The panel's own order: enabled first, then by name (code units), then by id.
+    const expected = (Array.isArray(jobs) ? jobs : [])
+      .filter(job => job && typeof job.id === 'string' && job.id.trim() && typeof job.name === 'string' && job.name.trim())
+      .sort((a, b) => Number(b.enabled !== false) - Number(a.enabled !== false)
+        || (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const routinesMark = await mark()
+    await page.click('#open-orchestration')
+    const listed = await settled('alma.routines', routinesMark)
+    assert(listed?.ok, `alma.routines failed: ${listed?.error}`)
+    assert(listed.result.jobs.length === expected.length, `the dialog lists ${listed.result.jobs.length} of ${expected.length} routines`)
+    assert(listed.result.jobs.map(job => job.id).join() === expected.map(job => job.id).join(), 'the routine order does not follow the panel rule')
+    const rows = await page.locator('#routines-list .routine-row').count()
+    assert(rows === expected.length, `the panel drew ${rows} routine rows`)
+    const heading = (await page.textContent('#routines-heading')) || ''
+    assert(heading.startsWith('例行'), `the routines heading is ${heading}`)
+    // Reading a routine list must never toggle or run one: the user's schedule stays untouched.
+    assert((await since('alma.routine.toggle', routinesMark)).length === 0, 'the check toggled a real routine')
+    assert((await since('alma.routine.run', routinesMark)).length === 0, 'the check ran a real routine')
+    await shot('08f-routines')
+    await page.click('#close-orchestration')
+    await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+    return { jobs: expected.length, enabled: expected.filter(job => job.enabled !== false).length }
   })
 
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
