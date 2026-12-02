@@ -46,6 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
@@ -505,6 +506,28 @@ never leaves the worker.
   not part of the four-second poll, because they change slowly. A 404 reads as "this routine is
   gone", and a 503 as Alma's cron service not being started.
 
+### Boards (看板)
+
+The same **编排** dialog lists Alma's task boards under **看板**, read-only. A board's cards
+each run in their own herdr chat, so the list is the closest thing Alma has to a task queue:
+`GET /api/boards` gives every board with Alma's per-column counts (`todo`, `doing`, `review`,
+`done`) and the cards waiting on the person (`needsYou`), and clicking a board reads its cards
+with `GET /api/boards/:id`.
+
+- A board row shows its name, `并发 n` when it runs cards in parallel, the four column counts,
+  and `需要你 n` when a card's chat is blocked. Expanding it groups the cards under Alma's four
+  columns, in Alma's order; each card shows its title, agent, body, chat status (`工作中`,
+  `等待你`, `完成`, `状态未知`, `会话已关闭`) and `需要你` when Alma says so.
+- Collapsing a board keeps its cards cached: the second click makes no request. The cards are
+  read again only when the dialog is opened or the refresh button is pressed, not by the
+  four-second personal poll.
+- **Nothing here writes to Alma**: there is no create, move, run, send, edit or delete button,
+  and the worker never builds a mutating board route. A board without an id or name is dropped,
+  counts are clamped to non-negative integers, an unknown column reads as `todo`, and a card
+  without an id or title is dropped.
+- This is the first read-only slice of Alma's board runtime. Running a card, moving one between
+  columns and adding new cards belong to Alma's own board screen for now.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -561,6 +584,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
+        │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
@@ -723,7 +747,7 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
-### 0.17.0 — task graph
+### 0.17.0 — task graph and boards
 
 - **任务图** is the project dialog's fourth tab: Alma's per-project plan, read-only. It draws
   progress (`已完成 done / total`) with a bar, the plan's title and goal, the block in progress,
@@ -737,14 +761,28 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
   workspace without a path answers an empty plan without asking. The worker drops a task
   without an id and a block without a ref and a title, clamps counters and progress to
   non-negative integers, and never exposes the feedback object. Nothing writes a plan.
-- Verified 2026-12-02 from this worktree: 67 plugin tests passed (three new: the path lookup
-  with the encoded `dir`, defensive mapping and feedback secrecy; the missing-plan and
-  pathless-workspace answer; and the deleted-workspace, 400/404 and empty-id paths).
-  TypeScript reported zero errors. `orca plugin check` was valid with no errors or warnings.
-  All twenty startup checks passed, including the new task-graph check (the tab opens with
-  **保存** hidden, progress, title, statuses, dependencies, the feedback line and the empty
-  state render, refresh re-reads the plan, and no write-shaped request is made). The live
-  browser smoke run is run by the coordinator after merge; it did not run here.
+- **看板** in the **编排** dialog lists Alma's task boards, read-only. Each row shows the name,
+  `并发 n`, the `待办 / 进行 / 评审 / 完成` counts and `需要你 n`; expanding one groups its
+  cards by column with each card's agent, body, chat status and needs-you mark. Collapsing
+  keeps the cards cached, and no mutating board route is ever built. `alma.boards`
+  (`GET /api/boards`) sorts by name then id and clamps counts; `alma.board.cards`
+  (`GET /api/boards/:id`) validates the id, maps the four columns, and drops a card without an
+  id or title.
+- Verified 2026-12-02 from the merged tree: 70 plugin tests passed (six new: three for the
+  plan path lookup, mapping and feedback secrecy, the missing-plan/pathless-workspace answer,
+  and the deleted-workspace/400/empty-id paths; three for the board counts and order, card
+  mapping, and the unknown/empty board id). TypeScript reported zero errors.
+  `orca plugin check` was valid with no errors or warnings. All twenty-one startup checks
+  passed, including the new task-graph check (the tab opens with **保存** hidden, progress,
+  title, statuses, dependencies, the feedback line and the empty state render, refresh
+  re-reads the plan, and no write-shaped request is made) and the new boards check (counts,
+  needs-you, columns, cached collapse and the empty state, all read-only). The live browser
+  smoke run passed all 23 checks: the project-card step compares the task graph with
+  `GET /api/plan?dir=` for the disposable project and proves **保存** is hidden
+  (`05c-project-plan.png`), and a new boards step compares the list and order with
+  `GET /api/boards` and expands a board only when one exists (`08g-boards.png`). This machine
+  has no boards, so the live run exercised the empty state; the non-empty mapping is covered
+  by the unit and startup checks. The live run claims, moves, runs and writes nothing.
 
 ### 0.16.0 — routines and steering
 

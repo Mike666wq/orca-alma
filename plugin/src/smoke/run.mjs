@@ -324,6 +324,23 @@ try {
     await shot('05a-project-card')
     await page.click('#tab-agents')
     await shot('05b-project-agents')
+    // The task-graph tab is read-only: 保存 stays hidden, and this fresh project has no plan, so the
+    // panel must draw the same empty plan Alma's own route returns for the workspace directory.
+    const planMark = await mark()
+    await page.click('#tab-plan')
+    await page.waitForFunction(() => (document.querySelector('#plan-list')?.textContent || '').includes('还没有任务计划'), null, { timeout: 15000 })
+    const plan = await settled('alma.plan', planMark)
+    assert(plan?.ok, `alma.plan failed: ${plan?.error}`)
+    assert(plan.input.workspaceId === report.projectId, `plan asked for ${plan.input.workspaceId}`)
+    assert(await page.locator('#project-save').isHidden(), '保存 is still offered on the read-only plan tab')
+    const workspace = await (await fetch(`${baseUrl}/api/workspaces/${report.projectId}`)).json()
+    const planNow = await (await fetch(`${baseUrl}/api/plan?dir=${encodeURIComponent(workspace.path)}`)).json()
+    assert(plan.result.exists === Boolean(planNow.exists), `plan exists ${plan.result.exists} vs Alma ${planNow.exists}`)
+    assert(plan.result.tasks.length === (planNow.tasks || []).length, `plan tasks ${plan.result.tasks.length} vs Alma ${(planNow.tasks || []).length}`)
+    assert(plan.result.progress.total === (planNow.progress?.total || 0), `plan total ${plan.result.progress.total} vs Alma ${planNow.progress?.total}`)
+    assert(plan.result.progress.done === (planNow.progress?.done || 0), `plan done ${plan.result.progress.done} vs Alma ${planNow.progress?.done}`)
+    assert(await page.locator('#panel-plan .plan-task').count() === plan.result.tasks.length, 'the plan rows differ from the worker reply')
+    await shot('05c-project-plan')
     await page.click('#close-project')
     await page.waitForFunction(() => !document.querySelector('#project-dialog')?.open, null, { timeout: 10000 })
     // The card really landed in Alma: the same row the CLI and Alma's window read.
@@ -547,6 +564,8 @@ try {
     // The list is Alma's own recent runs, newest first, and the approvals are what it is waiting on.
     assert(opened.result.runs.length === expectedRuns.length, `the dialog lists ${opened.result.runs.length} of ${expectedRuns.length} runs`)
     assert(opened.result.runs.map(run => run.id).join() === expectedRuns.map(run => run.id).join(), 'the run order does not follow Alma')
+    // The reply lands before the frame redraws, and the boards read on open can sit between them.
+    await page.waitForFunction(count => document.querySelectorAll('#runs-list .run-row').length === count, expectedRuns.length, { timeout: 10000 })
     const rows = await page.locator('#runs-list .run-row').count()
     assert(rows === expectedRuns.length, `the panel drew ${rows} run rows`)
     const approvals = await page.locator('#personal-approvals .approval-row').count()
@@ -595,6 +614,7 @@ try {
     assert(listed?.ok, `alma.routines failed: ${listed?.error}`)
     assert(listed.result.jobs.length === expected.length, `the dialog lists ${listed.result.jobs.length} of ${expected.length} routines`)
     assert(listed.result.jobs.map(job => job.id).join() === expected.map(job => job.id).join(), 'the routine order does not follow the panel rule')
+    await page.waitForFunction(count => document.querySelectorAll('#routines-list .routine-row').length === count, expected.length, { timeout: 10000 })
     const rows = await page.locator('#routines-list .routine-row').count()
     assert(rows === expected.length, `the panel drew ${rows} routine rows`)
     const heading = (await page.textContent('#routines-heading')) || ''
@@ -606,6 +626,44 @@ try {
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
     return { jobs: expected.length, enabled: expected.filter(job => job.enabled !== false).length }
+  })
+
+  await step('boards match Alma, and expanding one only reads its cards', async () => {
+    const listed = await (await fetch(`${baseUrl}/api/boards`)).json()
+    // The panel's own order: by name (code units), then id.
+    const expected = (Array.isArray(listed?.boards) ? listed.boards : [])
+      .filter(board => board && typeof board.id === 'string' && board.id.trim() && typeof board.name === 'string' && board.name.trim())
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const boardsMark = await mark()
+    await page.click('#open-orchestration')
+    const read = await settled('alma.boards', boardsMark)
+    assert(read?.ok, `alma.boards failed: ${read?.error}`)
+    assert(read.result.boards.length === expected.length, `the dialog lists ${read.result.boards.length} of ${expected.length} boards`)
+    assert(read.result.boards.map(board => board.id).join() === expected.map(board => board.id).join(), 'the board order does not follow the panel rule')
+    await page.waitForFunction(count => document.querySelectorAll('#boards-list .board-row').length === count, expected.length, { timeout: 10000 })
+    const rows = await page.locator('#boards-list .board-row').count()
+    assert(rows === expected.length, `the panel drew ${rows} board rows`)
+    if (expected.length === 0) {
+      assert(((await page.textContent('#boards-list')) || '').includes('还没有看板'), 'the empty board state is missing')
+    } else {
+      // Expanding is read-only: it asks for the cards and never moves, runs or edits one.
+      const first = expected[0]
+      const cardsMark = await mark()
+      await page.locator('#boards-list .board-row').first().click()
+      const cards = await settled('alma.board.cards', cardsMark)
+      assert(cards?.ok, `alma.board.cards failed: ${cards?.error}`)
+      assert(cards.input.boardId === first.id, `cards asked for ${cards.input.boardId}`)
+      const detail = await (await fetch(`${baseUrl}/api/boards/${encodeURIComponent(first.id)}`)).json()
+      assert(cards.result.length === (detail.cards || []).length, `cards ${cards.result.length} vs Alma ${(detail.cards || []).length}`)
+      // Collapsing keeps the loaded cards: a second click makes no request.
+      await page.locator('#boards-list .board-row').first().click()
+      await page.waitForTimeout(100)
+      assert((await since('alma.board.cards', cardsMark)).length === 1, 'collapsing asked Alma for the cards again')
+    }
+    await shot('08g-boards')
+    await page.click('#close-orchestration')
+    await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+    return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }
   })
 
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
