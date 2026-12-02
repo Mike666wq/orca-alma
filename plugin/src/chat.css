@@ -590,9 +590,9 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .board-card.busy { opacity: .6; }
 .board-card-actions { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
 .board-card-actions select.board-card-move { width: auto; flex: none; padding: 1px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--muted); font-size: 10px; }
-.board-card-view, .board-card-run, .board-card-send { padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; }
+.board-card-view, .board-card-run, .board-card-send, .board-card-remove { padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; }
 .board-card-view { color: var(--accent); }
-.board-card-run.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.board-card-run.confirm, .board-card-remove.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
 .board-card-actions button:disabled, .board-card-actions select:disabled { opacity: .5; }
 .board-add-open { justify-self: start; padding: 1px 8px; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; }
 .board-add-form, .board-send-form { display: grid; gap: 4px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }

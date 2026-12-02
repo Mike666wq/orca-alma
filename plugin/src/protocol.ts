@@ -266,6 +266,8 @@ export type AlmaBoardCardRun = { card: AlmaBoardCard; error: string | null }
 // A card that took more work: Alma hands the text to its chat and puts the card back in progress,
 // or, when the chat is gone, appends the text to the card and starts it.
 export type AlmaBoardCardSend = { card: AlmaBoardCard; error: string | null }
+// A deleted card; its chat stays open in herdr.
+export type AlmaBoardCardRemove = { cardId: string }
 // An Alma swarm: a herdr chat where one coordinator and several worker agents talk over a shared
 // board. `counts` is Alma's own tally of the members by state. The panel reads swarms, never steers
 // them: adding, posting to, ending or killing a swarm belongs to Alma's own swarm surface.
@@ -586,6 +588,7 @@ export type AlmaRequests = {
   'alma.board.move': { input: { cardId: string; column: string }; output: AlmaBoardCard }
   'alma.board.run': { input: { cardId: string }; output: AlmaBoardCardRun }
   'alma.board.send': { input: { cardId: string; text: string }; output: AlmaBoardCardSend }
+  'alma.board.remove': { input: { cardId: string }; output: AlmaBoardCardRemove }
   'alma.board.add': { input: { boardId: string; title: string; body?: string }; output: AlmaBoardCard }
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }

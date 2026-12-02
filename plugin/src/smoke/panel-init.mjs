@@ -281,6 +281,7 @@ const shim = mode => `(() => {
           { id: 'b2', name: '空看板', parallel: 0, follow: true, agent: null, workspace: null, updatedAt: null, counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 } }
         ]
         window.__smoke.boardCardRequests ||= 0
+        window.__smoke.boardRemoves ||= []
         if (name === 'alma.boards') return { boards: window.__smoke.boards }
         if (name === 'alma.board.cards') {
           window.__smoke.boardCardRequests += 1
@@ -289,7 +290,7 @@ const shim = mode => `(() => {
             { id: 'c1', title: '修复登录', body: '复现并修复登录失败', column: 'doing', order: 0, agent: 'claude', needsYou: true, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: '修复登录' } },
             { id: 'c2', title: '写文档', body: '', column: 'todo', order: 1, agent: 'claude', needsYou: false, error: null, chat: null },
             { id: 'c3', title: '发布 0.18.0', body: '', column: 'done', order: 0, agent: null, needsYou: false, error: '打包失败', chat: null }
-          ]
+          ].filter(card => !window.__smoke.boardRemoves.some(move => move.cardId === card.id))
         }
         window.__smoke.boardMoves ||= []
         if (name === 'alma.board.move') {
@@ -318,6 +319,11 @@ const shim = mode => `(() => {
           window.__smoke.boardSends.push(input)
           if (input?.cardId !== 'c2') throw new Error('卡片不存在')
           return { card: { id: 'c2', title: '写文档', body: '继续写', column: 'doing', order: 0, agent: 'claude', needsYou: false, error: null, chat: { paneId: 'p2', agent: 'claude', status: 'working', title: '写文档' } }, error: null }
+        }
+        if (name === 'alma.board.remove') {
+          window.__smoke.boardRemoves.push(input)
+          if (input?.cardId !== 'c3') throw new Error('卡片不存在')
+          return { cardId: input.cardId }
         }
         // A board card's chat screen opens in the same read-only dialog the 终端会话 list uses.
         if (name === 'alma.herdr.read') return { paneId: input?.paneId, text: 'card screen' }
@@ -559,7 +565,7 @@ const labels = {
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
-  boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片 and 发送 with a worker shim',
+  boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form and two-click close with a worker shim'
 }
@@ -1766,6 +1772,22 @@ async function checkBoards() {
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!reopened) return fail('the cached cards did not reopen')
     if ((await page.evaluate(() => window.__smoke.boardCardRequests)) !== first) return fail('reopening asked Alma for the cards again')
+    // 删除 takes two clicks: the first arms the card, the second removes it from its column.
+    const doneCard = row.locator('.board-card', { hasText: '发布 0.18.0' })
+    await doneCard.locator('.board-card-remove').click()
+    if ((await doneCard.locator('.board-card-remove').textContent()) !== '确认删除') return fail('the first click did not arm the delete')
+    if ((await page.evaluate(() => (window.__smoke.boardRemoves || []).length)) !== 0) return fail('the first click deleted the card')
+    await doneCard.locator('.board-card-remove').click()
+    const removeSeen = await page.waitForFunction(() => (window.__smoke.boardRemoves || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!removeSeen) return fail('the second click did not delete the card')
+    const removeCall = (await page.evaluate(() => window.__smoke.boardRemoves || []))[0]
+    if (removeCall?.cardId !== 'c3') return fail(`delete sent ${JSON.stringify(removeCall)}`)
+    const removed = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return !item?.textContent.includes('发布 0.18.0')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!removed) return fail('the deleted card stayed on the board')
     // An empty list explains itself.
     await page.evaluate(() => { window.__smoke.boards.length = 0 })
     await page.click('#orchestration-refresh')
@@ -1774,17 +1796,18 @@ async function checkBoards() {
     // Only the board reads, the three writes and the one card screen went out; nothing else moved.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const boardRoutes = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
-    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.move,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
+    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.move,alma.board.remove,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
     if (requests.filter(name => name === 'alma.board.move').length !== 1) return fail('the card was not moved exactly once')
     if (requests.filter(name => name === 'alma.board.run').length !== 1) return fail('the card was not started exactly once')
     if (requests.filter(name => name === 'alma.board.add').length !== 1) return fail('the card was not added exactly once')
     if (requests.filter(name => name === 'alma.board.send').length !== 1) return fail('the card was not sent work exactly once')
+    if (requests.filter(name => name === 'alma.board.remove').length !== 1) return fail('the card was not deleted exactly once')
     if (requests.filter(name => name === 'alma.herdr.read').length !== 1) return fail('the card screen was not read exactly once')
     const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
     if (mutating.length) return fail(`an unexpected write was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send and cached collapse`)
+    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send, one two-click delete and cached collapse`)
   } finally {
     if (errors.length) {
       failed = true

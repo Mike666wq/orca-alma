@@ -64,7 +64,7 @@ const state = {
     // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
     // board keeps its cards, so reopening it never asks Alma again.
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
-    boardCardBusy: '', boardCardConfirm: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
+    boardCardBusy: '', boardCardConfirm: '', boardCardRemove: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
     boardSend: '', boardSendText: '', boardSendError: '', boardSendBusy: false,
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
@@ -1548,6 +1548,7 @@ let orchestrationRevision = 0
 let orchestrationQueued = false
 let confirmStopTimer = 0
 let boardConfirmTimer = 0
+let boardRemoveTimer = 0
 let herdrCloseTimer = 0
 
 const formatMoment = value => {
@@ -1906,6 +1907,13 @@ function boardCard(card, board) {
     send.setAttribute('aria-label', `给 ${card.title} 发送更多工作`)
     actions.append(send)
   }
+  // Deleting removes the card from its board; Alma keeps its chat open. It takes two clicks.
+  const removing = dialogState.boardCardRemove === card.id
+  const remove = button(removing ? '确认删除' : '删除', 'board-card-remove', () => void requestRemoveBoardCard(card, board))
+  remove.disabled = !!dialogState.boardCardBusy
+  if (removing) remove.classList.add('confirm')
+  remove.setAttribute('aria-label', removing ? `确认删除 ${card.title}` : `删除 ${card.title}`)
+  actions.append(remove)
   node.append(actions)
   if (dialogState.boardSend === card.id) node.append(boardSendBox(card, board))
   if (busy) node.classList.add('busy')
@@ -2128,6 +2136,42 @@ async function sendBoardCard(card, board) {
     dialogState.boardSendError = `发送失败：${errorText(error)}`
   } finally {
     dialogState.boardSendBusy = false
+    dialogState.boardCardBusy = ''
+    renderBoards()
+  }
+}
+
+// Deleting a card takes two clicks, like starting it: the first arms the card for five seconds and
+// the second removes it. The card's chat is Alma's to close, so deleting never touches herdr.
+async function requestRemoveBoardCard(card, board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCardBusy) return
+  if (dialogState.boardCardRemove !== card.id) {
+    dialogState.boardCardRemove = card.id
+    renderBoards()
+    clearTimeout(boardRemoveTimer)
+    boardRemoveTimer = setTimeout(() => {
+      if (state.orchestrationDialog.boardCardRemove !== card.id) return
+      state.orchestrationDialog.boardCardRemove = ''
+      renderBoards()
+    }, 5000)
+    return
+  }
+  clearTimeout(boardRemoveTimer)
+  dialogState.boardCardRemove = ''
+  dialogState.boardCardBusy = card.id
+  dialogState.boardError = ''
+  renderBoards()
+  try {
+    await call('alma.board.remove', { cardId: card.id })
+    const cards = dialogState.boardCards[board.id]
+    if (cards) dialogState.boardCards[board.id] = cards.filter(item => item.id !== card.id)
+    if (dialogState.boardSend === card.id) dialogState.boardSend = ''
+    showFeedback(`已删除「${card.title}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    dialogState.boardError = `删除卡片失败：${errorText(error)}`
+  } finally {
     dialogState.boardCardBusy = ''
     renderBoards()
   }

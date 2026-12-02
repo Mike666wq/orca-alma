@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
-  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCounts, AlmaBoards,
+  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose,
@@ -1087,6 +1087,17 @@ async function sendBoardCard(base: string, input: { cardId?: unknown; text?: unk
   const card = mapBoardCard(result?.card)
   if (!card) throw new Error('Alma 返回的看板卡片无法读取')
   return { card, error: text(result.error).trim() || null }
+}
+
+// Deleting a card removes it from its board; Alma keeps its chat open, so nothing is closed here.
+async function removeBoardCard(base: string, cardId: unknown): Promise<AlmaBoardCardRemove> {
+  const id = required(cardId, '卡片 ID ').trim()
+  const result = await api<any>(base, `/api/boards/cards/${encodeURIComponent(id)}`, 'DELETE').catch((error: unknown) => {
+    throw missing(error) ? new Error('卡片不存在或已被删除') : error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法删除这张卡片')
+  if (result?.ok !== true) throw new Error('Alma 返回的删除结果无法读取')
+  return { cardId: id }
 }
 
 // Swarms are read-only here: Alma's own swarm panel adds, posts, ends and kills members, and those
@@ -2360,6 +2371,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.send', async input => {
     const base = await baseUrl(orca)
     return sendBoardCard(base, input)
+  })
+  orca.panels.handle('alma.board.remove', async ({ cardId }) => {
+    const base = await baseUrl(orca)
+    return removeBoardCard(base, cardId)
   })
   orca.panels.handle('alma.board.add', async input => {
     const base = await baseUrl(orca)

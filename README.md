@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.29.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.30.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -46,7 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
-| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task and a form to answer a choice waiting on its screen. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
@@ -537,6 +537,11 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
   (20000 characters at most) and an empty one never leaves the panel. When Alma has to restart the
   card and cannot, it still answers with the card; the reason stays in the form with the text so
   nothing is lost.
+- **删除** removes a card from its board. It takes two clicks like **运行** — the first arms the
+  card for five seconds, the second sends `DELETE /api/boards/cards/:id` (`alma.board.remove`).
+  The card leaves its column at once and the boards reload for fresh counts. Alma keeps the card's
+  chat open, so deleting never touches herdr; closing that chat is still the screen's own
+  **关闭会话**.
 - **＋ 加卡片** under an expanded board adds a card to To do: a title (200 characters at most)
   and an optional description (20000 at most). It posts `POST /api/boards/:id/cards` with
   `{title, body?, column:'todo'}` (`alma.board.add`). An empty title is refused before anything
@@ -545,9 +550,9 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
-- **Nothing else writes**: there is no edit or delete button, and the worker builds no other
-  board route. A board without an id or name is dropped, counts are clamped to non-negative
-  integers, an unknown column reads as `todo`, and a card without an id or title is dropped.
+- **Nothing else writes**: there is no edit button, and the worker builds no other board route.
+  A board without an id or name is dropped, counts are clamped to non-negative integers, an
+  unknown column reads as `todo`, and a card without an id or title is dropped.
   Moving to a column Alma does not know reads
   `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`, and a
   deleted board reads the same for adding a card. A 502 on sending reads
@@ -726,7 +731,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (boards and cards)
         │       POST /api/boards/:id/cards                                    (adds a To do card)
-        │       PATCH /api/boards/cards/:id · POST …/:id/run · …/:id/send   (moves, starts or continues a card)
+        │       PATCH /api/boards/cards/:id · DELETE /api/boards/cards/:id    (moves or deletes a card)
+        │       POST …/:id/run · …/:id/send                                   (starts or continues a card)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
         │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
         │       POST /api/herdr/task                                           (opens or reuses a chat)
@@ -897,6 +903,23 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.30.0 — deleting a board card
+
+- Every card now offers **删除**, armed by a first click and carried out by a second one within
+  five seconds. It sends `DELETE /api/boards/cards/:id` through the new `alma.board.remove`
+  request. The card leaves its column at once and the boards reload for fresh counts. Alma keeps
+  the card's chat open, so deleting never touches herdr; closing that chat is still the screen's
+  own **关闭会话**.
+- The worker trims and requires the card id (`卡片 ID 不能为空`), reads a deleted card as
+  `卡片不存在或已被删除`, shows Alma's own refusal when it sends one (`Alma 无法删除这张卡片`
+  otherwise), and reads an answer without `ok:true` as `Alma 返回的删除结果无法读取`.
+- Verified 2026-12-02 from this tree: 100 plugin tests passed (two new: the trimmed id and the
+  removed card; and the missing id, deleted card, refusal and unreadable answer). TypeScript
+  reported zero errors. `orca plugin check` was valid with no errors or warnings. All twenty-four
+  startup checks passed; the board check now arms and deletes a card after reopening the cached
+  board and proves it left its column. The live browser smoke run passed all 26 checks without
+  deleting anything: this machine has no boards, and the run asserts no board write was sent.
 
 ### 0.29.0 — sending a card more work
 
@@ -1690,7 +1713,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0` and `v0.29.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0` and `v0.30.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

@@ -1826,6 +1826,32 @@ test('alma.board.send names a missing card or text, long work, a deleted card, o
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.board.remove deletes a trimmed card id and reports what it removed', async () => {
+  let seen = ''
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^DELETE \/api\/boards\/cards\/c1$/, () => { seen = 'c1'; return ok({ ok: true }) }]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.board.remove', { cardId: '  c1 ' }), { cardId: 'c1' })
+  assert.equal(seen, 'c1')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.remove names a missing card, a deleted one, Alma\'s refusal and an unreadable answer', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.remove', { cardId: '  ' }).catch((error: Error) => error.message), '卡片 ID 不能为空')
+
+  const gone = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/cards\/gone$/, () => ({ status: 404, body: { error: 'Card not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.remove', { cardId: 'gone' }).catch((error: Error) => error.message), '卡片不存在或已被删除')
+
+  const refused = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/cards\/c1$/, () => ok({ error: { code: 'bad_request', message: 'the card is running' } })]])
+  assert.equal(await refused.worker.request('alma.board.remove', { cardId: 'c1' }).catch((error: Error) => error.message), 'the card is running')
+
+  const silent = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/cards\/c1$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.remove', { cardId: 'c1' }).catch((error: Error) => error.message), 'Alma 返回的删除结果无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
   const entry = await mount([
     ...catalogRoutes(),
