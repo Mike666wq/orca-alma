@@ -8,6 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
+  AlmaHerdrSend,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1142,6 +1143,27 @@ async function launchHerdrChat(base: string, input: { workspace?: unknown; text?
   }
 }
 
+// Handing a task to a chat that is already open. Alma refuses a chat that is mid-turn or waiting on
+// the user; that refusal is its own HTTP 200 error object and its message is what the person needs.
+async function sendHerdrTask(base: string, input: { paneId?: unknown; text?: unknown }): Promise<AlmaHerdrSend> {
+  const pane = required(input?.paneId, '终端会话 ID ').trim()
+  const task = required(input?.text, '任务内容 ').trim()
+  if (task.length > 20000) throw new Error('任务内容太长了')
+  const result = await api<any>(base, '/api/herdr/task', 'POST', json({ pane, text: task })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法把任务交给这个会话')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || 'Alma 无法把任务交给这个会话')
+  }
+  return {
+    paneId: text(result?.result?.pane_id).trim() || pane,
+    workspaceId: text(result?.result?.workspace_id).trim() || null,
+    workspace: text(result?.result?.workspace).trim() || null,
+    agent: text(result?.result?.agent).trim() || null
+  }
+}
+
 // A pane's visible screen comes from herdr's own RPC. Reading it never types into the terminal.
 async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrScreen> {
   const pane = required(paneId, '终端会话 ID ').trim()
@@ -2211,6 +2233,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.read', async ({ paneId }) => {
     const base = await baseUrl(orca)
     return readHerdrPane(base, paneId)
+  })
+  orca.panels.handle('alma.herdr.send', async input => {
+    const base = await baseUrl(orca)
+    return sendHerdrTask(base, input)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

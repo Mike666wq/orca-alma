@@ -52,7 +52,7 @@ const state = {
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
-  herdrScreen: { paneId: '', title: '', text: '', loading: false, error: '' },
+  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -2225,6 +2225,15 @@ function renderHerdrScreen() {
   $('herdr-screen-text').textContent = screen.loading && !screen.text
     ? '正在读取屏幕…'
     : screen.text || (screen.error ? '' : '这个终端没有可显示的屏幕内容')
+  // A bare shell or a chat whose agent exited has no agent to hand work to.
+  $('herdr-send-form').hidden = !screen.agent
+  $('herdr-screen-hint').textContent = screen.agent
+    ? '显示这个终端当前可见的屏幕；在下面可以把下一步任务交给它。'
+    : '只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。'
+  $('herdr-send-error').textContent = screen.sendError
+  $('herdr-send-error').hidden = !screen.sendError
+  $('herdr-send').disabled = screen.sending
+  $('herdr-send').textContent = screen.sending ? '发送中…' : '发送'
 }
 
 async function loadHerdrScreen() {
@@ -2244,19 +2253,52 @@ async function loadHerdrScreen() {
   }
 }
 
+async function sendHerdrTask() {
+  const screen = state.herdrScreen
+  if (screen.sending) return
+  const text = $('herdr-send-text').value.trim()
+  screen.sendError = ''
+  if (!text) {
+    screen.sendError = '先写下要交给这个会话的任务'
+    renderHerdrScreen()
+    $('herdr-send-text').focus()
+    return
+  }
+  screen.sending = true
+  renderHerdrScreen()
+  try {
+    await call('alma.herdr.send', { paneId: screen.paneId, text })
+    $('herdr-send-text').value = ''
+    showFeedback(`已把任务交给「${screen.title}」`)
+    // The chat's status changed; refresh the roster behind the dialog, then show its new screen.
+    await loadHerdr()
+    void loadHerdrScreen()
+  } catch (error) {
+    screen.sendError = errorText(error)
+  } finally {
+    screen.sending = false
+    renderHerdrScreen()
+  }
+}
+
 function openHerdrScreen(chat) {
   const screen = state.herdrScreen
   screen.paneId = chat.paneId
   screen.title = chat.tab
+  screen.agent = chat.agent || null
   screen.text = ''
   screen.error = ''
   screen.loading = false
+  screen.sending = false
+  screen.sendError = ''
+  $('herdr-send-text').value = ''
   renderHerdrScreen()
   if (!herdrScreenDialog.open) herdrScreenDialog.showModal()
   void loadHerdrScreen()
 }
 
 function closeHerdrScreen() {
+  if (state.herdrScreen.sending) return
   herdrScreenDialog.close()
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
@@ -3900,10 +3942,15 @@ $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }
 $('herdr-screen-refresh').onclick = () => { state.herdrScreen.loading = false; void loadHerdrScreen() }
 $('herdr-screen-close').onclick = closeHerdrScreen
+$('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
+herdrScreenDialog.addEventListener('cancel', event => {
+  if (state.herdrScreen.sending) event.preventDefault()
+})
 herdrScreenDialog.addEventListener('close', () => {
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
   state.herdrScreen.error = ''
+  state.herdrScreen.sendError = ''
 })
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {

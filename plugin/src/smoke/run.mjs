@@ -757,6 +757,9 @@ try {
         assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
         if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
         else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
+        // The composer is offered only to a chat with an agent; this run never sends a task.
+        if (panes[0].agent) assert(await page.locator('#herdr-send-form').isVisible(), 'the composer is hidden for a chat with an agent')
+        else assert(await page.locator('#herdr-send-form').isHidden(), 'the composer is shown for a bare shell')
         await page.click('#herdr-screen-close')
         await page.waitForFunction(() => !document.querySelector('#herdr-screen-dialog')?.open, null, { timeout: 5000 })
       }

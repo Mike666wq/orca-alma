@@ -321,6 +321,13 @@ export type AlmaHerdrScreen = {
   paneId: string
   text: string
 }
+// What Alma reports after a task is handed to a chat that is already open.
+export type AlmaHerdrSend = {
+  paneId: string
+  workspaceId: string | null
+  workspace: string | null
+  agent: string | null
+}
 // One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
 // draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
 // on a semantic search answer.
@@ -565,6 +572,7 @@ export type AlmaRequests = {
     output: AlmaHerdrLaunch
   }
   'alma.herdr.read': { input: { paneId: string }; output: AlmaHerdrScreen }
+  'alma.herdr.send': { input: { paneId: string; text: string }; output: AlmaHerdrSend }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

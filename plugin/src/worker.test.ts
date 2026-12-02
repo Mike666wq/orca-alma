@@ -2051,6 +2051,46 @@ test('alma.herdr.read names a missing pane, an offline herdr and Alma\'s own ref
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.send hands the task to the chosen pane and maps Alma\'s answer', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, body => {
+      seen = body
+      return ok({
+        result: { pane_id: 'hc:t9', workspace_id: 'hc:w1', workspace: 'Alma-work', agent: 'claude', reused: true },
+        line: 'continued hc:t9'
+      })
+    }]
+  ])
+  const sent = await entry.worker.request('alma.herdr.send', { paneId: '  hc:t9  ', text: '  继续跑测试  ' })
+  assert.deepEqual(seen, { pane: 'hc:t9', text: '继续跑测试' })
+  assert.deepEqual(sent, { paneId: 'hc:t9', workspaceId: 'hc:w1', workspace: 'Alma-work', agent: 'claude' })
+
+  // A reply that names no pane still belongs to the pane that was asked; missing fields stay null.
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ result: {} })]])
+  assert.deepEqual(await silent.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: 'x' }), { paneId: 'hc:t9', workspaceId: null, workspace: null, agent: null })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.send names a missing pane or task, an offline herdr and Alma\'s refusal', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.herdr.send', { paneId: ' ', text: 'x' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: '  ' }).catch((error: Error) => error.message), '任务内容 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: 'x'.repeat(20001) }).catch((error: Error) => error.message), '任务内容太长了')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法把任务交给这个会话')
+
+  // A busy chat is Alma's HTTP 200 error object with the reason the person needs.
+  const busy = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ error: { code: 'busy', message: 'chat hc:t9 is busy' } })]])
+  assert.equal(await busy.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: 'x' }).catch((error: Error) => error.message), 'chat hc:t9 is busy')
+
+  const blocked = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ error: { code: 'agent_blocked' } })]])
+  assert.equal(await blocked.worker.request('alma.herdr.send', { paneId: 'hc:t9', text: 'x' }).catch((error: Error) => error.message), 'Alma 无法把任务交给这个会话')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

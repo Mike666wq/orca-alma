@@ -415,7 +415,15 @@
     </header>
     <div id="herdr-screen-error" class="dialog-error" role="alert" hidden></div>
     <pre id="herdr-screen-text" class="herdr-screen" aria-live="polite"></pre>
-    <p class="project-hint">只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。</p>
+    <p id="herdr-screen-hint" class="project-hint">只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。</p>
+    <form id="herdr-send-form" class="herdr-form herdr-send-form" hidden>
+      <textarea id="herdr-send-text" rows="2" maxlength="20000" placeholder="交给这个会话的下一步任务" aria-label="任务内容"></textarea>
+      <div id="herdr-send-error" class="dialog-error" role="alert" hidden></div>
+      <div class="herdr-form-actions">
+        <button type="submit" id="herdr-send">发送</button>
+      </div>
+      <p class="project-hint">只有空闲或完成的会话能接手；发送会消耗该 agent 自己的额度。</p>
+    </form>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>
