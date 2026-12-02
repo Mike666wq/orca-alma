@@ -4596,6 +4596,126 @@ test('alma.thread.context asks for the chosen model, falls back to the thread mo
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.thread.activity reads five GETs, bounds each list, and never returns file content', async () => {
+  const files = Array.from({ length: 22 }, (_, index) => ({
+    // Oldest first, as Alma returns them: the mapping must reverse into newest-first.
+    type: index % 3 === 0 ? 'edit' : 'write',
+    filePath: `  /tmp/f${index}.txt  `,
+    content: `SECRET-CONTENT-${index}`,
+    previousContent: `SECRET-PREVIOUS-${index}`,
+    oldString: `SECRET-OLD-${index}`,
+    newString: `SECRET-NEW-${index}`,
+    toolCallId: `SECRET-TOOL-${index}`,
+    messageId: `SECRET-MESSAGE-${index}`,
+    bytesWritten: index % 4 === 0 ? -5 : index * 10,
+    timestamp: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00.000Z`
+  }))
+  const subagents = Array.from({ length: 12 }, (_, index) => ({
+    context: { taskId: `task-${index}`, threadId: 't1' },
+    lastSeq: index % 3 === 0 ? 'nope' : index,
+    message: { parts: [
+      { type: 'text', text: `line one\t${index}\nline two\u0000` },
+      { type: 'tool', text: 'ignored' },
+      { type: 'text', text: 'x'.repeat(300) }
+    ] }
+  }))
+  const missions = [
+    { id: 'm-old', title: '  Old  ', status: 'failed', updatedAt: '2026-01-01T00:00:00.000Z',
+      summary: { totalRuns: 2, completedRuns: 0, failedRuns: 2, activeRuns: -3 },
+      runs: [{ agentName: 'A', status: 'failed', updatedAt: '2026-01-01T00:00:00.000Z' }, { agentName: 'B', status: 'done', updatedAt: '2026-01-02T00:00:00.000Z' }] },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      id: `m-${index}`, title: `Mission ${index}`, status: 'running', updatedAt: `2026-02-0${index + 1}T00:00:00.000Z`,
+      summary: { totalRuns: 3, completedRuns: 1, failedRuns: 1, activeRuns: 1 },
+      runs: [{ agentName: `Agent ${index}`, status: 'running', updatedAt: `2026-02-0${index + 1}T00:00:00.000Z` }]
+    }))
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/threads\/t1\/run-status$/, () => ok({
+      busy: true, state: 'running',
+      activity: { generating: true, sending: 2, queuedSteers: 3, pendingResumes: 1, backgroundShells: 2, backgroundTasks: 4, goalRunning: true },
+      endedAt: null
+    })],
+    [/^GET \/api\/threads\/t1\/diff-stats$/, () => ok({ additions: 12, deletions: 3, filesChanged: 5 })],
+    [/^GET \/api\/threads\/t1\/file-writes$/, () => ok({ fileWrites: files })],
+    [/^GET \/api\/threads\/t1\/subagents\/live$/, () => ok(subagents)],
+    [/^GET \/api\/threads\/t1\/agent-crew$/, () => ok({ missions })],
+    [/^GET \/api\/threads\/old\/run-status$/, () => ok({ busy: false, state: 'done', activity: {}, endedAt: '2026-01-01T00:00:00.000Z' })],
+    [/^GET \/api\/threads\/old\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
+    [/^GET \/api\/threads\/old\/file-writes$/, () => ok({ error: 'Not found' }, 404)],
+    [/^GET \/api\/threads\/old\/subagents\/live$/, () => ok({ error: 'Not found' }, 404)],
+    [/^GET \/api\/threads\/old\/agent-crew$/, () => ok({ error: 'Not found' }, 404)],
+    [/^GET \/api\/threads\/gone\/run-status$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^GET \/api\/threads\/gone\/diff-stats$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^GET \/api\/threads\/nodiff\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
+    [/^GET \/api\/threads\/nodiff\/diff-stats$/, () => ok({ error: 'Thread not found' }, 404)]
+  ])
+  const activity = await entry.worker.request('alma.thread.activity', { threadId: 't1' }) as any
+  // Every request is a GET on its exact path, and only the five reads happen.
+  const paths = entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).map(call => `${call.method} ${call.path}`)
+  assert.deepEqual(paths, [
+    'GET /api/threads/t1/run-status',
+    'GET /api/threads/t1/diff-stats',
+    'GET /api/threads/t1/file-writes',
+    'GET /api/threads/t1/subagents/live',
+    'GET /api/threads/t1/agent-crew'
+  ])
+  assert.ok(entry.calls.every(call => call.method === 'GET'))
+  // Run-status, activity counters and diff numbers map through.
+  assert.equal(activity.busy, true)
+  assert.equal(activity.state, 'running')
+  assert.equal(activity.generating, true)
+  assert.equal(activity.backgroundShells, 2)
+  assert.equal(activity.backgroundTasks, 4)
+  assert.equal(activity.queuedSteers, 3)
+  assert.equal(activity.pendingResumes, 1)
+  assert.equal(activity.goalRunning, true)
+  assert.equal(activity.endedAt, null)
+  assert.deepEqual(activity.diff, { additions: 12, deletions: 3, filesChanged: 5 })
+  // Files: newest first, capped at 20, truncated, and no tool text ever reaches the result.
+  assert.equal(activity.files.length, 20)
+  assert.equal(activity.truncated.files, true)
+  assert.equal(activity.files[0].filePath, '/tmp/f21.txt')
+  assert.equal(activity.files.at(-1).filePath, '/tmp/f2.txt')
+  assert.equal(activity.files[0].bytes, 210)
+  assert.equal(activity.files[0].at, Date.parse('2026-01-22T00:00:00.000Z'))
+  assert.equal(activity.files.find((file: any) => file.filePath === '/tmp/f4.txt').bytes, null)
+  assert.ok(activity.files.every((file: any) => file.type === 'write' || file.type === 'edit'))
+  assert.ok(!JSON.stringify(activity).includes('SECRET'))
+  // Subagents: capped at 10, text parts joined, control characters flattened, truncated.
+  assert.equal(activity.subagents.length, 10)
+  assert.equal(activity.truncated.subagents, true)
+  assert.equal(activity.subagents[0].taskId, 'task-0')
+  assert.equal(activity.subagents[0].lastSeq, null)
+  assert.ok(activity.subagents[0].preview.startsWith('line one 0 line two'))
+  assert.ok(!/[\u0000-\u001f]/.test(activity.subagents[0].preview))
+  assert.ok(activity.subagents[0].preview.length <= 200)
+  assert.equal(activity.subagents[1].lastSeq, 1)
+  // Missions: newest by updatedAt, capped at 5, counts clamped, latest run chosen by its own time.
+  assert.equal(activity.missions.length, 5)
+  assert.equal(activity.truncated.missions, true)
+  assert.equal(activity.missions[0].id, 'm-5')
+  assert.equal(activity.missions[0].latestAgent, 'Agent 5')
+  assert.equal(activity.missions[0].latestStatus, 'running')
+  const old = (await entry.worker.request('alma.thread.activity', { threadId: 'gone' }).catch((error: Error) => error.message))
+  assert.equal(old, '会话不存在或已被删除')
+  // An older Alma without the three extras still returns run status and diff.
+  const older = await entry.worker.request('alma.thread.activity', { threadId: 'old' }) as any
+  assert.deepEqual(older.files, [])
+  assert.deepEqual(older.subagents, [])
+  assert.deepEqual(older.missions, [])
+  assert.deepEqual(older.truncated, { files: false, subagents: false, missions: false })
+  assert.equal(older.endedAt, '2026-01-01T00:00:00.000Z')
+  // A missing diff-stats fails the whole read.
+  assert.equal(await entry.worker.request('alma.thread.activity', { threadId: 'nodiff' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  // An invalid id makes zero requests.
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.thread.activity', bad<{ threadId: string }>({ threadId: ' ' })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.thread.activity', bad<{ threadId: string }>({ threadId: 42 })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.compact posts once and maps both a compaction and nothing to compact', async () => {
   const entry = await mount([
     ...catalogRoutes(),

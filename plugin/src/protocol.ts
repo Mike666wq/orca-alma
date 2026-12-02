@@ -525,6 +525,35 @@ export type AlmaCompactResult = {
   error: string | null
 }
 
+// A read-only view of what Alma is doing inside one thread: its run state and activity counters,
+// the diff it produced, the files it wrote or edited (content stripped), the subagents still running,
+// and the agent missions it has spun up. Every list is bounded by the worker; `truncated` says a
+// source had more than the bound. `files` is newest first.
+export type AlmaThreadActivityFile = { type: 'write' | 'edit'; filePath: string; bytes: number | null; at: number | null }
+export type AlmaThreadSubagent = { taskId: string; lastSeq: number | null; preview: string }
+export type AlmaThreadMission = {
+  id: string; title: string; status: string
+  totalRuns: number; completedRuns: number; failedRuns: number; activeRuns: number
+  latestAgent: string; latestStatus: string; updatedAt: number | null
+}
+export type AlmaThreadActivity = {
+  threadId: string
+  busy: boolean
+  state: string
+  generating: boolean
+  backgroundShells: number
+  backgroundTasks: number
+  queuedSteers: number
+  pendingResumes: number
+  goalRunning: boolean
+  endedAt: string | null
+  diff: { additions: number; deletions: number; filesChanged: number }
+  files: AlmaThreadActivityFile[]
+  subagents: AlmaThreadSubagent[]
+  missions: AlmaThreadMission[]
+  truncated: { files: boolean; subagents: boolean; missions: boolean }
+}
+
 // What Alma's own usage screen totals for one period. `unknownPricingModelCount` counts the models
 // Alma has no price for, so a cost of zero is never mistaken for a free run.
 export type AlmaUsagePeriod = 'day' | 'week' | 'month' | 'year'
@@ -915,6 +944,9 @@ export type AlmaRequests = {
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.
   'alma.thread.compact': { input: { threadId: string }; output: AlmaCompactResult }
+  // Read-only: what Alma is doing inside the thread right now (run state, diff, file writes,
+  // subagents, missions). Run status and diff are required; the rest degrade to empty.
+  'alma.thread.activity': { input: { threadId: string }; output: AlmaThreadActivity }
   // What Alma's own usage screen totals for a period, narrowed to the numbers the panel draws.
   'alma.usage': { input: { period: AlmaUsagePeriod }; output: AlmaUsage }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }

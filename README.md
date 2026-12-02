@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.44.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.45.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -593,6 +593,28 @@ window, output reserve) and a **压缩上下文** button; the thread menu carrie
 - The meter refreshes with every thread sync — after a send, after a run ends, when the model
   changes, and after a compaction — and hides itself when Alma cannot answer (an older Alma,
   or a thread it no longer has), so it never blocks the composer.
+
+### Run supervision
+
+Next to the context meter the composer hint shows a read-only **运行** chip whenever the selected
+thread has something to watch: a run in progress, a diff, recent file writes, live subagents or
+missions. It reads **运行中 · 改动 N** while the thread is working and **运行 · 改动 N** once it
+is idle. Clicking it opens a small panel with five sections, each dropped when empty:
+
+- **状态** — Alma's run state, plus a line for each non-zero counter (后台命令, 后台任务, 排队消息,
+  待恢复, 目标循环) and `结束于 …` when the thread has ended.
+- **文件改动** — the diff totals: `+additions −deletions，N 个文件`.
+- **最近写入** — the most recent file writes and edits, newest first (up to 20).
+- **正在运行的子代理** — live subagents with their task id and latest message (up to 10).
+- **任务编队** — missions with status, run counts and the latest agent (up to 5).
+
+It is entirely read-only: one `alma.thread.activity` request fans out to Alma's
+`GET /api/threads/:id/run-status` and `diff-stats` (both required) plus `file-writes`,
+`subagents/live` and `agent-crew` (best-effort — a failure there only empties that section). File
+content, edit strings and tool-call ids are never mapped into the reply. The panel polls every four
+seconds, and only while the thread is working, the popover is open, or the first read for the thread
+has not landed yet; an idle thread with a closed popover makes no requests. A failed read leaves the
+chip visible with the error and a **重试** button.
 
 ### Usage statistics
 
@@ -1348,6 +1370,32 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.45.0 — run supervision
+
+- A read-only **运行** chip now sits next to the context meter. It appears only when the selected
+  thread has something to watch, reads **运行中 · 改动 N** while work is in progress and
+  **运行 · 改动 N** once it is idle, and opens a popover with 状态, 文件改动, 最近写入,
+  正在运行的子代理 and 任务编队 (see [Run supervision](#run-supervision)).
+- One new worker request, `alma.thread.activity`, fans out to Alma's
+  `GET /api/threads/:id/run-status` and `/diff-stats` (both required — a failure fails the read
+  so a misleading picture is never drawn) plus `/file-writes`, `/subagents/live` and
+  `/agent-crew` (best-effort: an older Alma without one only empties that section). Every call
+  is a GET; the feature has no write path at all.
+- The reply is bounded in the worker: files newest first up to 20 (Alma returns them
+  oldest-first), subagents up to 10, missions up to 5 newest, paths at 400 characters and
+  previews/titles/counts capped. File bodies, edit strings, tool-call ids and message ids are
+  never mapped into the reply; the panel draws every value with `textContent`.
+- Polling is deliberately narrow: every four seconds, and only while the thread is working, the
+  popover is open, or the first read for the thread has not landed. The transcript sync also
+  reconciles once when it sees the thread go idle, so a stale **运行中** chip does not linger.
+  An idle thread with a closed popover makes no activity requests.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **174 tests**, `orca plugin
+  check plugin` valid for 0.45.0, `tsc` clean, the startup harness **34 checks** (including the
+  new chip and popover), and the live browser harness **30 checks** against the local Alma
+  (including one real read of a no-tool thread: the chip clears and the request returns zero
+  files/subagents). A first live run found the chip lingering for up to one poll beat after the
+  run ended; the transcript-sync reconcile was added and the run was repeated.
 
 ### 0.44.0 — approvals you can explain, rules you can clear, failures you can see
 
@@ -2907,7 +2955,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0` and `v0.43.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0` and `v0.44.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

@@ -4,7 +4,8 @@
 //
 // Steps: online → disposable project through the dialog (folder under /tmp) → pick a model → send a
 // prompt that needs no tools or files, wait for the reply, compare the model Alma reports with the one
-// requested (a fallback is reported) → follow-up in the same thread → first send of a new thread made
+// requested (a fallback is reported) → follow-up in the same thread → the thread's run supervision,
+// read-only and empty for a no-tool thread → first send of a new thread made
 // to fail (draft and thread kept), retry into that thread → an older page through the `before` cursor
 // → the recycle bin opened read-only and compared with Alma → Alma's address taken away and restored → stop a running generation (its reply must already be
 // drawn from streamed deltas before it ends) → the task-graph tab on a disposable plan, with every
@@ -312,6 +313,21 @@ try {
     assert(report.replies.second.includes('ORCA-SMOKE-OK-2'), `reply was ${JSON.stringify(report.replies.second)}`)
     await shot('03-follow-up')
     return record
+  })
+
+  await step('run supervision reads the thread activity read-only', async () => {
+    const activity = await page.evaluate(id => window.orca.plugin.request('alma.thread.activity', { threadId: id }), mainId)
+    assert(activity?.threadId === mainId, `activity thread ${activity?.threadId}`)
+    assert(activity.busy === false, `activity still busy: ${activity.busy}`)
+    assert(activity.diff && Number.isFinite(activity.diff.filesChanged), 'the diff summary is missing')
+    assert(Array.isArray(activity.files) && Array.isArray(activity.subagents) && Array.isArray(activity.missions), 'activity lists missing')
+    assert(activity.files.length === 0 && activity.subagents.length === 0, `a no-tool thread reported files/subagents ${activity.files.length}/${activity.subagents.length}`)
+    // Nothing to supervise on a clean thread: the chip clears on the next reconcile or poll, so wait
+    // for it rather than racing the four-second beat.
+    const chipCleared = await page.waitForFunction(() => document.querySelector('#activity-usage')?.hidden === true,
+      null, { timeout: 10000 }).then(() => true, () => false)
+    assert(chipCleared, 'the activity chip appeared with nothing to supervise')
+    return { state: activity.state, files: activity.files.length, missions: activity.missions.length }
   })
 
   await step('narrow sidebar (400px): composer, model label and picker stay usable', async () => {

@@ -381,6 +381,25 @@ const shim = (mode, config = {}) => `(() => {
         if (name === 'alma.thread.context') return { usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
         if (name === 'alma.thread.compact') return { success: true, compactedCount: 6, savedTokens: 3000, code: null, error: null }
         ` : ''}
+        ${mode === 'activity' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: true, state: 'running' }
+        if (name === 'alma.history') return {
+          thread: { id: 't-act', title: 'Activity thread', workspaceId: 'w1', busy: true, updatedAt: 3, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null },
+          before: null,
+          messages: [{ id: 't-act--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'hello' }] }]
+        }
+        if (name === 'alma.thread.activity') return {
+          threadId: input?.threadId, busy: true, state: 'running', generating: false,
+          backgroundShells: 2, backgroundTasks: 0, queuedSteers: 0, pendingResumes: 0,
+          goalRunning: false, endedAt: null,
+          diff: { additions: 5, deletions: 2, filesChanged: 3 },
+          files: [{ type: 'write', filePath: '/tmp/smoke/a.txt', bytes: 42, at: 1700000000000 }],
+          subagents: [{ taskId: 'task-1', lastSeq: 3, preview: '整理发布清单' }],
+          missions: [{ id: 'm1', title: '发布准备', status: 'running', totalRuns: 4, completedRuns: 2, failedRuns: 0, activeRuns: 1, latestAgent: 'claude', latestStatus: 'running', updatedAt: 1700000000000 }],
+          truncated: { files: false, subagents: false, missions: false }
+        }
+        ` : ''}
         ${mode === 'usage' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.usage') {
@@ -972,7 +991,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -2539,6 +2558,65 @@ async function checkContext() {
     await page.click('#thread-actions')
     if (await page.locator('#compact-menu').count() !== 1) return fail('the thread menu has no compaction entry')
     console.log(`ok    ${label}: usage, panel numbers and one compaction reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// Supervision: the read-only chip next to the context meter. Opening it asks only for the one
+// activity request, each section draws what the worker returned, and a second click closes it.
+async function checkActivity() {
+  const label = 'activity chip'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=activity`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't-act', title: 'Activity thread', workspaceId: 'w1', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.locator('.nav-item', { hasText: 'Activity thread' }).click()
+    const chip = await page.waitForFunction(() => {
+      const button = document.querySelector('#activity-usage')
+      return button && !button.hidden && (button.textContent || '').includes('运行中')
+        && (button.textContent || '').includes('改动 3')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!chip) return fail('the activity chip did not draw its running label and diff count')
+    const before = await page.evaluate(() => (window.__smoke.requests() || []).length)
+    await page.click('#activity-usage')
+    const panel = await page.waitForFunction(() => {
+      const node = document.querySelector('#activity-panel')
+      const text = node?.textContent || ''
+      return node && !node.hidden && text.includes('running') && text.includes('后台命令 2')
+        && text.includes('+5 −2，3 个文件') && text.includes('/tmp/smoke/a.txt')
+        && text.includes('task-1') && text.includes('整理发布清单') && text.includes('发布准备')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!panel) return fail('the activity panel did not show every section')
+    // Opening the popover asks for the activity read and nothing else. The transcript's own 5-second
+    // poll may land in the same window; history and status are its pair, not the popover's.
+    const made = await page.evaluate(count => (window.__smoke.requests() || []).slice(count), before)
+    const opened = made.filter(([name]) => !['alma.thread.activity', 'alma.history', 'alma.status'].includes(name))
+    if (opened.length) return fail(`opening the popover made other requests: ${JSON.stringify(opened)}`)
+    if (!made.some(([name]) => name === 'alma.thread.activity')) return fail('opening the popover made no activity read')
+    const activity = (await asked('alma.thread.activity')).at(-1)?.[1]
+    if (activity?.threadId !== 't-act') return fail(`alma.thread.activity asked for ${JSON.stringify(activity)}`)
+    // A second click closes it again.
+    await page.click('#activity-usage')
+    const closed = await page.waitForFunction(() => {
+      const node = document.querySelector('#activity-panel')
+      return node && node.hidden && document.querySelector('#activity-usage').getAttribute('aria-expanded') === 'false'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!closed) return fail('the second click did not close the activity popover')
+    console.log(`ok    ${label}: one read draws every section and the second click closes it`)
   } finally {
     if (errors.length) {
       failed = true
@@ -4182,6 +4260,7 @@ try {
   await checkPlan()
   await checkSkills()
   await checkContext()
+  await checkActivity()
   await checkUsage()
   await checkPrompts()
   await checkOrchestration()

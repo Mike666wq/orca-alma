@@ -110,6 +110,11 @@ const state = {
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
+  // Read-only supervision of what Alma is doing in the selected thread. `activityKey` is the thread
+  // the last read belongs to; `activityBusy` is the in-flight guard; `activitySeen` records whether a
+  // read has ever succeeded for this thread (the poll runs until it does).
+  activity: null, activityKey: '', activityOpen: false, activityError: '', activityLoading: false,
+  activityBusy: false, activitySeen: false, activityAgain: false,
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -5695,6 +5700,148 @@ async function compactThread() {
   }
 }
 
+// Supervision: what Alma is doing inside the selected thread right now. Read-only — the worker maps
+// run status, diff stats, recent file writes, live subagents and missions into one bounded shape.
+const activityLimits = { files: 20, subagents: 10, missions: 5 }
+const activityRunning = activity => !!activity && Boolean(
+  activity.busy || activity.generating || activity.backgroundShells || activity.backgroundTasks
+  || activity.queuedSteers || activity.pendingResumes || activity.goalRunning
+)
+// The chip only appears when there is something to supervise: work in progress, a diff, or a list.
+const activityVisible = activity => !!activity && (activityRunning(activity)
+  || activity.diff?.filesChanged > 0
+  || activity.files?.length > 0 || activity.subagents?.length > 0 || activity.missions?.length > 0)
+
+function toggleActivityPanel(open = $('activity-panel').hidden) {
+  state.activityOpen = Boolean(open)
+  if (state.activityOpen) renderActivityPanel()
+  $('activity-panel').hidden = !state.activityOpen
+  $('activity-usage').setAttribute('aria-expanded', String(state.activityOpen))
+  if (state.activityOpen) void refreshActivity()
+}
+
+function renderActivity() {
+  const activity = state.activity
+  const button = $('activity-usage')
+  const visible = activityVisible(activity) || Boolean(state.activityError)
+  button.hidden = !visible
+  if (!visible) {
+    toggleActivityPanel(false)
+    return
+  }
+  const running = activityRunning(activity)
+  const changed = activity?.diff?.filesChanged || 0
+  $('activity-label').textContent = `${running ? '运行中' : '运行'}${changed > 0 ? ` · 改动 ${changed}` : ''}`
+  button.dataset.level = running ? 'busy' : ''
+  if (state.activityOpen) renderActivityPanel()
+}
+
+const activityRow = (...children) => {
+  const row = make('div', '', 'activity-row')
+  row.append(...children)
+  return row
+}
+
+function renderActivityPanel() {
+  const panel = $('activity-panel')
+  if (state.activityError) {
+    panel.replaceChildren(
+      make('div', `运行状态读取失败：${state.activityError}`, 'activity-error'),
+      button('重试', 'activity-retry', () => void refreshActivity())
+    )
+    return
+  }
+  const activity = state.activity
+  if (!activity) {
+    panel.replaceChildren(make('div', state.activityLoading ? '读取中…' : '暂无运行信息', 'activity-empty'))
+    return
+  }
+  const nodes = []
+  const section = (heading, truncatedKey, rows) => {
+    if (!rows.length) return
+    const label = truncatedKey && activity.truncated?.[truncatedKey]
+      ? `${heading}（仅显示最近 ${activityLimits[truncatedKey]} 条）`
+      : heading
+    const wrap = make('div', '', 'activity-section')
+    wrap.append(make('div', label, 'activity-heading'), ...rows)
+    nodes.push(wrap)
+  }
+  const status = []
+  if (activity.state) status.push(activityRow(make('span', '状态 '), activity.state))
+  for (const [label, count] of [
+    ['后台命令', activity.backgroundShells], ['后台任务', activity.backgroundTasks],
+    ['排队消息', activity.queuedSteers], ['待恢复', activity.pendingResumes]
+  ]) if (count > 0) status.push(activityRow(make('span', `${label} `), String(count)))
+  if (activity.goalRunning) status.push(activityRow(make('span', '目标循环 '), '运行中'))
+  if (activity.endedAt) status.push(activityRow(make('span', '结束于 '), activity.endedAt))
+  section('状态', null, status)
+  if (activity.diff.filesChanged > 0) {
+    section('文件改动', null, [activityRow(`+${activity.diff.additions} −${activity.diff.deletions}，${activity.diff.filesChanged} 个文件`)])
+  }
+  section('最近写入', 'files', activity.files.map(file => {
+    const row = activityRow(make('span', file.type === 'edit' ? '编辑 ' : '写入 '), file.filePath)
+    if (file.bytes !== null) row.append(make('small', ` ${file.bytes} B`))
+    return row
+  }))
+  section('正在运行的子代理', 'subagents', activity.subagents.map(item => activityRow(make('span', `${item.taskId} `), item.preview)))
+  section('任务编队', 'missions', activity.missions.map(mission => activityRow(
+    `${mission.title} · ${mission.status} · 运行 ${mission.totalRuns}（完成 ${mission.completedRuns} / 失败 ${mission.failedRuns} / 活跃 ${mission.activeRuns}）`
+    + (mission.latestAgent ? ` · ${mission.latestAgent}` : '')
+  )))
+  panel.replaceChildren(...(nodes.length ? nodes : [make('div', '暂无运行信息', 'activity-empty')]))
+}
+
+async function refreshActivity() {
+  const thread = selectedThread()
+  if (!thread?.id) {
+    state.activity = null
+    state.activityKey = ''
+    state.activitySeen = false
+    state.activityError = ''
+    state.activityOpen = false
+    renderActivity()
+    return
+  }
+  const key = thread.id
+  // A different thread's data never carries over: the chip starts from nothing on a switch.
+  if (state.activityKey !== key) {
+    state.activity = null
+    state.activityKey = key
+    state.activitySeen = false
+    state.activityError = ''
+    state.activityOpen = false
+    $('activity-panel').hidden = true
+    $('activity-usage').setAttribute('aria-expanded', 'false')
+  }
+  if (state.activityBusy) {
+    // A read for another thread is in flight: ask for this one as soon as it lands.
+    state.activityAgain = true
+    return
+  }
+  state.activityBusy = true
+  state.activityLoading = true
+  renderActivity()
+  try {
+    const activity = await call('alma.thread.activity', { threadId: key })
+    if (state.activityKey !== key || state.selected !== key) return
+    state.activity = activity
+    state.activitySeen = true
+    state.activityError = ''
+  } catch (error) {
+    if (state.activityKey !== key || state.selected !== key) return
+    state.activityError = errorText(error)
+  } finally {
+    state.activityBusy = false
+    state.activityLoading = false
+    if (state.activityKey === key && state.selected === key) renderActivity()
+    // The thread moved while the read was out: read the new one now rather than at the next beat.
+    if (state.activityAgain) {
+      state.activityAgain = false
+      if (state.selected && state.activityKey !== key) void refreshActivity()
+    }
+  }
+}
+
 // Approvals: Alma's own tool-approval channel, drawn above the composer. A request may belong to a
 // thread this frame is not showing; it is still listed, with a way to switch to it.
 function applyApprovalList(list) {
@@ -6371,9 +6518,19 @@ function switchContext(project, id = '', thread = null, listed = false) {
   state.contextKey = ''
   state.compacting = false
   state.contextOpen = false
+  state.activity = null
+  state.activityKey = ''
+  state.activitySeen = false
+  state.activityError = ''
+  state.activityOpen = false
+  state.activityLoading = false
+  $('activity-panel').hidden = true
+  $('activity-usage').setAttribute('aria-expanded', 'false')
   queueSave()
   showContext()
   renderContext()
+  renderActivity()
+  void refreshActivity()
   if (id) void syncThread()
 }
 
@@ -6550,6 +6707,12 @@ function syncThread() {
     renderMessages(first ? 'bottom' : 'auto')
     renderComposer()
     void refreshContext()
+    // The first read after a switch (or a restored selection) seeds the chip; later polls of the
+    // transcript do not, so an idle thread with a closed popover is never polled.
+    if (first) void refreshActivity()
+    // The run may have ended since the last activity read; reconcile once when the transcript says the
+    // thread is idle, so a "运行中" chip does not linger until the four-second poll.
+    else if (state.activity && activityRunning(state.activity) && !busy()) void refreshActivity()
   })().finally(() => {
     if (version !== state.selectionVersion) return
     state.load = null
@@ -6631,6 +6794,7 @@ async function sendMessage() {
       renderHeader()
       jumpLatest()
       void syncThread()
+      void refreshActivity()
       draft.focus()
     }
   } catch (error) {
@@ -6757,6 +6921,7 @@ $('project-info').onclick = () => openProjectDialog('card')
 $('open-project').onclick = () => openProjectDialog('card')
 $('open-skills').onclick = openSkillsDialog
 $('context-usage').onclick = () => toggleContextPanel()
+$('activity-usage').onclick = () => toggleActivityPanel()
 $('compact-thread').onclick = () => void compactThread()
 $('compact-menu').onclick = () => void compactThread()
 $('close-skills').onclick = closeSkillsDialog
@@ -7063,6 +7228,7 @@ $('stop').onclick = async () => {
   try {
     await call('alma.stop', { threadId: id })
     if (state.selected === id) void syncThread()
+    if (state.selected === id) void refreshActivity()
   } catch (error) {
     if (state.selected === id) showFeedback(errorText(error), true)
   }
@@ -7080,11 +7246,13 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.composer-left')) toggleAttach(false)
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
+  if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
+  else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }
   else if (workspace.classList.contains('nav-open')) setExplorer(false)
@@ -7190,6 +7358,16 @@ host.plugin.on('alma.question.resolved', decision => {
 host.plugin.on('alma.question.list', list => applyQuestionList(list))
 host.storage.onDidChange?.(({ key }) => { if (key.startsWith(draftPrefix)) void host.storage.get(key).then(value => followDraft(key, value)).catch(() => {}) })
 const poll = setInterval(() => { if (!document.hidden && state.selected) void syncThread() }, 5000)
+// Supervision polls on its own beat: only while the thread is working, the popover is open, or no
+// read has succeeded yet (so a chip that would appear late is not missed).
+const activityPoll = setInterval(() => {
+  if (document.hidden || !state.selected) return
+  if (state.activityOpen || !state.activitySeen || activityRunning(state.activity)) void refreshActivity()
+}, 4000)
 // Closing writes only what this frame changed and has not written yet; never another frame's drafts.
-window.addEventListener('pagehide', () => { clearInterval(poll); if (state.initialized) void flush() })
+window.addEventListener('pagehide', () => {
+  clearInterval(poll)
+  clearInterval(activityPoll)
+  if (state.initialized) void flush()
+})
 void initialize().catch(error => { setOnline(false); showFeedback(errorText(error), true) })

@@ -15,6 +15,7 @@ import type {
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
+  AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadMission, AlmaThreadSubagent,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -459,6 +460,153 @@ async function getModels(base: string): Promise<AlmaModel[]> {
 async function getStatus(base: string, id: string): Promise<AlmaRun> {
   const run = await api<AlmaRun>(base, threadPath(id) + '/run-status')
   return { busy: !!run.busy, state: String(run.state || ''), ...(run.error && { error: String(run.error) }), ...(run.endedAt && { endedAt: run.endedAt }) }
+}
+
+// What Alma is doing inside one thread, as a bounded read-only snapshot. Run status and diff are the
+// spine: without either the panel would draw a misleading picture, so they fail the whole request.
+// File writes, live subagents and missions are extras an older Alma may not have, so each degrades to
+// an empty list. Nothing written by a tool is echoed back: file bodies and edit strings are dropped.
+const activityLimits = { files: 20, subagents: 10, missions: 5 }
+const activityPathMax = 400
+const activityPreviewMax = 200
+const activityTitleMax = 120
+const activityStatusMax = 40
+const activityAgentMax = 80
+
+function activityText(value: unknown, max: number): string {
+  // Control characters are flattened to spaces so a preview stays one line in the popover.
+  return text(value).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max)
+}
+
+function activityCount(value: unknown): number {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? Math.trunc(number) : 0
+}
+
+// A byte count is reported when Alma gave a real one; zero bytes is still a real count, not a gap.
+function activityBytes(value: unknown): number | null {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? Math.trunc(number) : null
+}
+
+function activityFile(row: any): AlmaThreadActivityFile | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const filePath = activityText(row.filePath, activityPathMax)
+  if (!filePath) return null
+  return {
+    type: row.type === 'edit' ? 'edit' : 'write',
+    filePath,
+    bytes: activityBytes(row.bytesWritten),
+    at: stamp(row.timestamp)
+  }
+}
+
+function activitySubagent(row: any): AlmaThreadSubagent | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const taskId = activityText(row.context?.taskId, 80)
+  if (!taskId) return null
+  const parts = Array.isArray(row.message?.parts) ? row.message.parts : []
+  const preview = activityText(parts
+    .filter((part: any) => part?.type === 'text')
+    .map((part: any) => text(part.text))
+    .join(' '), activityPreviewMax)
+  const lastSeq = Number(row.lastSeq)
+  return { taskId, lastSeq: Number.isFinite(lastSeq) ? lastSeq : null, preview }
+}
+
+function activityMission(row: any): AlmaThreadMission | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const id = activityText(row.id, 80)
+  if (!id) return null
+  const runs = Array.isArray(row.runs) ? row.runs.filter((run: any) => run && typeof run === 'object') : []
+  // The last run by its own timestamp, falling back to the array order Alma returned.
+  const last = runs.reduce((latest: any, run: any) => {
+    if (!latest) return run
+    const a = stamp(run.updatedAt)
+    const b = stamp(latest.updatedAt)
+    if (a === null) return latest
+    return b === null || a >= b ? run : latest
+  }, null)
+  const summary = row.summary && typeof row.summary === 'object' ? row.summary : {}
+  return {
+    id,
+    title: activityText(row.title, activityTitleMax),
+    status: activityText(row.status, activityStatusMax),
+    totalRuns: activityCount(summary.totalRuns),
+    completedRuns: activityCount(summary.completedRuns),
+    failedRuns: activityCount(summary.failedRuns),
+    activeRuns: activityCount(summary.activeRuns),
+    latestAgent: activityText(last?.agentName, activityAgentMax),
+    latestStatus: activityText(last?.status, activityStatusMax),
+    updatedAt: stamp(row.updatedAt)
+  }
+}
+
+async function getThreadActivity(base: string, id: string): Promise<AlmaThreadActivity> {
+  const path = threadPath(id)
+  const [runStatus, diffStats] = await Promise.all([
+    api<any>(base, path + '/run-status').catch((error: unknown) => {
+      throw missing(error) ? new Error('会话不存在或已被删除') : error
+    }),
+    api<any>(base, path + '/diff-stats').catch((error: unknown) => {
+      throw missing(error) ? new Error('会话不存在或已被删除') : error
+    })
+  ])
+  const [fileWrites, subagents, crew] = await Promise.all([
+    api<any>(base, path + '/file-writes').catch(() => null),
+    api<any>(base, path + '/subagents/live').catch(() => null),
+    api<any>(base, path + '/agent-crew').catch(() => null)
+  ])
+  const activity = runStatus?.activity && typeof runStatus.activity === 'object' ? runStatus.activity : {}
+
+  // Newest first by timestamp; rows without one keep Alma's order after the stamped ones.
+  const rawFiles: any[] = Array.isArray(fileWrites?.fileWrites) ? fileWrites.fileWrites : []
+  type FileEntry = { file: AlmaThreadActivityFile; index: number }
+  const files = rawFiles
+    .map((row: any, index: number): { file: AlmaThreadActivityFile | null; index: number } => ({ file: activityFile(row), index }))
+    .filter((entry: { file: AlmaThreadActivityFile | null; index: number }): entry is FileEntry => entry.file !== null)
+    .sort((a: FileEntry, b: FileEntry) => (b.file.at ?? -Infinity) - (a.file.at ?? -Infinity) || a.index - b.index)
+    .map((entry: FileEntry) => entry.file)
+
+  const rawSubagents: any[] = Array.isArray(subagents) ? subagents : []
+  const mappedSubagents = rawSubagents
+    .map((row: any) => activitySubagent(row))
+    .filter((row: AlmaThreadSubagent | null): row is AlmaThreadSubagent => row !== null)
+
+  const rawMissions: any[] = Array.isArray(crew?.missions) ? crew.missions : []
+  type MissionEntry = { mission: AlmaThreadMission; index: number }
+  const missions = rawMissions
+    .map((row: any, index: number): { mission: AlmaThreadMission | null; index: number } => ({ mission: activityMission(row), index }))
+    .filter((entry: { mission: AlmaThreadMission | null; index: number }): entry is MissionEntry => entry.mission !== null)
+    .sort((a: MissionEntry, b: MissionEntry) => (b.mission.updatedAt ?? -Infinity) - (a.mission.updatedAt ?? -Infinity) || a.index - b.index)
+    .map((entry: MissionEntry) => entry.mission)
+
+  const endedAt = activityText(runStatus?.endedAt, 40)
+  return {
+    threadId: id,
+    busy: !!runStatus?.busy,
+    state: activityText(runStatus?.state, activityStatusMax),
+    generating: !!activity.generating,
+    backgroundShells: activityCount(activity.backgroundShells),
+    backgroundTasks: activityCount(activity.backgroundTasks),
+    queuedSteers: activityCount(activity.queuedSteers),
+    pendingResumes: activityCount(activity.pendingResumes),
+    goalRunning: !!activity.goalRunning,
+    endedAt: endedAt || null,
+    diff: {
+      additions: activityCount(diffStats?.additions),
+      deletions: activityCount(diffStats?.deletions),
+      filesChanged: activityCount(diffStats?.filesChanged)
+    },
+    files: files.slice(0, activityLimits.files),
+    subagents: mappedSubagents.slice(0, activityLimits.subagents),
+    missions: missions.slice(0, activityLimits.missions),
+    truncated: {
+      files: files.length > activityLimits.files,
+      subagents: mappedSubagents.length > activityLimits.subagents,
+      missions: missions.length > activityLimits.missions
+    }
+  }
 }
 
 // Only `alma://kind/id` links are kept: a resume entry is something Alma's window can navigate to, and
@@ -4069,6 +4217,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       contextWindow: Math.trunc(number(usage?.contextWindow)),
       outputReserve: Math.trunc(number(usage?.outputReserve))
     } satisfies AlmaContextUsage
+  })
+  // Read-only supervision: the run state, diff, file writes, live subagents and missions of one
+  // thread, each bounded. Nothing here writes to Alma; every call is a GET.
+  orca.panels.handle('alma.thread.activity', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return getThreadActivity(base, id)
   })
   // Compaction summarises with a model, so it takes far longer than a read; the frame allows 120 s and
   // this stops just short of it, so its own error reaches the panel instead of a bare bridge timeout.
