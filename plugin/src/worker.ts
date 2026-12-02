@@ -4,7 +4,7 @@ import { homedir, platform } from 'node:os'
 import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
+  AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaAgentTask, AlmaAgentTaskDetail, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules, AlmaApprovalScope,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
@@ -1136,9 +1136,33 @@ async function readRawProjectConfig(base: string, id: string): Promise<Record<st
 }
 
 // Alma's agent runtime as its own Agents view reads it: the coding CLIs discovered on this machine,
-// the managed profiles kept in settings (`agents.profiles`), and the task counters. `recent` entries
-// are not part of the reply: the panel shows profiles, not a task log.
-function mapAgents(discovered: any, profiles: unknown, stats: any): AlmaAgents {
+// the managed profiles kept in settings (`agents.profiles`), the tasks running right now, and the task
+// counters. `recent` entries are not part of the reply: the panel shows profiles, not a task log.
+const agentTaskMax = 20
+
+// One row of Alma's `running` array. It is the only place the panel learns a task id, so a row without
+// one cannot be opened and is dropped.
+function mapAgentTask(row: any): AlmaAgentTask | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const id = typeof row.id === 'string' ? row.id.trim() : ''
+  if (!id) return null
+  return {
+    id,
+    description: activityText(row.description, 200),
+    status: activityText(row.status, activityStatusMax),
+    model: activityText(row.model, 120),
+    type: activityText(row.type, activityStatusMax),
+    runMinutes: activityCount(row.runMinutes)
+  }
+}
+
+function mapAgentTasks(rows: unknown): AlmaAgentTask[] {
+  return Array.isArray(rows)
+    ? rows.map(mapAgentTask).filter((task): task is AlmaAgentTask => task !== null).slice(0, agentTaskMax)
+    : []
+}
+
+function mapAgents(discovered: any, profiles: unknown, stats: any, running: unknown): AlmaAgents {
   const clis: AlmaAgentCli[] = Array.isArray(discovered)
     ? discovered.flatMap((item: any) => typeof item?.name === 'string' && item.name.trim()
       ? [{
@@ -1166,13 +1190,76 @@ function mapAgents(discovered: any, profiles: unknown, stats: any): AlmaAgents {
       : [])
     : []
   const count = (value: unknown) => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0
+  const runningTasks = mapAgentTasks(running)
   return {
     clis,
     profiles: list,
-    running: count(stats?.totalRunning),
+    running: runningTasks.length,
+    runningTasks,
     completed: count(stats?.totalCompleted),
     failed: count(stats?.totalFailed)
   }
+}
+
+// One subagent task as Alma's own task screen reads it. The prompt keeps its newlines so the dialog
+// can draw it whole; the result is a one-line answer. Alma already cut the prompt and each message,
+// so these bounds only guard against a smaller or larger Alma.
+const agentTaskMessageMax = 60
+
+function mapAgentTaskInfo(value: any): AlmaAgentTaskDetail['task'] | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const id = activityText(value.id, 80)
+  if (!id) return null
+  return {
+    id,
+    description: activityText(value.description, 200),
+    prompt: activityBody(value.prompt, activityBodyMax),
+    type: activityText(value.type, 80),
+    model: activityText(value.model, 80),
+    status: activityText(value.status, 80),
+    result: activityText(value.result, activityBodyMax),
+    createdAt: stamp(value.createdAt),
+    updatedAt: stamp(value.updatedAt)
+  }
+}
+
+function mapAgentTaskMessage(row: any): AlmaAgentTaskDetail['messages'][number] | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  return {
+    role: activityText(row.role, 20),
+    content: activityBody(row.content, 2000),
+    at: stamp(row.createdAt)
+  }
+}
+
+async function getAgentTask(base: string, taskId: string): Promise<AlmaAgentTaskDetail> {
+  const reply = await api<any>(base, `/api/agents/tasks/${encodeURIComponent(taskId)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('任务不存在或已被删除') : error
+  })
+  const task = mapAgentTaskInfo(reply?.task)
+  if (!task) throw new Error('Alma 返回的任务无法读取')
+  const raw = Array.isArray(reply?.messages) ? reply.messages : []
+  const messages = raw.map(mapAgentTaskMessage).filter((message: any): message is AlmaAgentTaskDetail['messages'][number] => message !== null)
+  return {
+    task,
+    // The last 60 in Alma's order: the newest messages are what a person resumes from.
+    messages: messages.slice(-agentTaskMessageMax),
+    truncated: raw.length > agentTaskMessageMax
+  }
+}
+
+// Resuming starts a new run of the same subagent in its parent thread. Alma refuses it with 409 and
+// its own English reason when the task or its parent is busy; that reason is shown as Alma gave it,
+// never retried automatically.
+async function resumeAgentTask(base: string, taskId: string): Promise<{ task: AlmaAgentTaskDetail['task'] }> {
+  const reply = await api<any>(base, `/api/agents/tasks/${encodeURIComponent(taskId)}/resume`, 'POST').catch((error: unknown) => {
+    if (missing(error)) throw new Error('任务不存在或已被删除')
+    if (conflict(error)) throw new Error(`Alma 无法继续任务：${error instanceof AlmaError ? error.message : text(error)}`)
+    throw error
+  })
+  const task = mapAgentTaskInfo(reply?.task)
+  if (!task) throw new Error('Alma 返回的任务无法读取')
+  return { task }
 }
 
 // One row of Alma's skill library. `content`/`fullContent` are dropped by the list endpoint; the
@@ -4188,10 +4275,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.agents', async () => {
     const base = await baseUrl(orca)
     const [agents, settings] = await Promise.all([
-      api<{ discovered?: unknown; stats?: unknown }>(base, '/api/agents'),
+      api<{ discovered?: unknown; stats?: unknown; running?: unknown }>(base, '/api/agents'),
       api<{ agents?: { profiles?: unknown } }>(base, '/api/settings').catch(() => null)
     ])
-    return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats)
+    return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats, agents?.running)
+  })
+  orca.panels.handle('alma.agents.task', async ({ taskId }) => {
+    const base = await baseUrl(orca)
+    return getAgentTask(base, required(taskId, '任务 ID '))
+  })
+  orca.panels.handle('alma.agents.resume', async ({ taskId }) => {
+    const base = await baseUrl(orca)
+    return resumeAgentTask(base, required(taskId, '任务 ID '))
   })
   // Alma's skill library: the list plus the folder where personal skills go.
   orca.panels.handle('alma.skills', async ({ workspacePath }) => {

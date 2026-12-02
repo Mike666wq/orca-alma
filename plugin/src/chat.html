@@ -197,6 +197,7 @@
         <div id="agent-stats" class="agent-stats"></div>
         <div class="project-field"><span>已发现的编码 CLI</span><div id="agent-clis" class="agent-list"></div></div>
         <div class="project-field"><span>Alma 管理的 Agent<span class="project-hint">在 Alma 的设置里创建与管理</span></span><div id="agent-profiles" class="agent-list"></div></div>
+        <div class="project-field"><span>正在运行的子代理</span><div id="agent-running" class="agent-list"></div></div>
       </section>
       <section id="panel-plan" class="project-panel" role="tabpanel" aria-labelledby="tab-plan" hidden>
         <div id="plan-tools" class="plan-tools">
@@ -573,6 +574,26 @@
     </div>
     <div id="herdr-close-error" class="dialog-error" role="alert" hidden></div>
     <p class="project-hint">关闭会结束这个会话里正在做的事；如果这个工作区是 Alma 为它打开的且没有别的会话，工作区也会一起关闭。</p>
+  </dialog>
+  <dialog id="agent-task-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>子代理任务</h2>
+        <span id="agent-task-title" class="project-path"></span>
+      </div>
+      <button type="button" id="agent-task-refresh" class="icon" aria-label="刷新任务" title="刷新任务">↻</button>
+      <button type="button" id="agent-task-close" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="agent-task-error" class="dialog-error" role="alert" hidden></div>
+    <div id="agent-task-meta" class="agent-task-meta"></div>
+    <pre id="agent-task-prompt" class="agent-task-text"></pre>
+    <div id="agent-task-result-label" class="agent-task-label" hidden>结果</div>
+    <pre id="agent-task-result" class="agent-task-text" hidden></pre>
+    <div id="agent-task-messages" class="agent-task-messages"></div>
+    <div class="agent-task-actions">
+      <span id="agent-task-hint" class="project-hint"></span>
+      <button type="button" id="agent-task-resume">继续任务</button>
+    </div>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

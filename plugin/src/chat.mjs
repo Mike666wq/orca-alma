@@ -16,6 +16,7 @@ const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
+const agentTaskDialog = $('agent-task-dialog')
 const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
@@ -73,6 +74,10 @@ const state = {
   loopsDialog: { loops: [], loading: false, error: '', notice: '', busyId: '', stopId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
   herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
+  // One Alma subagent task: its detail, the resume that waits for a second click (`confirm`), the
+  // in-flight flag, and the notice a successful resume leaves in the hint. `opener` is the button
+  // that opened the dialog so closing returns focus to it when it is still on screen.
+  agentTask: { id: '', detail: null, loading: false, error: '', confirm: false, busy: false, notice: '', opener: null },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -558,16 +563,19 @@ function renderProjectAgents() {
   const stats = $('agent-stats')
   const clis = $('agent-clis')
   const profiles = $('agent-profiles')
+  const running = $('agent-running')
   if (state.projectDialog.agentsError) {
     stats.replaceChildren()
     clis.replaceChildren(make('div', state.projectDialog.agentsError, 'nav-empty project-error'))
     profiles.replaceChildren()
+    running.replaceChildren()
     return
   }
   if (!data) {
     stats.replaceChildren(make('span', '正在读取 Alma 的 agent…', 'project-loading'))
     clis.replaceChildren()
     profiles.replaceChildren()
+    running.replaceChildren()
     return
   }
   const tile = (label, value) => {
@@ -598,6 +606,16 @@ function renderProjectAgents() {
     return row
   })
   profiles.replaceChildren(...(profileRows.length ? profileRows : [make('div', 'Alma 里还没有自定义 agent，可在 Alma 设置中创建。', 'nav-empty')]))
+  const runningRows = (data.runningTasks || []).map(task => {
+    const row = make('div', '', 'agent-row')
+    row.append(make('span', '▶', 'agent-icon'))
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', task.description || task.id, 'agent-name'))
+    body.append(make('span', [task.model, `已运行 ${task.runMinutes} 分钟`].filter(Boolean).join(' · '), 'agent-meta'))
+    row.append(body, make('span', task.status, 'agent-badge'), button('查看', '', event => openAgentTask(task.id, event.currentTarget)))
+    return row
+  })
+  running.replaceChildren(...(runningRows.length ? runningRows : [make('div', '没有正在运行的子代理', 'nav-empty')]))
 }
 
 function fillProjectDialog() {
@@ -5085,6 +5103,154 @@ function closeHerdrScreen() {
   state.herdrScreen.text = ''
 }
 
+// One subagent task, drawn in its own dialog. A task in running/created/resumed cannot be resumed,
+// so that button disappears and the hint says 任务正在运行 instead.
+const agentTaskRunning = status => ['running', 'created', 'resumed'].includes(status)
+const agentTaskTime = time => typeof time === 'number' && Number.isFinite(time) ? new Date(time).toLocaleString() : ''
+const agentTaskLabel = status => status || '未知'
+
+function openAgentTask(id, opener) {
+  const task = state.agentTask
+  task.id = id
+  task.detail = null
+  task.loading = false
+  task.error = ''
+  task.confirm = false
+  task.busy = false
+  task.notice = ''
+  task.opener = opener && opener.isConnected ? opener : null
+  $('agent-task-title').textContent = id
+  renderAgentTask()
+  if (!agentTaskDialog.open) agentTaskDialog.showModal()
+  void loadAgentTask()
+}
+
+async function loadAgentTask() {
+  const task = state.agentTask
+  const id = task.id
+  if (!id) return
+  task.loading = true
+  task.error = ''
+  task.confirm = false
+  renderAgentTask()
+  try {
+    const detail = await call('alma.agents.task', { taskId: id })
+    if (task.id !== id) return
+    task.detail = detail
+  } catch (error) {
+    if (task.id === id) task.error = errorText(error)
+  } finally {
+    if (task.id === id) {
+      task.loading = false
+      renderAgentTask()
+    }
+  }
+}
+
+function refreshAgentTask() {
+  void loadAgentTask()
+}
+
+function focusAgentTaskOpener() {
+  const opener = state.agentTask.opener
+  state.agentTask.opener = null
+  if (opener && opener.isConnected) opener.focus()
+}
+
+function closeAgentTask() {
+  state.agentTask.confirm = false
+  agentTaskDialog.close()
+  focusAgentTaskOpener()
+}
+
+async function resumeAgentTask() {
+  const task = state.agentTask
+  const id = task.id
+  if (!id || task.busy || !task.detail) return
+  if (agentTaskRunning(task.detail.task.status)) return
+  task.busy = true
+  task.confirm = false
+  task.error = ''
+  task.notice = ''
+  renderAgentTask()
+  try {
+    await call('alma.agents.resume', { taskId: id })
+    if (task.id !== id) return
+    task.busy = false
+    task.notice = '已继续任务'
+    renderAgentTask()
+    // Re-read the detail so the status Alma just changed is what the dialog shows.
+    void loadAgentTask()
+  } catch (error) {
+    if (task.id !== id) return
+    task.busy = false
+    // Alma's 409 reason arrives as the request's own message and is shown as it came; nothing retries.
+    task.error = errorText(error)
+    renderAgentTask()
+  }
+}
+
+function renderAgentTask() {
+  const task = state.agentTask
+  $('agent-task-title').textContent = task.id
+  const error = $('agent-task-error')
+  if (task.error) {
+    error.replaceChildren(make('span', task.error), button('重试', '', () => void loadAgentTask()))
+    error.hidden = false
+  } else {
+    error.replaceChildren()
+    error.hidden = true
+  }
+  const hint = $('agent-task-hint')
+  const resume = $('agent-task-resume')
+  const meta = $('agent-task-meta')
+  const prompt = $('agent-task-prompt')
+  const result = $('agent-task-result')
+  const resultLabel = $('agent-task-result-label')
+  const messages = $('agent-task-messages')
+  const detail = task.detail
+  if (!detail) {
+    meta.replaceChildren(make('span', task.loading ? '读取中…' : '', 'project-hint'))
+    prompt.textContent = ''
+    result.textContent = ''
+    result.hidden = true
+    resultLabel.hidden = true
+    messages.replaceChildren()
+    resume.hidden = true
+    hint.textContent = task.loading ? '' : task.notice
+    return
+  }
+  const info = detail.task
+  const metaRows = [make('span', [info.type, info.model, agentTaskLabel(info.status)].filter(Boolean).join(' · '), 'agent-meta')]
+  const stamps = [info.createdAt ? `创建于 ${agentTaskTime(info.createdAt)}` : '', info.updatedAt ? `更新于 ${agentTaskTime(info.updatedAt)}` : ''].filter(Boolean)
+  if (stamps.length) metaRows.push(make('span', stamps.join(' · '), 'project-hint'))
+  meta.replaceChildren(...metaRows)
+  // The prompt is drawn whole; the result is a one-line answer shown only when Alma sent one.
+  prompt.textContent = info.prompt
+  result.textContent = info.result
+  result.hidden = !info.result
+  resultLabel.hidden = !info.result
+  const rows = []
+  if (detail.truncated) rows.push(make('div', '仅显示最近 60 条消息', 'project-hint'))
+  for (const message of detail.messages) {
+    const row = make('div', '', 'agent-task-message')
+    row.append(make('span', message.role, 'agent-task-role'))
+    const time = agentTaskTime(message.at)
+    if (time) row.append(make('span', time, 'agent-task-time'))
+    row.append(make('div', message.content, 'agent-task-content'))
+    rows.push(row)
+  }
+  messages.replaceChildren(...(rows.length ? rows : [make('div', '没有消息', 'nav-empty')]))
+  // A notice from a successful resume wins over 任务正在运行: it is the answer to the click that
+  // just happened, and the re-read that follows puts the status right anyway.
+  const running = agentTaskRunning(info.status)
+  resume.hidden = running
+  resume.disabled = task.busy
+  resume.textContent = task.busy ? '继续中…' : task.confirm ? '确认继续任务' : '继续任务'
+  resume.classList.toggle('armed', task.confirm && !task.busy)
+  hint.textContent = task.notice || (running ? '任务正在运行' : '')
+}
+
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
@@ -6237,7 +6403,11 @@ function renderActivityPanel() {
     if (file.bytes !== null) row.append(make('small', ` ${file.bytes} B`))
     return row
   }))
-  section('正在运行的子代理', 'subagents', activity.subagents.map(item => activityRow(make('span', `${item.taskId} `), item.preview)))
+  section('正在运行的子代理', 'subagents', activity.subagents.map(item => activityRow(
+    make('span', `${item.taskId} `),
+    item.preview,
+    activityAction('查看', '', event => openAgentTask(item.taskId, event.currentTarget))
+  )))
   section('任务编队', 'missions', activity.missions.map(mission => activityRow(
     `${mission.title} · ${mission.status} · 运行 ${mission.totalRuns}（完成 ${mission.completedRuns} / 失败 ${mission.failedRuns} / 活跃 ${mission.activeRuns}）`
     + (mission.latestAgent ? ` · ${mission.latestAgent}` : '')
@@ -7565,6 +7735,29 @@ $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }
 $('herdr-screen-refresh').onclick = () => { state.herdrScreen.loading = false; void loadHerdrScreen() }
 $('herdr-screen-close').onclick = closeHerdrScreen
+$('agent-task-refresh').onclick = refreshAgentTask
+$('agent-task-close').onclick = closeAgentTask
+$('agent-task-resume').onclick = () => {
+  const task = state.agentTask
+  if (!task.detail || task.busy || agentTaskRunning(task.detail.task.status)) return
+  if (!task.confirm) {
+    task.confirm = true
+    renderAgentTask()
+    return
+  }
+  void resumeAgentTask()
+}
+agentTaskDialog.addEventListener('close', () => {
+  const task = state.agentTask
+  task.id = ''
+  task.detail = null
+  task.loading = false
+  task.error = ''
+  task.confirm = false
+  task.busy = false
+  task.notice = ''
+  focusAgentTaskOpener()
+})
 $('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
 $('herdr-keys').addEventListener('click', event => {
   const button = event.target.closest('[data-key]')
@@ -7783,7 +7976,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

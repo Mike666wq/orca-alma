@@ -112,12 +112,27 @@ export type AlmaAgentProfile = {
   enabled: boolean
   builtIn: boolean
 }
+// One task in Alma's subagent runtime, as the running list reports it. `runMinutes` is Alma's own
+// whole-minute count, 0 when it did not send one.
+export type AlmaAgentTask = { id: string; description: string; status: string; model: string; type: string; runMinutes: number }
 export type AlmaAgents = {
   clis: AlmaAgentCli[]
   profiles: AlmaAgentProfile[]
   running: number
+  runningTasks: AlmaAgentTask[]
   completed: number
   failed: number
+}
+// One task's detail: its prompt, result and the last messages of its conversation. Alma already cuts
+// the prompt to 1000 characters and each message to 2000; the worker bounds them again and keeps only
+// the last 60 messages, so `truncated` says Alma sent more than that.
+export type AlmaAgentTaskDetail = {
+  task: {
+    id: string; description: string; prompt: string; type: string; model: string
+    status: string; result: string; createdAt: number | null; updatedAt: number | null
+  }
+  messages: { role: string; content: string; at: number | null }[]
+  truncated: boolean
 }
 // One skill Alma's skill library holds: a folder with a SKILL.md, discovered from Alma's bundled
 // collection, Claude Code's `~/.claude/skills`, or the person's own Alma skills folder.
@@ -890,6 +905,9 @@ export type AlmaRequests = {
   }
   // Alma's own agent runtime: the coding CLIs it found, its managed agent profiles, and its task counts.
   'alma.agents': { input: Record<string, never>; output: AlmaAgents }
+  // One subagent task's full detail, and the write that starts a new run of it in its parent thread.
+  'alma.agents.task': { input: { taskId: string }; output: AlmaAgentTaskDetail }
+  'alma.agents.resume': { input: { taskId: string }; output: { task: AlmaAgentTaskDetail['task'] } }
   // Alma's skill library, optionally scanned with a project's folder in scope.
   'alma.skills': { input: { workspacePath?: string }; output: AlmaSkills }
   'alma.skill': { input: { id: string }; output: AlmaSkillDetail }

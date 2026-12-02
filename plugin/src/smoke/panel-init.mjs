@@ -431,6 +431,36 @@ const shim = (mode, config = {}) => `(() => {
           truncated: { files: false, subagents: false, missions: false }
           }
         }
+        if (name === 'alma.agents.task') {
+          window.__smoke.taskReads = (window.__smoke.taskReads || 0) + 1
+          if (window.__smoke.taskFail) throw new Error('烟雾测试：任务读取失败')
+          return {
+            task: {
+              id: input?.taskId, description: '整理发布清单',
+              prompt: '第一行\\n第二行', type: 'subagent', model: 'p:m1',
+              status: window.__smoke.taskStatus || 'completed', result: 'done ok',
+              createdAt: 1700000000000, updatedAt: 1700003600000
+            },
+            messages: [
+              { role: 'user', content: '把清单整理好', at: 1700000000000 },
+              { role: 'assistant', content: '已完成', at: 1700000100000 }
+            ],
+            truncated: false
+          }
+        }
+        if (name === 'alma.agents.resume') {
+          window.__smoke.resumes ||= []
+          window.__smoke.resumes.push(input)
+          // A resumed task is running, so the dialog's 继续任务 gives way to 任务正在运行.
+          window.__smoke.taskStatus = 'running'
+          return {
+            task: {
+              id: input?.taskId, description: '整理发布清单', prompt: '第一行\\n第二行',
+              type: 'subagent', model: 'p:m1', status: 'running', result: '',
+              createdAt: 1700000000000, updatedAt: 1700003600000
+            }
+          }
+        }
         if (name === 'alma.thread.goal.paused') {
           window.__smoke.goalWrites ||= []
           window.__smoke.goalWrites.push(input)
@@ -2738,6 +2768,65 @@ async function checkActivity() {
     if (!made.some(([name]) => name === 'alma.thread.activity')) return fail('opening the popover made no activity read')
     const activity = (await asked('alma.thread.activity')).at(-1)?.[1]
     if (activity?.threadId !== 't-act') return fail(`alma.thread.activity asked for ${JSON.stringify(activity)}`)
+    // A subagent row's 查看 opens the task dialog and draws its prompt, result and messages.
+    await page.locator('#activity-panel .activity-action', { hasText: '查看' }).click()
+    const taskOpen = await page.waitForFunction(() => {
+      const dialog = document.querySelector('#agent-task-dialog')
+      const text = dialog?.textContent || ''
+      const prompt = document.querySelector('#agent-task-prompt')?.textContent || ''
+      const result = document.querySelector('#agent-task-result')
+      return Boolean(dialog?.open) && document.querySelector('#agent-task-title')?.textContent === 'task-1'
+        && prompt.includes('第一行') && prompt.includes('第二行')
+        && result && !result.hidden && result.textContent === 'done ok'
+        && document.querySelectorAll('#agent-task-messages .agent-task-message').length === 2
+        && text.includes('把清单整理好') && text.includes('已完成')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!taskOpen) return fail('查看 did not open the subagent task dialog with its detail')
+    const taskCall = (await asked('alma.agents.task')).at(-1)?.[1]
+    if (taskCall?.taskId !== 'task-1') return fail(`alma.agents.task asked for ${JSON.stringify(taskCall)}`)
+    // The first click on 继续任务 only arms it; the second sends exactly {taskId}.
+    await page.click('#agent-task-resume')
+    const armedResume = await page.waitForFunction(() => document.querySelector('#agent-task-resume')?.textContent === '确认继续任务')
+      .then(() => true, () => false)
+    if (!armedResume) return fail('the first click on 继续任务 did not arm it')
+    if ((await page.evaluate(() => (window.__smoke.resumes || []).length)) !== 0) return fail('the first click on 继续任务 already resumed the task')
+    await page.click('#agent-task-resume')
+    const resumed = await page.waitForFunction(() => (window.__smoke.resumes || []).length === 1)
+      .then(() => true, () => false)
+    if (!resumed) return fail('the second click on 继续任务 did not send alma.agents.resume')
+    const resumes = await page.evaluate(() => window.__smoke.resumes)
+    if (JSON.stringify(resumes[0]) !== JSON.stringify({ taskId: 'task-1' })) return fail(`alma.agents.resume asked for ${JSON.stringify(resumes[0])}`)
+    const resumedHint = await page.waitForFunction(() => (document.querySelector('#agent-task-hint')?.textContent || '').includes('已继续任务'))
+      .then(() => true, () => false)
+    if (!resumedHint) return fail('a successful resume did not show 已继续任务')
+    // A failed detail read draws Alma's error with a 重试 that asks again.
+    await page.evaluate(() => { window.__smoke.taskFail = true })
+    await page.click('#agent-task-refresh')
+    const taskError = await page.waitForFunction(() => {
+      const node = document.querySelector('#agent-task-error')
+      return node && !node.hidden && (node.textContent || '').includes('任务读取失败')
+        && [...node.querySelectorAll('button')].some(button => button.textContent === '重试')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!taskError) return fail('a failed detail read did not draw the error with 重试')
+    await page.evaluate(() => { window.__smoke.taskFail = false })
+    await page.locator('#agent-task-error button', { hasText: '重试' }).click()
+    const taskRetried = await page.waitForFunction(() => {
+      const node = document.querySelector('#agent-task-error')
+      const prompt = document.querySelector('#agent-task-prompt')?.textContent || ''
+      return node?.hidden && prompt.includes('第一行')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!taskRetried) return fail('the task retry did not re-read the detail')
+    await page.click('#agent-task-close')
+    const taskClosed = await page.waitForFunction(() => !document.querySelector('#agent-task-dialog')?.open)
+      .then(() => true, () => false)
+    if (!taskClosed) return fail('the task dialog did not close')
+    // A click inside the modal closes the popover, so open it again for the rest of this check.
+    await page.click('#activity-usage')
+    const popoverAgain = await page.waitForFunction(() => {
+      const node = document.querySelector('#activity-panel')
+      return node && !node.hidden
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!popoverAgain) return fail('the activity popover did not reopen after the task dialog')
     // 暂停目标 sends exactly {threadId, paused:true} and nothing else; the refresh that follows is a read.
     await page.locator('#activity-panel .activity-action', { hasText: '暂停目标' }).click()
     const paused = await page.waitForFunction(() => (window.__smoke.goalWrites || []).length === 1)

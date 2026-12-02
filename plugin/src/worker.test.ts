@@ -2537,7 +2537,7 @@ test('alma.project.config.save merges the edited fields and keeps what it does n
   assert.deepEqual(worker.refusals, [])
 })
 
-test('alma.agents maps discovered CLIs, managed profiles and task counts', async () => {
+test('alma.agents maps discovered CLIs, managed profiles, running tasks and task counts', async () => {
   const { worker, calls } = await mount([
     ...catalogRoutes(),
     [/^GET \/api\/agents$/, () => ok({
@@ -2546,9 +2546,13 @@ test('alma.agents maps discovered CLIs, managed profiles and task counts', async
         { name: 'Pi', bin: 'pi', type: 'coding', icon: '🥧', installed: false, path: null, version: null },
         { bin: 'nameless' }
       ],
-      running: [],
-      recent: [{ id: 'task-1', description: 'not drawn' }],
-      stats: { totalDiscovered: 2, totalRunning: 1, totalCompleted: 257, totalFailed: 29 }
+      running: [
+        { id: 'task-1', description: '整理发布清单', type: 'subagent', model: 'p:m1', status: 'running', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:01:00.000Z', runMinutes: 12 },
+        { description: 'no id' },
+        { id: 'task-2', description: '  多行\n描述  ', type: '', model: '', status: 'completed', runMinutes: '7' }
+      ],
+      recent: [{ id: 'task-9', description: 'not drawn' }],
+      stats: { totalDiscovered: 2, totalRunning: 99, totalCompleted: 257, totalFailed: 29 }
     })],
     [/^GET \/api\/settings$/, () => ok({ agents: { enabled: true, profiles: [
       { id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查', '测试'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false, prompt: 'secret prompt' },
@@ -2565,12 +2569,105 @@ test('alma.agents maps discovered CLIs, managed profiles and task counts', async
       { id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查', '测试'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false },
       { id: 'researcher', name: 'Researcher', summary: '', focus: [], model: null, executionMode: 'general-purpose', enabled: false, builtIn: true }
     ],
-    running: 1, completed: 257, failed: 29
+    // `running` is the mapped list's own length, not Alma's stats counter.
+    running: 2,
+    runningTasks: [
+      { id: 'task-1', description: '整理发布清单', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 12 },
+      { id: 'task-2', description: '多行 描述', status: 'completed', model: '', type: '', runMinutes: 7 }
+    ],
+    completed: 257, failed: 29
   })
   assert.ok(calls.some(call => call.path === '/api/agents'))
   // Settings without an agents block still lists the CLIs; the profiles are simply empty.
   const bare = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null })], [/^GET \/api\/settings$/, () => ok({})]])
-  assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, completed: 0, failed: 0 })
+  assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, runningTasks: [], completed: 0, failed: 0 })
+  // The running list is capped at 20 rows; the count follows the cap.
+  const many = Array.from({ length: 22 }, (_, index) => ({ id: `task-${index}`, description: `任务 ${index}`, type: 'subagent', model: 'p:m1', status: 'running', runMinutes: 1 }))
+  const capped = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null, running: many })], [/^GET \/api\/settings$/, () => ok({})]])
+  const listed = await capped.worker.request('alma.agents', {}) as { running: number; runningTasks: { id: string }[] }
+  assert.equal(listed.runningTasks.length, 20)
+  assert.equal(listed.running, 20)
+  assert.equal(listed.runningTasks[0].id, 'task-0')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.agents.task and alma.agents.resume read one task and continue it', async () => {
+  const messages = Array.from({ length: 65 }, (_, index) => ({
+    role: index % 2 ? 'assistant' : 'user',
+    content: `message ${index}\nsecond line`,
+    createdAt: `2026-04-04T00:${String(index % 60).padStart(2, '0')}:00.000Z`
+  }))
+  const task = {
+    id: 'task-1',
+    description: '  整理 CL\n清单  ',
+    prompt: '第一行\n第二行\r\n第三行',
+    type: ' subagent ',
+    model: '',
+    status: 'completed',
+    result: 'done\nok',
+    createdAt: '2026-04-04T00:00:00.000Z',
+    updatedAt: '2026-04-04T00:01:00.000Z'
+  }
+  const mapped = {
+    id: 'task-1',
+    description: '整理 CL 清单',
+    prompt: '第一行\n第二行\n第三行',
+    type: 'subagent',
+    model: '',
+    status: 'completed',
+    result: 'done ok',
+    createdAt: Date.parse(task.createdAt),
+    updatedAt: Date.parse(task.updatedAt)
+  }
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/agents\/tasks\/task-1$/, () => ok({ task, messages })],
+    [/^POST \/api\/agents\/tasks\/task-1\/resume$/, () => ok({ task: { ...task, status: 'running' } })],
+    [/^GET \/api\/agents\/tasks\/gone$/, () => ok({ error: 'Task not found' }, 404)],
+    [/^POST \/api\/agents\/tasks\/gone\/resume$/, () => ok({ error: 'Task not found' }, 404)],
+    [/^GET \/api\/agents\/tasks\/boom$/, () => ok({ error: { code: 'internal', message: '磁盘读取失败' } }, 500)],
+    [/^POST \/api\/agents\/tasks\/busy\/resume$/, () => ok({ error: 'Thread is currently generating. Stop it before resuming a subagent.' }, 409)]
+  ])
+  const { worker, calls } = entry
+  const detail = await worker.request('alma.agents.task', { taskId: 'task-1' })
+  assert.deepEqual(detail.task, mapped)
+  // The last 60 messages in Alma's order, newlines kept, each stamp mapped.
+  assert.equal(detail.messages.length, 60)
+  assert.equal(detail.truncated, true)
+  assert.equal(detail.messages[0].role, 'assistant')
+  assert.equal(detail.messages[0].content, 'message 5\nsecond line')
+  assert.equal(detail.messages[0].at, Date.parse('2026-04-04T00:05:00.000Z'))
+  assert.equal(detail.messages[59].content, 'message 64\nsecond line')
+  assert.ok(calls.some(call => call.method === 'GET' && call.path === '/api/agents/tasks/task-1'))
+  // A resume is a POST with no body, and its reply maps the same way.
+  const resumed = await worker.request('alma.agents.resume', { taskId: 'task-1' })
+  assert.deepEqual(resumed, { task: { ...mapped, status: 'running' } })
+  const posted = calls.find(call => call.method === 'POST' && call.path === '/api/agents/tasks/task-1/resume')
+  assert.ok(posted)
+  assert.equal(posted.body, undefined)
+  // A missing task is a 404, for both the read and the resume.
+  assert.equal(await worker.request('alma.agents.task', { taskId: 'gone' }).catch((error: Error) => error.message), '任务不存在或已被删除')
+  assert.equal(await worker.request('alma.agents.resume', { taskId: 'gone' }).catch((error: Error) => error.message), '任务不存在或已被删除')
+  // Any other failure keeps Alma's own message.
+  assert.equal(await worker.request('alma.agents.task', { taskId: 'boom' }).catch((error: Error) => error.message), '磁盘读取失败')
+  // A refused resume keeps Alma's English reason, prefixed.
+  assert.equal(
+    await worker.request('alma.agents.resume', { taskId: 'busy' }).catch((error: Error) => error.message),
+    'Alma 无法继续任务：Thread is currently generating. Stop it before resuming a subagent.'
+  )
+  // A reply without a task object cannot be drawn.
+  const empty = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/agents\/tasks\/empty$/, () => ok({ messages: [] })],
+    [/^POST \/api\/agents\/tasks\/empty\/resume$/, () => ok({})]
+  ])
+  assert.equal(await empty.worker.request('alma.agents.task', { taskId: 'empty' }).catch((error: Error) => error.message), 'Alma 返回的任务无法读取')
+  assert.equal(await empty.worker.request('alma.agents.resume', { taskId: 'empty' }).catch((error: Error) => error.message), 'Alma 返回的任务无法读取')
+  // An empty id is refused before anything reaches Alma.
+  const before = calls.length
+  assert.equal(await worker.request('alma.agents.task', bad<{ taskId: string }>({ taskId: '' })).catch((error: Error) => error.message), '任务 ID 不能为空')
+  assert.equal(await worker.request('alma.agents.resume', bad<{ taskId: string }>({ taskId: '   ' })).catch((error: Error) => error.message), '任务 ID 不能为空')
+  assert.equal(calls.length, before)
   assert.deepEqual(worker.refusals, [])
 })
 

@@ -796,6 +796,20 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .herdr-chat-view { padding: 0 5px; border-radius: 6px; background: var(--hover); color: var(--accent); font-size: 9.5px; }
 /* Screen dialog: the pane's visible text, monospaced and scrollable, never editable. */
 .herdr-screen { margin: 0 0 8px; padding: 8px 10px; max-height: min(60vh, 460px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--hover); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Subagent task dialog: the same bounded, monospaced blocks as the screen dialog, plus its messages. */
+#agent-task-dialog { width: min(560px, calc(100% - 26px)); }
+.agent-task-meta { display: grid; gap: 2px; margin: 0 0 8px; }
+.agent-task-label { margin: 0 0 3px; color: var(--muted); font-size: 10.5px; }
+.agent-task-text { margin: 0 0 8px; padding: 8px 10px; max-height: 180px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--hover); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-task-messages { max-height: 220px; overflow: auto; margin: 0 0 8px; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px; }
+.agent-task-message { padding: 6px 0; border-top: 1px solid var(--line); }
+.agent-task-message:first-child { border-top: none; }
+.agent-task-role { color: var(--muted); font-size: 10px; font-weight: 600; }
+.agent-task-time { margin-left: 6px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.agent-task-content { margin-top: 2px; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-task-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.agent-task-actions .project-hint { flex: 1; margin: 0; }
+.agent-task-actions button.armed { border-color: var(--danger); color: var(--danger); font-weight: 600; }
 /* Boards: read-only rows above the routines, each expanding to its cards grouped by column. */
 .boards-list { display: grid; gap: 3px; }
 .board-item { border: 1px solid transparent; border-radius: 8px; }

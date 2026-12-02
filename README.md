@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.48.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.49.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -508,9 +508,14 @@ plugin writes it back through the same endpoints Alma's own window uses.
 - **Agent** — Alma's discovered coding CLIs (`GET /api/agents`: name, binary, version,
   installed or not) and the managed profiles from Alma's settings (`name`, summary, focus,
   model, execution mode, built-in or not, enabled or not), beside the runtime's running,
-  completed and failed counts. Profiles are **read-only here on purpose**: Alma writes them
-  only by replacing its whole settings object, which also holds relay tokens, so the panel
-  points to Alma's own settings instead of carrying that write.
+  completed and failed counts. Under them, **正在运行的子代理** lists the tasks in Alma's
+  `running` array (description, `model · 已运行 N 分钟`, status), up to 20. **查看** opens the
+  task in a dialog (`alma.agents.task`, `GET /api/agents/tasks/:id`) with its meta, prompt,
+  result and the last 60 messages; **继续任务** needs two clicks and sends
+  `alma.agents.resume` (`POST /api/agents/tasks/:id/resume`, no body), which starts a new run
+  of that subagent in its parent thread. Profiles are **read-only here on purpose**: Alma
+  writes them only by replacing its whole settings object, which also holds relay tokens, so
+  the panel points to Alma's own settings instead of carrying that write.
 
 ### 任务图 (task graph)
 
@@ -625,6 +630,13 @@ each dropped when empty except 目标 and 循环, which draw a creation form whe
 - **文件改动** — the diff totals: `+additions −deletions，N 个文件`.
 - **最近写入** — the most recent file writes and edits, newest first (up to 20).
 - **正在运行的子代理** — live subagents with their task id and latest message (up to 10).
+  **查看** opens that task in a dialog: its type, model and status, the prompt, the result,
+  and the last 60 messages with each role and local time. **继续任务** needs two clicks (the
+  first relabels it 确认继续任务) and sends `alma.agents.resume`, which starts a new run of the
+  same subagent in its parent thread — so it costs a model call. Alma refuses with its own
+  message while the task is running or the parent thread is generating, and the panel shows
+  that message rather than retrying; a task in `running`/`created`/`resumed` hides the button
+  and reads 任务正在运行 instead.
 - **任务编队** — missions with status, run counts and the latest agent (up to 5).
 - **待办** — Alma's own TodoWrite list, read-only and drawn last: `待办 N · 已完成 M`, one line per
   todo with `✓` completed, `▶` in progress and `·` anything else. The plugin never writes it. A
@@ -1415,6 +1427,31 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.49.0 — open a subagent task, and continue it
+
+- The Agents tab now lists what is running under **正在运行的子代理**: each task's description,
+  `model · 已运行 N 分钟` and status, up to 20, with a **查看** button. The 运行 popover's
+  正在运行的子代理 rows carry the same **查看**.
+- **查看** opens a **子代理任务** dialog with the type, model and status, the creation and update
+  times, the prompt with its line breaks, the result when Alma sent one, and the last 60 messages
+  with each role and local time (`仅显示最近 60 条消息` when Alma sent more). A failed read draws
+  Alma's error with 重试; the refresh button re-reads without closing.
+- **继续任务** needs two clicks (the first relabels it 确认继续任务) and sends
+  `alma.agents.resume` — `POST /api/agents/tasks/:id/resume` with no body — which starts a new run
+  of the same subagent in its parent thread, so it costs a model call. A success reads 已继续任务
+  and re-reads the detail; Alma's 409 (`Task is already running`, `Thread is currently generating.
+  Stop it before resuming a subagent.`, or a missing resume context) is shown as Alma's own
+  message after `Alma 无法继续任务：` and is never retried. A task in running/created/resumed hides
+  the button and reads 任务正在运行 instead.
+- New requests: `alma.agents.task` (`GET /api/agents/tasks/:id`; prompt kept with newlines up to
+  4000, result flattened, last 60 messages with content up to 2000 and a `truncated` flag, 404 →
+  任务不存在或已被删除) and `alma.agents.resume`. `alma.agents` gains `runningTasks`, and its
+  `running` count is that list's length, so the tile always matches the rows drawn under it.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **179 tests**, `orca plugin
+  check plugin` valid for 0.49.0, `tsc` clean, the startup harness **35 checks** (the extended
+  `activity` mode covers 查看, the prompt/result/messages, the armed first click, the exact resume
+  body, 已继续任务 and the failed read's 重试) and the live browser harness **30 checks**.
 
 ### 0.48.0 — every running loop in one place
 
@@ -3060,7 +3097,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0` and `v0.47.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0` and `v0.48.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
