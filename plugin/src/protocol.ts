@@ -170,6 +170,31 @@ export type AlmaOrchestration = {
   approvals: AlmaPersonalApproval[]
   runs: AlmaPersonalRun[]
 }
+// One of Alma's cron jobs (a scheduled agent). `payload` is deliberately absent: it holds the
+// person's own prompt text, which the panel never needs to draw.
+export type AlmaRoutine = {
+  id: string
+  name: string
+  schedule: string
+  scheduleType: string
+  executionMode: string
+  enabled: boolean
+  nextRunAt: number | null
+  lastRunAt: number | null
+  lastResult: string
+  runCount: number
+}
+// One past run of a routine. `error` carries Alma's own result label (such as `[Delivery Success]`
+// or `[Failed after 3 retries] …`), shown as-is.
+export type AlmaRoutineRun = {
+  id: string
+  startedAt: number | null
+  completedAt: number | null
+  result: string
+  error: string
+  threadId: string
+}
+export type AlmaRoutines = { jobs: AlmaRoutine[] }
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -367,6 +392,12 @@ export type AlmaRequests = {
   'alma.personal.steer': { input: { runId: string; text: string }; output: { ok: boolean } }
   // Allow or decline an action a run is waiting on.
   'alma.personal.decide': { input: { id: string; approve: boolean }; output: { ok: boolean } }
+
+  // Alma's cron jobs: list them, switch one on or off, start one now, and read its past runs.
+  'alma.routines': { input: Record<string, never>; output: AlmaRoutines }
+  'alma.routine.toggle': { input: { id: string; enabled: boolean }; output: AlmaRoutine }
+  'alma.routine.run': { input: { id: string }; output: { ok: true } }
+  'alma.routine.runs': { input: { id: string; limit?: number }; output: AlmaRoutineRun[] }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

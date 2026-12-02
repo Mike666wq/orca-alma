@@ -234,7 +234,7 @@ const shim = mode => `(() => {
           return { deleted: true }
         }
         ` : ''}
-        ${mode === 'orchestration' ? `
+        ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
         window.__smoke.orchestration ||= {
@@ -249,6 +249,21 @@ const shim = mode => `(() => {
           ]
         }
         if (name === 'alma.orchestration') return window.__smoke.orchestration
+        window.__smoke.routines ||= [
+          { id: 'j1', name: '每日摘要', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent', enabled: true, nextRunAt: 1800000000000, lastRunAt: 1700000000000, lastResult: '[Delivery Success]', runCount: 5 },
+          { id: 'j2', name: '周报', schedule: '0 18 * * 5', scheduleType: 'cron', executionMode: 'agent', enabled: false, nextRunAt: null, lastRunAt: null, lastResult: '', runCount: 0 }
+        ]
+        if (name === 'alma.routines') return { jobs: window.__smoke.routines }
+        if (name === 'alma.routine.toggle') {
+          const job = window.__smoke.routines.find(item => item.id === input?.id)
+          if (job) job.enabled = input?.enabled
+          return job
+        }
+        if (name === 'alma.routine.run') return { ok: true }
+        if (name === 'alma.routine.runs') return [
+          { id: 'run2', startedAt: 1700000000000, completedAt: 1700000060000, result: '', error: '[Delivery Success]', threadId: 't2' },
+          { id: 'run1', startedAt: 1699990000000, completedAt: 1699990060000, result: 'done', error: '', threadId: 't1' }
+        ]
         if (name === 'alma.personal.dispatch') {
           const run = { id: 'r' + Date.now(), kind: 'dispatch', status: 'running', title: input?.title || (input?.task || '').slice(0, 60), startedAt: Date.now(), completedAt: null, threadId: 'personal', costUsd: 0, steps: 0, error: '', lastStep: '', summary: '' }
           window.__smoke.orchestration.runs.unshift(run)
@@ -301,7 +316,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -335,7 +350,8 @@ const labels = {
   context: 'context usage meter and manual compaction with a worker shim',
   usage: 'usage totals, period switch and daily columns with a worker shim',
   prompts: 'prompt library with a worker shim',
-  orchestration: 'background runs, dispatch, stop and approvals with a worker shim'
+  orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
+  routines: 'scheduled routines, two-click run, history and open-thread with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1233,6 +1249,68 @@ async function checkOrchestration() {
   }
 }
 
+// Alma's scheduled agents sit in the same dialog: switch one off, start it with two clicks, read its
+// history in place, and open a run's own conversation from a history row.
+async function checkRoutines() {
+  const label = 'routines'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=routines`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#routines-list .routine-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the routines did not load into the dialog')
+    // The heading counts them, enabled first and then by name.
+    const heading = await page.textContent('#routines-heading')
+    if (heading !== '例行 · 2') return fail(`the heading is ${heading}`)
+    const names = await page.locator('#routines-list .routine-name').allTextContents()
+    if (names.join(',') !== '每日摘要,周报') return fail(`the routine order is ${names.join(',')}`)
+    const row = page.locator('#routines-list .routine-item', { hasText: '每日摘要' })
+    // Toggling sends the one boolean Alma reads, and the reload flips the chip.
+    await row.locator('.routine-actions .run-action').nth(2).click()
+    const toggled = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#routines-list .routine-item')].find(node => node.querySelector('.routine-name')?.textContent === '每日摘要')
+      return item?.querySelector('.routine-status')?.textContent === '停用'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!toggled) return fail('the routine did not switch off')
+    const toggleCall = (await asked('alma.routine.toggle')).at(-1)?.[1]
+    if (JSON.stringify(toggleCall) !== JSON.stringify({ id: 'j1', enabled: false })) return fail(`toggle sent ${JSON.stringify(toggleCall)}`)
+    // Starting a routine is two clicks: the first only arms the button.
+    const start = row.locator('.routine-actions .run-action').nth(1)
+    await start.click()
+    if ((await start.textContent()) !== '确认运行') return fail('the first click did not ask to confirm')
+    if ((await asked('alma.routine.run')).length) return fail('the first click already started the routine')
+    await start.click()
+    const ran = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.routine.run'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!ran) return fail('the second click did not start the routine')
+    if ((await asked('alma.routine.run')).at(-1)?.[1]?.id !== 'j1') return fail('the run did not name the routine')
+    // History expands inline under the row and shows Alma's result label.
+    await row.locator('.routine-actions .run-action').nth(0).click()
+    const expanded = await page.waitForFunction(() => document.querySelectorAll('#routines-list .routine-history .routine-run').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('the history did not expand')
+    if ((await asked('alma.routine.runs')).at(-1)?.[1]?.limit !== 10) return fail('the history was not asked for ten runs')
+    const first = page.locator('#routines-list .routine-history .routine-run').first()
+    if (!(await first.textContent()).includes('[Delivery Success]')) return fail("the history row lost Alma's result label")
+    // A history row opens the conversation that run used.
+    await first.click()
+    if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 't2') return fail('the history row did not open its thread')
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: list, toggle, two-click run, history and open-thread reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1249,6 +1327,7 @@ try {
   await checkUsage()
   await checkPrompts()
   await checkOrchestration()
+  await checkRoutines()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

@@ -1403,6 +1403,107 @@ test('steer sends trimmed guidance into the named run', async () => {
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test("alma.routines lists Alma's cron jobs enabled-first, without the private payload", async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/cron\/jobs$/, () => ok([
+      { id: 'beta', name: ' Beta ', scheduleType: 'cron', schedule: '0 18 * * 5', executionMode: 'agent', payload: 'private prompt', enabled: false, lastRunAt: '2026-12-01T10:00:00Z', lastRunResult: ' [Failed after 3 retries] timeout ', runCount: '4', nextRunAt: null },
+      { id: 'gamma', name: 'Gamma', schedule: '*/5 * * * *', enabled: true, runCount: -2, nextRunAt: '2026-12-03T09:00:00Z' },
+      { id: 'alpha', name: 'Alpha', scheduleType: 'cron', schedule: '0 9 * * *', executionMode: 'agent', enabled: true, lastRunAt: '2026-12-02T09:00:00Z', lastRunResult: '[Delivery Success]', runCount: 5, nextRunAt: null },
+      { id: '', name: 'no id' },
+      { id: 'nameless', name: '  ' },
+      'nonsense'
+    ])]
+  ])
+  const data = await entry.worker.request('alma.routines', {})
+  // Enabled jobs first, then by name; a row without an id or a name is dropped.
+  assert.deepEqual(data.jobs.map(job => job.id), ['alpha', 'gamma', 'beta'])
+  assert.deepEqual(data.jobs[0], {
+    id: 'alpha', name: 'Alpha', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent',
+    enabled: true, nextRunAt: null, lastRunAt: Date.parse('2026-12-02T09:00:00Z'),
+    lastResult: '[Delivery Success]', runCount: 5
+  })
+  // A missing `enabled` is a job Alma runs; a missing schedule field is empty text, not undefined.
+  assert.deepEqual(data.jobs[1], {
+    id: 'gamma', name: 'Gamma', schedule: '*/5 * * * *', scheduleType: '', executionMode: '',
+    enabled: true, nextRunAt: Date.parse('2026-12-03T09:00:00Z'), lastRunAt: null, lastResult: '', runCount: 0
+  })
+  assert.equal(data.jobs[2].enabled, false)
+  assert.equal(data.jobs[2].lastResult, '[Failed after 3 retries] timeout')
+  assert.equal(data.jobs[2].runCount, 4)
+  // The person's prompt text never reaches the frame.
+  assert.ok(data.jobs.every(job => !('payload' in job)))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.routine.toggle posts one boolean and names a missing job or a stopped cron service', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/cron\/jobs\/alpha\/toggle$/, body => {
+      assert.deepEqual(body, { enabled: false })
+      return ok({ id: 'alpha', name: 'Alpha', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent', enabled: false, runCount: 5 })
+    }],
+    [/^POST \/api\/cron\/jobs\/gone\/toggle$/, () => ({ status: 404, body: { error: 'Job not found' } })],
+    [/^POST \/api\/cron\/jobs\/down\/toggle$/, () => ({ status: 503, body: { error: 'cron service not started' } })]
+  ])
+  const updated = await entry.worker.request('alma.routine.toggle', { id: 'alpha', enabled: false })
+  assert.equal(updated.id, 'alpha')
+  assert.equal(updated.enabled, false)
+  assert.deepEqual(entry.calls.filter(call => call.path === '/api/cron/jobs/alpha/toggle').map(call => call.body), [{ enabled: false }])
+  assert.equal(await entry.worker.request('alma.routine.toggle', { id: 'gone', enabled: true }).catch((error: Error) => error.message), '例行任务不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.routine.toggle', { id: 'down', enabled: true }).catch((error: Error) => error.message), 'Alma 的例行任务服务没有启动')
+  assert.equal(await entry.worker.request('alma.routine.toggle', bad<{ id: string; enabled: boolean }>({ id: ' ', enabled: true })).catch((error: Error) => error.message), '例行任务 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.routine.toggle', bad<{ id: string; enabled: boolean }>({ id: 'alpha', enabled: 'no' })).catch((error: Error) => error.message), '启用状态必须是布尔值')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.routine.run checks the job, then answers without waiting for the run itself', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/cron\/jobs\/alpha$/, () => ok({ id: 'alpha', name: 'Alpha', enabled: true })],
+    // Alma holds this reply open for the whole run; the worker must not wait for it.
+    [/^POST \/api\/cron\/jobs\/alpha\/run$/, () => new Promise<Route>(() => {})],
+    [/^GET \/api\/cron\/jobs\/gone$/, () => ({ status: 404, body: { error: 'Job not found' } })],
+    [/^GET \/api\/cron\/jobs\/down$/, () => ({ status: 503, body: { error: 'cron service not started' } })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.routine.run', { id: 'alpha' }), { ok: true })
+  await sleep(5)
+  assert.ok(entry.calls.some(call => call.method === 'POST' && call.path === '/api/cron/jobs/alpha/run'))
+  assert.equal(await entry.worker.request('alma.routine.run', { id: 'gone' }).catch((error: Error) => error.message), '例行任务不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.routine.run', { id: 'down' }).catch((error: Error) => error.message), 'Alma 的例行任务服务没有启动')
+  assert.equal(await entry.worker.request('alma.routine.run', bad<{ id: string }>({ id: '' })).catch((error: Error) => error.message), '例行任务 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.routine.runs maps history, clamps the limit and names a missing job', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/cron\/jobs\/alpha\/runs$/, () => ok([
+      { id: 'run2', jobId: 'alpha', startedAt: '2026-12-02T09:00:00Z', completedAt: '2026-12-02T09:05:00Z', result: '', error: ' [Delivery Success] ', threadId: ' t2 ' },
+      { id: '', jobId: 'alpha' },
+      { id: 'run1', startedAt: null, completedAt: null, result: 'done', error: '', threadId: '' },
+      'nonsense'
+    ])],
+    [/^GET \/api\/cron\/jobs\/gone\/runs$/, () => ({ status: 404, body: { error: 'Job not found' } })]
+  ])
+  const runs = await entry.worker.request('alma.routine.runs', { id: 'alpha' })
+  assert.deepEqual(runs, [
+    { id: 'run2', startedAt: Date.parse('2026-12-02T09:00:00Z'), completedAt: Date.parse('2026-12-02T09:05:00Z'), result: '', error: '[Delivery Success]', threadId: 't2' },
+    { id: 'run1', startedAt: null, completedAt: null, result: 'done', error: '', threadId: '' }
+  ])
+  const limits = async (limit?: unknown) => {
+    await entry.worker.request('alma.routine.runs', { id: 'alpha', ...(limit === undefined ? {} : { limit: limit as number }) })
+    return new URL(entry.calls.filter(call => call.path.startsWith('/api/cron/jobs/alpha/runs')).at(-1)!.url).searchParams.get('limit')
+  }
+  assert.equal(await limits(), '10')
+  assert.equal(await limits(999), '50')
+  assert.equal(await limits(0), '1')
+  assert.equal(await limits('nonsense'), '10')
+  assert.equal(await entry.worker.request('alma.routine.runs', { id: 'gone' }).catch((error: Error) => error.message), '例行任务不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.routine.runs', bad<{ id: string }>({ id: ' ' })).catch((error: Error) => error.message), '例行任务 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([
