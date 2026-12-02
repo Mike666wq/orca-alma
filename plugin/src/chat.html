@@ -404,6 +404,19 @@
     </div>
     <p class="project-hint">点一条运行会在 Alma 里打开它自己的会话；「停止」和「运行」要先点两次。</p>
   </dialog>
+  <dialog id="herdr-screen-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>终端屏幕</h2>
+        <span id="herdr-screen-title" class="project-path"></span>
+      </div>
+      <button type="button" id="herdr-screen-refresh" class="icon" aria-label="刷新屏幕" title="刷新屏幕">↻</button>
+      <button type="button" id="herdr-screen-close" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="herdr-screen-error" class="dialog-error" role="alert" hidden></div>
+    <pre id="herdr-screen-text" class="herdr-screen" aria-live="polite"></pre>
+    <p class="project-hint">只读显示这个终端当前可见的屏幕；操作请到 Alma 的 herdr 面板。</p>
+  </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>
 </html>

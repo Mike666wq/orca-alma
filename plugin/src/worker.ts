@@ -7,7 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
-  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch,
+  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1142,6 +1142,23 @@ async function launchHerdrChat(base: string, input: { workspace?: unknown; text?
   }
 }
 
+// A pane's visible screen comes from herdr's own RPC. Reading it never types into the terminal.
+async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrScreen> {
+  const pane = required(paneId, '终端会话 ID ').trim()
+  const result = await api<any>(base, '/api/herdr/rpc', 'POST', json({
+    method: 'pane.read',
+    params: { pane_id: pane, source: 'visible' }
+  })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法读取终端屏幕')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || 'Alma 无法读取这个终端会话')
+  }
+  if (!result?.result || typeof result.result !== 'object') throw new Error('Alma 返回的终端屏幕无法读取')
+  return { paneId: pane, text: text(result.result.read?.text).slice(0, 20000) }
+}
+
 // Alma stores a memory's extra fields as one bag; the panel draws only the source, durability and
 // tags, so everything else stays in the worker. Older rows may hold that bag as a JSON string.
 function memoryMetadata(value: unknown): Record<string, any> {
@@ -2190,6 +2207,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.new', async input => {
     const base = await baseUrl(orca)
     return launchHerdrChat(base, input)
+  })
+  orca.panels.handle('alma.herdr.read', async ({ paneId }) => {
+    const base = await baseUrl(orca)
+    return readHerdrPane(base, paneId)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

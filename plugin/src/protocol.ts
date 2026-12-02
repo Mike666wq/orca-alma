@@ -316,6 +316,11 @@ export type AlmaHerdrLaunch = {
   agent: string | null
   reused: boolean
 }
+// One pane's current screen, as herdr reports it (the panel strips terminal escapes before drawing).
+export type AlmaHerdrScreen = {
+  paneId: string
+  text: string
+}
 // One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
 // draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
 // on a semantic search answer.
@@ -559,6 +564,7 @@ export type AlmaRequests = {
     input: { workspace: string; text: string; agent?: string; title?: string }
     output: AlmaHerdrLaunch
   }
+  'alma.herdr.read': { input: { paneId: string }; output: AlmaHerdrScreen }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

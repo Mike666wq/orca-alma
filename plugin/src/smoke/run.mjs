@@ -708,7 +708,7 @@ try {
     return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }
   })
 
-  await step('herdr workspaces and their chats match Alma, read-only', async () => {
+  await step('herdr workspaces, chats and one visible screen match Alma, read-only', async () => {
     const listed = await (await fetch(`${baseUrl}/api/herdr/workspaces`)).json()
     const expected = (Array.isArray(listed?.workspaces) ? listed.workspaces : [])
       .filter(workspace => workspace && typeof workspace.workspace_id === 'string' && workspace.workspace_id.trim())
@@ -733,6 +733,33 @@ try {
       await page.waitForFunction(count => document.querySelectorAll('#herdr-workspaces .herdr-workspace .herdr-chat').length === count, panes.length, { timeout: 10000 })
       const drawn = await page.locator('#herdr-workspaces .herdr-workspace .herdr-chat-pane').allTextContents()
       assert(drawn.join() === panes.map(chat => chat.pane_id).join(), 'the expanded chats do not follow Alma')
+      // 查看 reads the first chat's visible screen. The read is read-only and the screen is personal,
+      // so the check compares its text but never screenshots it.
+      if (chats) {
+        const clean = value => String(value ?? '')
+          .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+          .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+          .replace(/\r/g, '')
+          .replace(/\s+$/, '')
+        const paneRead = await (await fetch(`${baseUrl}/api/herdr/rpc`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ method: 'pane.read', params: { pane_id: panes[0].pane_id, source: 'visible' } })
+        })).json()
+        const expectedScreen = clean(paneRead?.result?.read?.text)
+        const screenMark = await mark()
+        await page.locator('#herdr-workspaces .herdr-chat-view').first().click()
+        const screenCall = await settled('alma.herdr.read', screenMark)
+        assert(screenCall?.ok, `alma.herdr.read failed: ${screenCall?.error}`)
+        await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
+        assert((await page.textContent('#herdr-screen-title')) === (panes[0].tab || ''), 'the screen dialog does not name the chat')
+        const shown = (await page.textContent('#herdr-screen-text')) || ''
+        assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
+        if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
+        else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
+        await page.click('#herdr-screen-close')
+        await page.waitForFunction(() => !document.querySelector('#herdr-screen-dialog')?.open, null, { timeout: 5000 })
+      }
       // The launch form opens in the real panel; Cancel closes it without starting an agent.
       await page.click('#herdr-new')
       await page.waitForSelector('#herdr-form', { state: 'visible', timeout: 5000 })
@@ -740,14 +767,15 @@ try {
       await page.click('#herdr-cancel')
       await page.waitForSelector('#herdr-form', { state: 'hidden', timeout: 5000 })
     }
-    // The workspaces are read-only in this run: no launch and no other herdr route was sent.
+    // The workspaces and the one screen are read-only in this run: no launch and no other herdr route.
     const requests = (await state()).requests.map(entry => entry.name)
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces'), `a herdr route was sent: ${herdrRoutes.join(',')}`)
+    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces' || name === 'alma.herdr.read'), `an unexpected herdr route was sent: ${herdrRoutes.join(',')}`)
+    assert(herdrRoutes.filter(name => name === 'alma.herdr.read').length === (chats ? 1 : 0), 'the screen was not read exactly once')
     await shot('08j-herdr-workspaces')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
-    return { workspaces: expected.length, chats }
+    return { workspaces: expected.length, chats, screens: chats ? 1 : 0 }
   })
 
   await step('the memory list matches Alma page by page, read-only', async () => {

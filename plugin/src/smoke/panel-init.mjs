@@ -323,6 +323,12 @@ const shim = mode => `(() => {
           workspace.chats.push(pane)
           return { paneId: pane.paneId, workspaceId: workspace.id, workspace: workspace.label, agent: pane.agent, reused: false }
         }
+        // A screen arrives full of terminal escapes; the panel is expected to clean it for display.
+        window.__smoke.herdrReads ||= []
+        if (name === 'alma.herdr.read') {
+          window.__smoke.herdrReads.push(input?.paneId)
+          return { paneId: input?.paneId, text: '\\x1b[32m$ npm test\\x1b[0m\\r\\n\\x1b[1m✓ all green\\x1b[0m\\r\\n' }
+        }
         ` : ''}
         ${mode === 'memories' ? `
         if (name === 'alma.models') return []
@@ -500,7 +506,7 @@ const labels = {
   swarms: 'herdr status and the swarm roster with a worker shim',
   boards: 'read-only boards, per-column cards and needs-you with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
-  herdr: 'herdr workspaces, expandable chats and statuses with a worker shim'
+  herdr: 'herdr workspaces, expandable chats, statuses and one pane screen with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1864,6 +1870,22 @@ async function checkHerdr() {
     if (!launched) return fail('the launched chat did not appear')
     const launchCall = (await launchRequests())[0]?.[1]
     if (launchCall?.workspace !== 'hc:w1' || launchCall?.text !== '跑冒烟' || launchCall?.agent !== 'codex' || launchCall?.title !== '新终端') return fail(`launch sent ${JSON.stringify(launchCall)}`)
+    // 查看 reads the pane's visible screen, shows it without terminal escapes, and refreshes on demand.
+    await page.locator('#herdr-workspaces .herdr-chat-view').first().click()
+    const screenShown = await page.waitForFunction(() => {
+      const text = document.querySelector('#herdr-screen-text')?.textContent || ''
+      return document.querySelector('#herdr-screen-dialog')?.open === true
+        && text.includes('$ npm test') && text.includes('✓ all green') && !text.includes('\x1b')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!screenShown) return fail('the pane screen did not render clean text')
+    if ((await page.textContent('#herdr-screen-title')) !== '发布 0.21.0') return fail('the screen dialog does not name the chat')
+    const screenReads = () => page.evaluate(() => window.__smoke.herdrReads || [])
+    if (JSON.stringify(await screenReads()) !== '["hc:t1"]') return fail(`the screen read sent ${JSON.stringify(await screenReads())}`)
+    await page.click('#herdr-screen-refresh')
+    const refreshed = await page.waitForFunction(() => (window.__smoke.herdrReads || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refreshed) return fail('the screen did not refresh')
+    await page.click('#herdr-screen-close')
+    if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the screen dialog did not close')
     // An empty herdr explains itself too.
     await page.evaluate(() => { window.__smoke.workspaces.length = 0 })
     await page.click('#orchestration-refresh')
@@ -1872,12 +1894,13 @@ async function checkHerdr() {
     // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 2) return fail('the screen was not read once and refreshed once')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch and the empty states`)
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, a clean screen read and the empty states`)
   } finally {
     if (errors.length) {
       failed = true

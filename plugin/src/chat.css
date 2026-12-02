@@ -539,6 +539,9 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .herdr-chat-status[data-state="blocked"], .herdr-chat-status[data-state="waiting"] { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
 .herdr-chat-status[data-state="done"], .herdr-chat-status[data-state="idle"] { background: color-mix(in srgb, var(--good) 12%, transparent); color: var(--good); }
 .herdr-chat-follow { color: var(--accent); }
+.herdr-chat-view { padding: 0 5px; border-radius: 6px; background: var(--hover); color: var(--accent); font-size: 9.5px; }
+/* Screen dialog: the pane's visible text, monospaced and scrollable, never editable. */
+.herdr-screen { margin: 0 0 8px; padding: 8px 10px; max-height: min(60vh, 460px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--hover); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Boards: read-only rows above the routines, each expanding to its cards grouped by column. */
 .boards-list { display: grid; gap: 3px; }
 .board-item { border: 1px solid transparent; border-radius: 8px; }

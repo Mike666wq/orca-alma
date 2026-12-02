@@ -13,6 +13,7 @@ const skillsDialog = $('skills-dialog')
 const usageDialog = $('usage-dialog')
 const promptsDialog = $('prompts-dialog')
 const memoriesDialog = $('memories-dialog')
+const herdrScreenDialog = $('herdr-screen-dialog')
 const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
@@ -50,6 +51,8 @@ const state = {
   // Alma's memory store: one page at a time, plus the semantic search answer when the person presses
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
+  // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
+  herdrScreen: { paneId: '', title: '', text: '', loading: false, error: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -2066,6 +2069,9 @@ function herdrChatRow(chat) {
   status.dataset.state = chat.status
   meta.append(status)
   if (chat.followed) meta.append(make('span', '跟随中', 'herdr-chat-follow'))
+  const view = button('查看', 'herdr-chat-view', () => openHerdrScreen(chat))
+  view.setAttribute('aria-label', `查看 ${chat.tab} 的终端屏幕`)
+  meta.append(view)
   main.append(meta)
   row.append(main)
   if (chat.cwd) row.title = chat.cwd
@@ -2200,6 +2206,60 @@ async function launchHerdr() {
     dialogState.herdrSaving = false
     $('herdr-start').disabled = false
   }
+}
+
+// A chat's screen is herdr's own text, full of terminal escapes; the dialog strips them and shows
+// what the person would see. Reading a pane never types into it.
+function stripAnsi(value) {
+  return String(value)
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\r/g, '')
+}
+
+function renderHerdrScreen() {
+  const screen = state.herdrScreen
+  $('herdr-screen-title').textContent = screen.title
+  $('herdr-screen-error').textContent = screen.error
+  $('herdr-screen-error').hidden = !screen.error
+  $('herdr-screen-text').textContent = screen.loading && !screen.text
+    ? '正在读取屏幕…'
+    : screen.text || (screen.error ? '' : '这个终端没有可显示的屏幕内容')
+}
+
+async function loadHerdrScreen() {
+  const screen = state.herdrScreen
+  if (!screen.paneId || screen.loading) return
+  screen.loading = true
+  screen.error = ''
+  renderHerdrScreen()
+  try {
+    const result = await call('alma.herdr.read', { paneId: screen.paneId })
+    screen.text = stripAnsi(result.text).replace(/\s+$/, '')
+  } catch (error) {
+    screen.error = errorText(error)
+  } finally {
+    screen.loading = false
+    renderHerdrScreen()
+  }
+}
+
+function openHerdrScreen(chat) {
+  const screen = state.herdrScreen
+  screen.paneId = chat.paneId
+  screen.title = chat.tab
+  screen.text = ''
+  screen.error = ''
+  screen.loading = false
+  renderHerdrScreen()
+  if (!herdrScreenDialog.open) herdrScreenDialog.showModal()
+  void loadHerdrScreen()
+}
+
+function closeHerdrScreen() {
+  herdrScreenDialog.close()
+  state.herdrScreen.paneId = ''
+  state.herdrScreen.text = ''
 }
 
 function renderOrchestration() {
@@ -3838,6 +3898,13 @@ $('orchestration-refresh').onclick = () => { void loadOrchestration(); void load
 $('herdr-new').onclick = openHerdrForm
 $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }
+$('herdr-screen-refresh').onclick = () => { state.herdrScreen.loading = false; void loadHerdrScreen() }
+$('herdr-screen-close').onclick = closeHerdrScreen
+herdrScreenDialog.addEventListener('close', () => {
+  state.herdrScreen.paneId = ''
+  state.herdrScreen.text = ''
+  state.herdrScreen.error = ''
+})
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {

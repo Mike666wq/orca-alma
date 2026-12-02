@@ -2009,6 +2009,48 @@ test('alma.herdr.new names a missing task or workspace, an offline herdr and Alm
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.read asks herdr for the visible screen and keeps its text verbatim', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/rpc$/, body => {
+      seen = body
+      return ok({ result: { read: { text: '  $ npm test\n✓ all green\n' } } })
+    }]
+  ])
+  const screen = await entry.worker.request('alma.herdr.read', { paneId: '  hc:t9  ' })
+  assert.deepEqual(seen, { method: 'pane.read', params: { pane_id: 'hc:t9', source: 'visible' } })
+  assert.deepEqual(screen, { paneId: 'hc:t9', text: '  $ npm test\n✓ all green\n' })
+
+  // An empty screen is a real answer, not an error.
+  const blank = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ result: { read: {} } })]])
+  assert.deepEqual(await blank.worker.request('alma.herdr.read', { paneId: 'hc:t9' }), { paneId: 'hc:t9', text: '' })
+
+  // The bridge is capped well below Alma's own screen size.
+  const huge = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ result: { read: { text: 'x'.repeat(30000) } } })]])
+  const capped = await huge.worker.request('alma.herdr.read', { paneId: 'hc:t9' })
+  assert.equal(capped.text.length, 20000)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.read names a missing pane, an offline herdr and Alma\'s own refusal', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.herdr.read', { paneId: '  ' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.read', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'Herdr 离线，无法读取终端屏幕')
+
+  const gone = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'pane_not_found', message: 'no such pane' } })]])
+  assert.equal(await gone.worker.request('alma.herdr.read', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'no such pane')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ error: { code: 'pane_not_found' } })]])
+  assert.equal(await silent.worker.request('alma.herdr.read', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'Alma 无法读取这个终端会话')
+
+  const broken = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/rpc$/, () => ok({ nothing: true })]])
+  assert.equal(await broken.worker.request('alma.herdr.read', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'Alma 返回的终端屏幕无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([
