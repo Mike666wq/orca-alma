@@ -590,6 +590,13 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .board-card-view { color: var(--accent); }
 .board-card-run.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
 .board-card-actions button:disabled, .board-card-actions select:disabled { opacity: .5; }
+.board-add-open { justify-self: start; padding: 1px 8px; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; }
+.board-add-form { display: grid; gap: 4px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.board-add-form input, .board-add-form textarea { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font: inherit; font-size: 11px; }
+.board-add-form textarea { resize: vertical; min-height: 40px; }
+.board-add-form .herdr-form-actions { justify-content: flex-end; }
+.board-add-submit { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.board-add-submit:disabled { opacity: .55; }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

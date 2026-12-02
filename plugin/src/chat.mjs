@@ -64,7 +64,7 @@ const state = {
     // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
     // board keeps its cards, so reopening it never asks Alma again.
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
-    boardCardBusy: '', boardCardConfirm: '',
+    boardCardBusy: '', boardCardConfirm: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
     swarms: null, swarmLoading: false, swarmError: '',
@@ -1967,7 +1967,86 @@ function boardCardsBox(board) {
     for (const card of inColumn) column.append(boardCard(card, board))
     box.append(column)
   }
+  box.append(boardAddBox(board))
   return box
+}
+
+// Adding a card is the only board create the panel offers, and it always lands in To do, so it
+// never starts an agent.
+function boardAddBox(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardAdd !== board.id) {
+    const open = button('＋ 加卡片', 'board-add-open', () => {
+      dialogState.boardAdd = board.id
+      dialogState.boardAddError = ''
+      renderBoards()
+    })
+    open.setAttribute('aria-label', `给 ${board.name} 加一张卡片`)
+    return open
+  }
+  const form = make('form', '', 'board-add-form')
+  const title = make('input', '', 'board-add-title')
+  title.type = 'text'
+  title.maxLength = 200
+  title.placeholder = '卡片标题'
+  title.setAttribute('aria-label', '卡片标题')
+  title.value = dialogState.boardAddTitle
+  title.oninput = () => { dialogState.boardAddTitle = title.value }
+  const body = make('textarea', '', 'board-add-body')
+  body.rows = 2
+  body.maxLength = 20000
+  body.placeholder = '补充说明（可选）'
+  body.setAttribute('aria-label', '卡片内容')
+  body.value = dialogState.boardAddBody
+  body.oninput = () => { dialogState.boardAddBody = body.value }
+  const error = make('div', dialogState.boardAddError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardAddError
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', '', () => {
+    dialogState.boardAdd = ''
+    dialogState.boardAddError = ''
+    dialogState.boardAddTitle = ''
+    dialogState.boardAddBody = ''
+    renderBoards()
+  })
+  const submit = button(dialogState.boardAddBusy ? '添加中…' : '添加', 'board-add-submit', () => void addBoardCard(board))
+  submit.type = 'button'
+  submit.disabled = dialogState.boardAddBusy
+  actions.append(cancel, submit)
+  form.append(title, body, error, actions)
+  form.onsubmit = event => { event.preventDefault(); void addBoardCard(board) }
+  return form
+}
+
+async function addBoardCard(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardAddBusy) return
+  const title = dialogState.boardAddTitle.trim()
+  const body = dialogState.boardAddBody.trim()
+  dialogState.boardAddError = ''
+  if (!title) {
+    dialogState.boardAddError = '先写下卡片标题'
+    renderBoards()
+    return
+  }
+  dialogState.boardAddBusy = true
+  renderBoards()
+  try {
+    const card = await call('alma.board.add', { boardId: board.id, title, ...(body && { body }) })
+    const cards = dialogState.boardCards[board.id] || []
+    dialogState.boardCards[board.id] = [...cards, card]
+    dialogState.boardAdd = ''
+    dialogState.boardAddTitle = ''
+    dialogState.boardAddBody = ''
+    showFeedback(`已添加「${card.title}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    dialogState.boardAddError = `添加卡片失败：${errorText(error)}`
+  } finally {
+    dialogState.boardAddBusy = false
+    renderBoards()
+  }
 }
 
 function boardRow(board) {
@@ -2581,6 +2660,11 @@ function openOrchestrationDialog() {
   dialogState.boardBusy = ''
   dialogState.boardCardBusy = ''
   dialogState.boardCardConfirm = ''
+  dialogState.boardAdd = ''
+  dialogState.boardAddTitle = ''
+  dialogState.boardAddBody = ''
+  dialogState.boardAddError = ''
+  dialogState.boardAddBusy = false
   dialogState.swarmError = ''
   dialogState.herdrError = ''
   dialogState.herdrOpen = {}
@@ -2606,6 +2690,11 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.boardBusy = ''
   state.orchestrationDialog.boardCardBusy = ''
   state.orchestrationDialog.boardCardConfirm = ''
+  state.orchestrationDialog.boardAdd = ''
+  state.orchestrationDialog.boardAddTitle = ''
+  state.orchestrationDialog.boardAddBody = ''
+  state.orchestrationDialog.boardAddError = ''
+  state.orchestrationDialog.boardAddBusy = false
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.herdrOpen = {}
   orchestrationDialog.close()
@@ -4134,6 +4223,11 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.boardBusy = ''
   state.orchestrationDialog.boardCardBusy = ''
   state.orchestrationDialog.boardCardConfirm = ''
+  state.orchestrationDialog.boardAdd = ''
+  state.orchestrationDialog.boardAddTitle = ''
+  state.orchestrationDialog.boardAddBody = ''
+  state.orchestrationDialog.boardAddError = ''
+  state.orchestrationDialog.boardAddBusy = false
   state.orchestrationDialog.boardOpen = {}
   closeHerdrForm()
 })

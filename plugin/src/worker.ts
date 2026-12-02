@@ -1025,6 +1025,26 @@ async function getBoardCards(base: string, boardId: string): Promise<AlmaBoardCa
   return result.cards.map(mapBoardCard).filter((card: AlmaBoardCard | null): card is AlmaBoardCard => card !== null)
 }
 
+// A new card joins Alma's To do column; the panel does not pass a column, so nothing starts.
+async function addBoardCard(base: string, input: { boardId?: unknown; title?: unknown; body?: unknown }): Promise<AlmaBoardCard> {
+  const boardId = required(input?.boardId, '看板 ID ').trim()
+  const title = required(input?.title, '卡片标题 ').trim()
+  if (title.length > 200) throw new Error('卡片标题太长了')
+  const body = typeof input?.body === 'string' ? input.body.trim() : ''
+  if (body.length > 20000) throw new Error('卡片内容太长了')
+  const result = await api<any>(base, `/api/boards/${encodeURIComponent(boardId)}/cards`, 'POST', json({
+    title,
+    body: body || undefined,
+    column: 'todo'
+  })).catch((error: unknown) => {
+    throw missing(error) ? new Error('看板不存在或已被删除') : error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法添加这张卡片')
+  const card = mapBoardCard(result?.card)
+  if (!card) throw new Error('Alma 返回的看板卡片无法读取')
+  return card
+}
+
 // Moving a card only changes its column; its place inside the column stays Alma's own.
 async function moveBoardCard(base: string, input: { cardId?: unknown; column?: unknown }): Promise<AlmaBoardCard> {
   const id = required(input?.cardId, '卡片 ID ').trim()
@@ -2300,6 +2320,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.run', async ({ cardId }) => {
     const base = await baseUrl(orca)
     return runBoardCard(base, cardId)
+  })
+  orca.panels.handle('alma.board.add', async input => {
+    const base = await baseUrl(orca)
+    return addBoardCard(base, input)
   })
   // Herdr's swarms, read-only: the roster, its counts, and whether herdr is reachable.
   orca.panels.handle('alma.swarms', async () => {

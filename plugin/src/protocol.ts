@@ -229,8 +229,8 @@ export type AlmaPlan = {
   updatedAt: string | null
 }
 // An Alma board: a task board whose cards each run in their own herdr chat. `counts` is Alma's own
-// per-column tally plus the cards waiting on the person. The panel reads boards, moves a card
-// between columns and may start one; creating and deleting boards stays in Alma.
+// per-column tally plus the cards waiting on the person. The panel reads boards, adds a card, moves
+// one between columns and may start one; editing and deleting cards stays in Alma.
 export type AlmaBoardCounts = { todo: number; doing: number; review: number; done: number; needsYou: number }
 export type AlmaBoard = {
   id: string
@@ -570,11 +570,12 @@ export type AlmaRequests = {
   'alma.routine.runs': { input: { id: string; limit?: number }; output: AlmaRoutineRun[] }
 
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
-  // moved between columns or started; its chat screen is read through alma.herdr.read.
+  // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.
   'alma.boards': { input: Record<string, never>; output: AlmaBoards }
   'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
   'alma.board.move': { input: { cardId: string; column: string }; output: AlmaBoardCard }
   'alma.board.run': { input: { cardId: string }; output: AlmaBoardCardRun }
+  'alma.board.add': { input: { boardId: string; title: string; body?: string }; output: AlmaBoardCard }
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
   'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }

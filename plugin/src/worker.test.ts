@@ -1746,6 +1746,41 @@ test('alma.board.run names a missing card, an unknown one, a top-level error and
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.board.add puts a trimmed card in To do and maps what Alma returns', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/boards\/b1\/cards$/, body => {
+      seen = body
+      return ok({ card: { id: 'c9', title: '补测试', body: '覆盖边界', column: 'todo', order: 4, agent: null, needsYou: false, error: null, chat: null } })
+    }]
+  ])
+  const card = await entry.worker.request('alma.board.add', { boardId: ' b1 ', title: '  补测试 ', body: '  覆盖边界  ' })
+  assert.deepEqual(seen, { title: '补测试', body: '覆盖边界', column: 'todo' })
+  assert.deepEqual(card, { id: 'c9', title: '补测试', body: '覆盖边界', column: 'todo', order: 4, agent: null, needsYou: false, error: null, chat: null })
+
+  // An empty body is dropped rather than sent, and the card still lands in To do.
+  const bare = await mount([...catalogRoutes(), [/^POST \/api\/boards\/b1\/cards$/, body => { seen = body; return ok({ card: { id: 'c10', title: '只写标题', column: 'todo' } }) }]])
+  await bare.worker.request('alma.board.add', { boardId: 'b1', title: '只写标题', body: '   ' })
+  assert.deepEqual(seen, { title: '只写标题', column: 'todo' })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.add names a missing board or title, long fields, a deleted board and an unreadable card', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.add', { boardId: ' ', title: 'x' }).catch((error: Error) => error.message), '看板 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.board.add', { boardId: 'b1', title: '  ' }).catch((error: Error) => error.message), '卡片标题 不能为空')
+  assert.equal(await entry.worker.request('alma.board.add', { boardId: 'b1', title: 'x'.repeat(201) }).catch((error: Error) => error.message), '卡片标题太长了')
+  assert.equal(await entry.worker.request('alma.board.add', { boardId: 'b1', title: 'x', body: 'y'.repeat(20001) }).catch((error: Error) => error.message), '卡片内容太长了')
+
+  const gone = await mount([...catalogRoutes(), [/^POST \/api\/boards\/gone\/cards$/, () => ({ status: 404, body: { error: 'Board not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.add', { boardId: 'gone', title: 'x' }).catch((error: Error) => error.message), '看板不存在或已被删除')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/boards\/b1\/cards$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.add', { boardId: 'b1', title: 'x' }).catch((error: Error) => error.message), 'Alma 返回的看板卡片无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
   const entry = await mount([
     ...catalogRoutes(),

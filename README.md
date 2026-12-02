@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.26.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.27.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -46,7 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
-| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it and a two-click **运行** to start it. See [Boards](#boards-看板). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task and a form to answer a choice waiting on its screen. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
@@ -530,14 +530,20 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
   the second posts `/api/boards/cards/:id/run` (`alma.board.run`). Alma answers with the card
   plus, when the chat could not start, a reason that is shown beside the board. Starting spends
   that agent's own quota, so only a card that is still `todo` or `doing` offers it.
+- **＋ 加卡片** under an expanded board adds a card to To do: a title (200 characters at most)
+  and an optional description (20000 at most). It posts `POST /api/boards/:id/cards` with
+  `{title, body?, column:'todo'}` (`alma.board.add`). An empty title is refused before anything
+  leaves the panel, and the new card is drawn at once while the boards reload for fresh counts.
+  A card is only ever added to To do, so adding never starts an agent.
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
-- **Nothing else writes**: there is no create, edit, send or delete button, and the worker builds
-  no other board route. A board without an id or name is dropped, counts are clamped to
-  non-negative integers, an unknown column reads as `todo`, and a card without an id or title is
-  dropped. Moving to a column Alma does not know reads
-  `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`.
+- **Nothing else writes**: there is no edit, send or delete button, and the worker builds no other
+  board route. A board without an id or name is dropped, counts are clamped to non-negative
+  integers, an unknown column reads as `todo`, and a card without an id or title is dropped.
+  Moving to a column Alma does not know reads
+  `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`, and a
+  deleted board reads the same for adding a card.
 
 ### Swarms and herdr (蜂群)
 
@@ -705,6 +711,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (boards and cards)
+        │       POST /api/boards/:id/cards                                    (adds a To do card)
         │       PATCH /api/boards/cards/:id · POST …/:id/run                   (moves or starts a card)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
         │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
@@ -875,6 +882,27 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.27.0 — adding a card to a board
+
+- An expanded board now ends with **＋ 加卡片**. A title and an optional description are posted as
+  `POST /api/boards/:id/cards` with `{title, body?, column:'todo'}` through the new
+  `alma.board.add` request; an empty title is refused in the panel, the new card is drawn in To do
+  at once, and the boards reload for fresh counts. Adding never starts an agent, because the card
+  always lands in To do.
+- The worker trims the title (200 characters at most) and the description (20000 at most), drops
+  an empty description rather than sending it, and maps Alma's answer back into the card the panel
+  draws. A deleted board reads `看板不存在或已被删除`, an unreadable answer reads
+  `Alma 返回的看板卡片无法读取`, and a long title or description is refused before it leaves the
+  panel. Editing, sending to and deleting a card still belong to Alma.
+- Verified 2026-12-02 from this tree: 94 plugin tests passed (two new: the trimmed title and
+  description, the dropped empty description and mapped card; and the missing board/title, long
+  title and description, deleted board and unreadable answer). TypeScript reported zero errors.
+  `orca plugin check` was valid with no errors or warnings. All twenty-four startup checks
+  passed; the board check now refuses an empty title locally, adds one card, proves the body and
+  title reach the worker and the card is drawn in To do, and still proves the cached collapse.
+  The live browser smoke run passed all 26 checks without writing to a board: this machine has no
+  boards, and the run asserts no move, start or add was sent.
 
 ### 0.26.0 — answering a choice on a chat's screen
 
@@ -1603,7 +1631,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0` and `v0.26.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0` and `v0.27.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
