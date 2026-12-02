@@ -1080,18 +1080,20 @@ test('alma.project.config.save merges the edited fields and keeps what it does n
   assert.deepEqual(calls.at(-2)!.body, {
     preferredAgents: ['Claude Code', 'Codex'],
     defaultModel: 'p:m2', defaultReasoningEffort: 'low',
-    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] }
+    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
+    completionTemplates: [{ name: '收尾', condition: '测试通过' }]
   })
   assert.deepEqual(info.config, {
     preferredAgents: ['Claude Code', 'Codex'], preferredSkills: [], defaultModel: 'p:m2', defaultReasoningEffort: 'low',
     restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
-    completionTemplates: [], updatedAt: Date.parse('2026-06-06T00:00:00.000Z')
+    completionTemplates: ['收尾'], updatedAt: Date.parse('2026-06-06T00:00:00.000Z')
   })
-  // Clearing the model and effort drops them; an untouched boundary is written back as it was.
+  // Clearing the model and effort drops them; an untouched boundary and template ride back as they were.
   await worker.request('alma.project.config.save', { workspaceId: 'w1', defaultModel: '', defaultReasoningEffort: '' })
   assert.deepEqual(calls.at(-2)!.body, {
     preferredAgents: ['Claude Code', 'Codex'],
-    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] }
+    restricted: { tools: ['Bash', 'Read'], models: [], agents: ['reviewer'], mcpServers: ['alma'] },
+    completionTemplates: [{ name: '收尾', condition: '测试通过' }]
   })
   const before = calls.length
   assert.equal(await worker.request('alma.project.config.save', { workspaceId: 'w1', defaultReasoningEffort: 'extreme' }).catch((error: Error) => error.message), '思考强度无效')
@@ -1270,8 +1272,15 @@ test('alma.orchestration reads the overview, recent runs and approvals into one 
     [/^GET \/api\/personal$/, () => ok({
       threadId: ' personal ',
       today: { spentUsd: '0.42', budgetUsd: 5, over: false },
-      running: 2,
-      pendingApprovals: 1
+      // Zero is an answer: the lists below must not replace these counters.
+      running: 0,
+      pendingApprovals: 0
+    })],
+    [/^GET \/api\/personal\/approvals$/, () => ok({
+      approvals: [
+        { id: 'a2', runId: 'r2', threadId: 't2', category: 'files', action: 'write', summary: 'Write report.md', createdAt: '2026-12-02T10:02:00Z' },
+        { threadId: 't2', category: 'files' }
+      ]
     })],
     [/^GET \/api\/personal\/runs$/, (body, url) => {
       assert.equal(url.searchParams.get('limit'), '20')
@@ -1292,9 +1301,9 @@ test('alma.orchestration reads the overview, recent runs and approvals into one 
   const data = await entry.worker.request('alma.orchestration', {})
   assert.equal(data.threadId, 'personal')
   assert.deepEqual(data.budget, { spentUsd: 0.42, budgetUsd: 5, over: false })
-  // Alma's own counters win; the runs only stand in when those are missing.
-  assert.equal(data.running, 2)
-  assert.equal(data.pendingApprovals, 1)
+  // Alma's own counters win, including a real zero; the lists only stand in when they are absent.
+  assert.equal(data.running, 0)
+  assert.equal(data.pendingApprovals, 0)
   // Newest first, with unreadable rows dropped and every field coerced for the frame.
   assert.deepEqual(data.runs.map(run => run.id), ['r1', 'r2'])
   assert.deepEqual(data.runs[0], {
@@ -1307,10 +1316,11 @@ test('alma.orchestration reads the overview, recent runs and approvals into one 
     startedAt: Date.parse('2026-12-02T09:00:00Z'), completedAt: Date.parse('2026-12-02T09:05:00Z'), threadId: '',
     costUsd: 0, steps: 0, error: '', lastStep: '', summary: 'All good'
   })
-  assert.deepEqual(data.approvals.map(approval => approval.id), ['a1'])
+  // The dedicated approvals read wins over the copy embedded in the runs answer.
+  assert.deepEqual(data.approvals.map(approval => approval.id), ['a2'])
   assert.deepEqual(data.approvals[0], {
-    id: 'a1', runId: 'r1', threadId: 't1', category: 'web', action: 'fetch',
-    summary: 'Open example.com', createdAt: Date.parse('2026-12-02T10:01:00Z')
+    id: 'a2', runId: 'r2', threadId: 't2', category: 'files', action: 'write',
+    summary: 'Write report.md', createdAt: Date.parse('2026-12-02T10:02:00Z')
   })
   assert.deepEqual(entry.worker.refusals, [])
 })

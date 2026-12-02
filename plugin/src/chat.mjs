@@ -1191,6 +1191,11 @@ function insertPrompt(prompt) {
 const runKindLabels = { routine: '例行', dispatch: '派发', inbound: '来信' }
 const runStatusLabels = { running: '运行中', done: '完成', failed: '失败', stopped: '已停止', waiting: '等待批准' }
 const approvalCategoryLabels = { web: '网页', browser: '浏览器', files: '文件', send: '发送', spend: '花费' }
+// A read that started before a write must not overwrite the write's optimistic state; a write that
+// arrives while a read is in flight queues one more read so the last answer on screen is fresh.
+let orchestrationRevision = 0
+let orchestrationQueued = false
+let confirmStopTimer = 0
 
 const formatMoment = value => {
   if (!value) return ''
@@ -1213,11 +1218,6 @@ const runDetail = run => run.error || run.lastStep || run.summary
 
 function populateDispatchModels() {
   const select = $('dispatch-model')
-  if (!select.options.length) {
-    const fallback = make('option', 'Alma 默认')
-    fallback.value = ''
-    select.append(fallback)
-  }
   const current = select.value
   const options = [['', 'Alma 默认'], ...state.models.map(model => [model.key, model.name || model.key])]
   select.replaceChildren(...options.map(([value, label]) => {
@@ -1237,6 +1237,8 @@ function runRow(run) {
   const main = button('', 'run-main', () => void openRunThread(run))
   main.disabled = !run.threadId
   main.title = run.threadId ? '在 Alma 中打开这次运行的会话' : ''
+  main.dataset.focusKey = `run-open:${run.id}`
+  main.setAttribute('aria-label', `${run.title}：在 Alma 中打开这次运行的会话`)
   main.append(make('span', run.title, 'run-title'))
   const meta = [
     runKindLabels[run.kind] || run.kind,
@@ -1253,6 +1255,8 @@ function runRow(run) {
     const confirming = dialogState.confirmStop === run.id
     const stop = button(dialogState.stopping === run.id ? '停止中…' : confirming ? '确认停止' : '停止', 'run-action', () => void requestStopRun(run))
     if (confirming) stop.dataset.confirm = 'true'
+    stop.dataset.focusKey = `run-stop:${run.id}`
+    stop.setAttribute('aria-label', `停止 ${run.title}`)
     stop.disabled = !!(dialogState.stopping || dialogState.deciding)
     actions.append(stop)
   }
@@ -1276,6 +1280,10 @@ function approvalRow(approval) {
   const actions = make('div', '', 'approval-actions')
   const allow = button(busy ? '…' : '允许', 'run-action approval-allow', () => void decideApproval(approval, true))
   const deny = button('拒绝', 'run-action', () => void decideApproval(approval, false))
+  allow.dataset.focusKey = `approval-allow:${approval.id}`
+  deny.dataset.focusKey = `approval-deny:${approval.id}`
+  allow.setAttribute('aria-label', `允许：${approval.summary || approval.action}`)
+  deny.setAttribute('aria-label', `拒绝：${approval.summary || approval.action}`)
   allow.disabled = deny.disabled = !!dialogState.deciding
   actions.append(allow, deny)
   row.append(body, actions)
@@ -1285,6 +1293,13 @@ function approvalRow(approval) {
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
+  // Replacing a row drops focus to <body>; put it back on the same control after the rebuild.
+  const focusedKey = orchestrationDialog.open ? document.activeElement?.dataset?.focusKey || '' : ''
+  const restoreFocus = () => {
+    if (!focusedKey) return
+    const target = document.querySelector(`[data-focus-key="${CSS.escape(focusedKey)}"]`)
+    if (target && target !== document.activeElement) target.focus()
+  }
   $('orchestration-error').textContent = dialogState.error
   $('orchestration-error').hidden = !dialogState.error
   $('dispatch-error').textContent = dialogState.dispatchError
@@ -1303,6 +1318,7 @@ function renderOrchestration() {
     $('orchestration-summary').textContent = dialogState.loading ? '正在读取…' : ''
     $('personal-approvals-block').hidden = true
     $('runs-list').replaceChildren(make('div', dialogState.loading ? '正在读取后台运行…' : '还没有后台运行。在上面派发一个任务。', 'nav-empty'))
+    restoreFocus()
     return
   }
   const summary = [`今日 ${formatCost(data.budget.spentUsd)}${data.budget.budgetUsd > 0 ? ` / ${formatCost(data.budget.budgetUsd)}` : ''}`]
@@ -1317,22 +1333,43 @@ function renderOrchestration() {
     : [make('div', '还没有后台运行。在上面派发一个任务。', 'nav-empty')]))
 }
 
+const orchestrationSignature = data => data ? JSON.stringify(data) : ''
+
 async function loadOrchestration({ quiet = false } = {}) {
   const dialogState = state.orchestrationDialog
-  if (dialogState.loading) return
+  if (dialogState.loading) {
+    // A write landed while this read was in flight: read once more when it finishes, so the last
+    // answer on screen is the fresh one.
+    orchestrationQueued = true
+    return
+  }
   dialogState.loading = true
+  const revision = orchestrationRevision
   if (!quiet) {
     dialogState.error = ''
     renderOrchestration()
   }
+  let changed = false
   try {
-    dialogState.data = await call('alma.orchestration')
-    dialogState.error = ''
+    const data = await call('alma.orchestration')
+    // A response that started before a write is stale; the queued read will replace it.
+    if (revision === orchestrationRevision) {
+      const signature = orchestrationSignature(data)
+      changed = signature !== dialogState.signature
+      dialogState.signature = signature
+      dialogState.data = data
+      dialogState.error = ''
+    }
   } catch (error) {
-    dialogState.error = errorText(error)
+    if (revision === orchestrationRevision) dialogState.error = errorText(error)
   } finally {
     dialogState.loading = false
-    renderOrchestration()
+    // An unchanged snapshot needs no rebuild, which would drop focus and interrupt a screen reader.
+    if (changed || !quiet) renderOrchestration()
+    if (orchestrationQueued) {
+      orchestrationQueued = false
+      void loadOrchestration({ quiet: true })
+    }
   }
 }
 
@@ -1365,6 +1402,7 @@ function openOrchestrationDialog() {
 function closeOrchestrationDialog() {
   if (state.orchestrationDialog.sending) return
   stopOrchestrationPoll()
+  clearTimeout(confirmStopTimer)
   state.orchestrationDialog.confirmStop = ''
   orchestrationDialog.close()
   $('open-orchestration').focus()
@@ -1373,6 +1411,12 @@ function closeOrchestrationDialog() {
 async function dispatchTask() {
   const dialogState = state.orchestrationDialog
   if (dialogState.sending) return
+  // The button is disabled while the budget is over; the keyboard shortcut must obey the same rule.
+  if (dialogState.data?.budget.over) {
+    dialogState.dispatchError = '今日预算已用完，明天再派发'
+    renderOrchestration()
+    return
+  }
   const task = $('dispatch-task').value.trim()
   const title = $('dispatch-title').value.trim()
   const model = $('dispatch-model').value
@@ -1390,6 +1434,7 @@ async function dispatchTask() {
     $('dispatch-task').value = ''
     $('dispatch-title').value = ''
     // Show the started run at once; a poll may be in flight, so the refresh below can be skipped.
+    orchestrationRevision++
     if (dialogState.data) {
       dialogState.data = {
         ...dialogState.data,
@@ -1410,19 +1455,34 @@ async function dispatchTask() {
 async function requestStopRun(run) {
   const dialogState = state.orchestrationDialog
   if (dialogState.stopping) return
-  // Two clicks: the first arms the run, the second stops it. A sandboxed frame cannot confirm.
+  // Two clicks: the first arms the run for a few seconds, the second stops it. A sandboxed frame
+  // cannot confirm, and an armed button must not stay armed while the person does something else.
   if (dialogState.confirmStop !== run.id) {
     dialogState.confirmStop = run.id
     renderOrchestration()
+    clearTimeout(confirmStopTimer)
+    confirmStopTimer = setTimeout(() => {
+      if (state.orchestrationDialog.confirmStop !== run.id) return
+      state.orchestrationDialog.confirmStop = ''
+      renderOrchestration()
+    }, 6000)
     return
   }
+  clearTimeout(confirmStopTimer)
   dialogState.confirmStop = ''
   dialogState.stopping = run.id
   dialogState.error = ''
   renderOrchestration()
   try {
-    await call('alma.personal.stop', { runId: run.id })
+    const result = await call('alma.personal.stop', { runId: run.id })
+    if (result?.stopped === false) {
+      // Alma found nothing to stop: the run finished on its own, so say so and reconcile.
+      showFeedback(`「${run.title}」已经结束`, true)
+      await loadOrchestration({ quiet: true })
+      return
+    }
     // Reflect the stop immediately; a quiet refresh may be skipped while a poll is in flight.
+    orchestrationRevision++
     if (dialogState.data) {
       dialogState.data = {
         ...dialogState.data,
@@ -1434,6 +1494,8 @@ async function requestStopRun(run) {
     await loadOrchestration({ quiet: true })
   } catch (error) {
     dialogState.error = errorText(error)
+    // A 404 means the row is stale; re-read so it does not keep offering a stop that cannot work.
+    await loadOrchestration({ quiet: true })
   } finally {
     dialogState.stopping = ''
     renderOrchestration()
@@ -1448,6 +1510,7 @@ async function decideApproval(approval, approve) {
   renderOrchestration()
   try {
     await call('alma.personal.decide', { id: approval.id, approve })
+    orchestrationRevision++
     if (dialogState.data) {
       dialogState.data = {
         ...dialogState.data,
@@ -1459,6 +1522,8 @@ async function decideApproval(approval, approve) {
     await loadOrchestration({ quiet: true })
   } catch (error) {
     dialogState.error = errorText(error)
+    // The card may already be settled elsewhere; re-read so it does not stay actionable.
+    await loadOrchestration({ quiet: true })
   } finally {
     dialogState.deciding = ''
     renderOrchestration()
@@ -2706,6 +2771,7 @@ $('dispatch-task').onkeydown = event => {
 orchestrationDialog.addEventListener('cancel', event => { if (state.orchestrationDialog.sending) event.preventDefault() })
 orchestrationDialog.addEventListener('close', () => {
   stopOrchestrationPoll()
+  clearTimeout(confirmStopTimer)
   state.orchestrationDialog.confirmStop = ''
 })
 $('close-project').onclick = closeProjectDialog

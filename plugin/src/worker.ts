@@ -456,6 +456,22 @@ async function getProjectInfo(base: string, id: string): Promise<AlmaProjectInfo
   }
 }
 
+// The configuration as Alma stores it, not the narrowed view the panel draws: `PUT project-config`
+// replaces the whole object, so a save must start from the raw row or it drops fields the panel does
+// not edit (completion templates, and anything a later Alma adds). `updatedAt` is Alma's to set.
+async function readRawProjectConfig(base: string, id: string): Promise<Record<string, unknown>> {
+  const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(id)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('项目不存在或已被删除') : error
+  })
+  const value = workspace?.projectConfig
+  const parsed = value && typeof value === 'object' ? value : typeof value === 'string' && value.trim() ? (() => {
+    try { return JSON.parse(value) } catch { return null }
+  })() : null
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  const { updatedAt: _updatedAt, ...rest } = parsed as Record<string, unknown>
+  return rest
+}
+
 // Alma's agent runtime as its own Agents view reads it: the coding CLIs discovered on this machine,
 // the managed profiles kept in settings (`agents.profiles`), and the task counters. `recent` entries
 // are not part of the reply: the panel shows profiles, not a task log.
@@ -683,24 +699,30 @@ function mapPersonalApproval(item: any): AlmaPersonalApproval | null {
 }
 
 async function getOrchestration(base: string): Promise<AlmaOrchestration> {
-  const [overview, listed] = await Promise.all([
+  const [overview, listed, pending] = await Promise.all([
     api<any>(base, '/api/personal'),
-    api<any>(base, '/api/personal/runs?limit=20')
+    api<any>(base, '/api/personal/runs?limit=20'),
+    // The dedicated approvals read is not capped by the runs limit; the embedded copy is the fallback
+    // for an Alma that does not serve it.
+    api<any>(base, '/api/personal/approvals').catch(() => null)
   ])
   const runs: AlmaPersonalRun[] = (Array.isArray(listed?.runs) ? listed.runs : [])
     .map(mapPersonalRun)
     .filter((run: AlmaPersonalRun | null): run is AlmaPersonalRun => run !== null)
     // Newest first, whatever order Alma answered in: the list is read as a timeline.
     .sort((a: AlmaPersonalRun, b: AlmaPersonalRun) => (b.startedAt || 0) - (a.startedAt || 0))
-  const approvals: AlmaPersonalApproval[] = (Array.isArray(listed?.approvals) ? listed.approvals : [])
+  const approvalRows = Array.isArray(pending?.approvals) ? pending.approvals : Array.isArray(listed?.approvals) ? listed.approvals : []
+  const approvals: AlmaPersonalApproval[] = approvalRows
     .map(mapPersonalApproval)
     .filter((approval: AlmaPersonalApproval | null): approval is AlmaPersonalApproval => approval !== null)
   const today = overview?.today && typeof overview.today === 'object' ? overview.today : {}
+  // A server `0` is an answer, not a missing field: only an absent counter falls back to the list.
+  const counter = (value: unknown, fallback: number) => value === undefined || value === null ? fallback : count(value)
   return {
     threadId: text(overview?.threadId).trim(),
     budget: { spentUsd: money(today.spentUsd), budgetUsd: money(today.budgetUsd), over: today.over === true },
-    running: count(overview?.running) || runs.filter(run => run.status === 'running').length,
-    pendingApprovals: count(overview?.pendingApprovals) || approvals.length,
+    running: counter(overview?.running, runs.filter(run => run.status === 'running').length),
+    pendingApprovals: counter(overview?.pendingApprovals, approvals.length),
     approvals,
     runs
   }
@@ -1485,14 +1507,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!Array.isArray(value)) throw new Error(`${name}必须是列表`)
       return [...new Set(value.filter(item => typeof item === 'string').map(item => item.trim()).filter(Boolean))].slice(0, 100)
     }
-    const current = await getProjectInfo(base, id)
-    const next: Record<string, unknown> = {
-      ...(current.config?.preferredAgents.length && { preferredAgents: current.config.preferredAgents }),
-      ...(current.config?.preferredSkills.length && { preferredSkills: current.config.preferredSkills }),
-      ...(current.config?.defaultModel && { defaultModel: current.config.defaultModel }),
-      ...(current.config?.defaultReasoningEffort && { defaultReasoningEffort: current.config.defaultReasoningEffort }),
-      ...(current.config?.restricted && { restricted: current.config.restricted })
-    }
+    // Start from Alma's raw configuration so fields the panel does not edit ride along untouched.
+    const next = await readRawProjectConfig(base, id)
+    const currentRestricted = next.restricted && typeof next.restricted === 'object' && !Array.isArray(next.restricted)
+      ? next.restricted as Record<string, unknown>
+      : {}
     const agents = list(preferredAgents, '常驻协作者')
     const skills = list(preferredSkills, '偏好技能')
     if (agents !== undefined) { if (agents.length) next.preferredAgents = agents; else delete next.preferredAgents }
@@ -1515,7 +1534,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const agentIds = list(restricted.agents, '允许的 agent')
       const servers = list(restricted.mcpServers, '允许的 MCP 服务器')
       const boundary = {
-        ...(current.config?.restricted || {}),
+        ...currentRestricted,
         ...(tools !== undefined && { tools }),
         ...(models !== undefined && { models }),
         ...(agentIds !== undefined && { agents: agentIds }),
