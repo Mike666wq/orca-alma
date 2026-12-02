@@ -72,6 +72,7 @@
             <div class="composer-tools">
               <div class="composer-left">
                 <button type="button" id="attach" class="attach" aria-label="附加文件" aria-expanded="false" title="附加本地文件（路径）">＋ 附件</button>
+                <button type="button" id="open-prompts" class="attach prompts-open" title="从 Alma 的提示词库插入">提示词</button>
                 <div id="attach-form" class="popover attach-form" hidden>
                   <label class="attach-field">
                     <span>本地文件路径</span>
@@ -261,6 +262,30 @@
       </section>
     </div>
     <p class="project-hint">数字来自 Alma 自己的用量统计，费用按 Alma 的模型价格估算。</p>
+  </dialog>
+  <dialog id="prompts-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>提示词</h2>
+        <span id="prompts-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="close-prompts" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div class="skills-tools">
+      <input id="prompt-search" type="search" placeholder="搜索提示词名称或内容" autocomplete="off">
+      <button type="button" id="prompt-new" class="prompt-new">＋ 新建</button>
+    </div>
+    <div id="prompts-error" class="dialog-error" role="alert" hidden></div>
+    <form id="prompt-form" class="prompt-form" hidden>
+      <label class="project-field"><span>名称</span><input id="prompt-name" type="text" maxlength="120" autocomplete="off" spellcheck="false"></label>
+      <label class="project-field"><span>内容</span><textarea id="prompt-content" rows="6" spellcheck="false"></textarea></label>
+      <div class="prompt-form-actions">
+        <button type="button" id="prompt-cancel">取消</button>
+        <button type="submit" id="prompt-submit">保存</button>
+      </div>
+    </form>
+    <div id="prompts-list" class="prompts-list" role="list"></div>
+    <p class="project-hint">提示词保存在 Alma 里；点一行插入输入框，占位符（如 {{topic}}）留给你自己替换。</p>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

@@ -9,7 +9,7 @@ import * as main from './worker'
 const base = 'http://alma.test'
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-type Route = { status?: number; body: unknown; contentType?: string }
+type Route = { status?: number; body: unknown; contentType?: string; empty?: boolean }
 // `body` is the JSON body for a JSON request and the raw bytes for an upload, so a test can check both.
 type Call = { url: string; path: string; method: string; body: unknown; headers: Record<string, string>; bytes?: Buffer }
 
@@ -92,7 +92,9 @@ async function mount(routes: [RegExp, Handler][], settings: Record<string, unkno
     // A byte body (an image from the gallery) is passed through untouched.
     const payload = typeof result.body === 'string' ? result.body : result.body instanceof Uint8Array ? result.body : JSON.stringify(result.body)
     const contentType = (result as { contentType?: string }).contentType || 'application/json'
-    return new Response(payload as BodyInit, { status: result.status ?? 200, headers: { 'content-type': contentType } })
+    // A 204 carries no body at all; Response refuses one even when it is empty.
+    const responseBody = (result as { empty?: boolean }).empty ? null : payload as BodyInit
+    return new Response(responseBody, { status: result.status ?? 200, headers: { 'content-type': contentType } })
   }) as typeof fetch
   const host = mockHost({ settings: { baseUrl: base, ...settings } })
   const worker = await mountWorker(main, { host })
@@ -1212,6 +1214,53 @@ test('alma.skill.toggle PUTs the one field Alma writes, and refresh re-scans the
   assert.equal(await entry.worker.request('alma.skill.toggle', { id: 'gone', enabled: true }).catch((error: Error) => error.message), '技能不存在或已被删除')
   const rescanned = await entry.worker.request('alma.skills.refresh', { workspacePath: '/tmp/orca-smoke' })
   assert.deepEqual(rescanned.map(skill => skill.id), ['r1'])
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.prompts lists the library, and save/delete write only the fields Alma writes', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/prompts$/, () => ok([
+      { id: 'p1', name: '  Review  ', content: 'Review this diff', sortOrder: 2, updatedAt: '2026-12-01T00:00:00.000Z' },
+      { id: 'p2', name: 'Explain', content: '', sortOrder: 0, updatedAt: null },
+      { name: 'no id' },
+      { id: 'no-name', name: '   ' }
+    ])],
+    [/^POST \/api\/prompts$/, body => {
+      if (body.name === 'Review') return { status: 400, body: { error: 'A prompt with this name already exists' } }
+      assert.deepEqual(body, { name: 'New one', content: 'Do the thing\nplease' })
+      return ok({ id: 'p9', name: 'New one', content: 'Do the thing\nplease', sortOrder: 5, updatedAt: '2026-12-02T00:00:00.000Z' }, 201)
+    }],
+    [/^PUT \/api\/prompts\/p9$/, body => ok({ id: 'p9', ...body, sortOrder: 5, updatedAt: '2026-12-02T01:00:00.000Z' })],
+    [/^PUT \/api\/prompts\/gone$/, () => ({ status: 404, body: { error: 'Prompt not found' } })],
+    [/^DELETE \/api\/prompts\/p9$/, () => ({ status: 204, body: null, empty: true })],
+    [/^DELETE \/api\/prompts\/gone$/, () => ({ status: 404, body: { error: 'Prompt not found' } })]
+  ])
+  const listed = await entry.worker.request('alma.prompts', {})
+  // A row without an id or a name cannot be drawn; the rest keep Alma's order and whitespace-trimmed names.
+  assert.deepEqual(listed.prompts.map(prompt => prompt.id), ['p1', 'p2'])
+  assert.deepEqual(listed.prompts[0], {
+    id: 'p1', name: 'Review', content: 'Review this diff', sortOrder: 2, updatedAt: Date.parse('2026-12-01T00:00:00.000Z')
+  })
+  assert.equal(listed.prompts[1].content, '')
+  assert.equal(listed.prompts[1].updatedAt, null)
+  // Create posts the two fields Alma's own prompt screen posts; update sends the id in the path, not the body.
+  const created = await entry.worker.request('alma.prompt.save', { name: ' New one ', content: 'Do the thing\nplease' })
+  assert.equal(created.id, 'p9')
+  assert.equal(created.name, 'New one')
+  const updated = await entry.worker.request('alma.prompt.save', { id: 'p9', name: 'Renamed', content: 'second' })
+  assert.equal(updated.name, 'Renamed')
+  assert.equal(updated.content, 'second')
+  // Alma's duplicate-name answer is surfaced as it sent it.
+  assert.equal(await entry.worker.request('alma.prompt.save', { name: 'Review', content: 'x' }).catch((error: Error) => error.message), 'A prompt with this name already exists')
+  assert.equal(await entry.worker.request('alma.prompt.save', { id: 'gone', name: 'x', content: 'y' }).catch((error: Error) => error.message), '提示词不存在或已被删除')
+  // Validation happens before anything reaches Alma.
+  assert.equal(await entry.worker.request('alma.prompt.save', bad<{ name: string; content: string }>({ name: '  ', content: 'x' })).catch((error: Error) => error.message), '提示词名称不能为空')
+  assert.equal(await entry.worker.request('alma.prompt.save', bad<{ name: string; content: string }>({ name: 'ok', content: ' \n ' })).catch((error: Error) => error.message), '提示词内容不能为空')
+  assert.equal(await entry.worker.request('alma.prompt.delete', bad<{ id: string }>({ id: ' ' })).catch((error: Error) => error.message), '提示词 ID 不能为空')
+  // A 204 from DELETE is success, not an unreadable reply.
+  assert.deepEqual(await entry.worker.request('alma.prompt.delete', { id: 'p9' }), { deleted: true })
+  assert.equal(await entry.worker.request('alma.prompt.delete', { id: 'gone' }).catch((error: Error) => error.message), '提示词不存在或已被删除')
   assert.deepEqual(entry.worker.refusals, [])
 })
 

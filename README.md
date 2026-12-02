@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.13.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.14.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -43,6 +43,7 @@ contain Alma; it only talks to it.
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
+| Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -403,6 +404,26 @@ switch (`GET /api/usage/stats?period=…`); nothing is cached between opens.
   is coerced to a non-negative number, so a missing field cannot reach the frame as
   `undefined`.
 
+### Prompt library
+
+**提示词** beside **＋ 附件** opens Alma's saved prompt library. Rows are Alma's own prompt
+templates, with a name and the first two lines of their text, searchable by both.
+
+- Clicking a row inserts its text into the composer — appended after anything already there,
+  separated by a blank line — and leaves the caret at the end. Anything in `{{braces}}` is
+  inserted as written; it is a placeholder for you to fill in, not something the panel
+  substitutes.
+- **＋ 新建** and **编辑** open the same small form: a name (up to 120 characters) and the
+  text. **保存** posts `POST /api/prompts` or, when editing, `PUT /api/prompts/:id` with the
+  two fields Alma's own prompt screen writes. Alma's duplicate-name answer is shown as it
+  sent it.
+- **删除** is two clicks: the first arms the button (`确认删除`) and nothing leaves Alma until
+  the second, because a sandboxed frame cannot open a confirm dialog. Only the prompted row
+  is deleted; nothing else is touched.
+- Every open re-reads the library (`GET /api/prompts`), and the list keeps Alma's order — a
+  create can change it, so the panel re-reads after saving instead of guessing where the new
+  row belongs.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -461,6 +482,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
+        │       GET  /api/prompts   POST /api/prompts   PUT /api/prompts/:id   DELETE /api/prompts/:id
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -504,7 +526,7 @@ the launching client's normal permission model; the bridge adds no prompts of it
 | Surface | Projects, threads, messages, models, stop, per-message versions/regenerate/branch | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
 | Needs `alma` CLI | No | Yes |
 | Needs Node on PATH | No (Orca's worker Node) | Yes (Orca starts `node bridge/server.mjs`) |
-| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `deepseek:deepseek-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; no Orca-launched agent exercised it |
+| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `mint/auto/deepseek-v4.1-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; no Orca-launched agent exercised it |
 
 ## Optional MCP bridge for agents Orca launches
 
@@ -614,6 +636,28 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.14.0 — prompt library
+
+- **提示词** beside **＋ 附件** opens Alma's saved prompt library: a searchable list of
+  templates, each inserted into the composer with one click, plus create, edit and delete.
+- Reads are `GET /api/prompts` on every open; writes are `POST /api/prompts` and
+  `PUT /api/prompts/:id` with the two fields Alma's own prompt screen posts, and
+  `DELETE /api/prompts/:id`. The worker trims the name, rejects an empty name or content
+  before anything reaches Alma, surfaces Alma's duplicate-name error as sent, and treats
+  DELETE's empty 204 as success. Delete takes two clicks, since a sandboxed frame cannot
+  show a confirm dialog.
+- Verified 2026-12-02: 57 plugin tests passed (one new: the list with rows that cannot be
+  drawn, create/update/delete, the duplicate-name error, the 404s and the validation). TypeScript
+  reported zero errors; `orca plugin check` was clean; all seventeen startup checks passed
+  (the new one inserts, creates, edits, two-click-deletes and searches); and the live browser
+  smoke run passed all 20 checks, including a new one that creates a prompt through the form,
+  reads it back from Alma, inserts it into the composer, renames it and deletes it — leaving
+  only the prompt it created removed (`08c-prompt-library.png`, `08d-prompt-edit.png` in the
+  ignored shots directory). The new composer chip pushed the model picker off a 400px frame
+  in the narrow check; the picker now anchors to the model control's left edge and is never
+  wider than it. The live run now picks `mint/auto/deepseek-v4.1-flash` (the routing group
+  this development session runs on) instead of the provider's bare default.
 
 ### 0.13.0 — usage statistics
 
@@ -1008,7 +1052,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0` and `v0.13.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0` and `v0.14.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

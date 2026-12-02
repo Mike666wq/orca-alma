@@ -11,6 +11,7 @@ const dialog = $('edit-dialog')
 const projectDialog = $('project-dialog')
 const skillsDialog = $('skills-dialog')
 const usageDialog = $('usage-dialog')
+const promptsDialog = $('prompts-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -41,6 +42,9 @@ const state = {
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
   // The usage dialog: Alma's own totals for the chosen period. Read on every open, never persisted.
   usageDialog: { period: 'week', usage: null, loading: false, error: '' },
+  // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
+  // the form is closed), and a delete that waits for a second click.
+  promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -1001,6 +1005,181 @@ function openUsageDialog() {
 function closeUsageDialog() {
   usageDialog.close()
   $('open-usage').focus()
+}
+
+// The prompt library: Alma's saved prompt templates. A row inserts its text into the composer, and
+// the form creates or updates one. Deleting waits for a second click, because a sandboxed frame
+// cannot show a confirm dialog. Every open re-reads the library; nothing is cached.
+const promptMatches = (prompt, query) => !query || `${prompt.name} ${prompt.content}`.toLowerCase().includes(query.toLowerCase())
+
+function promptRow(prompt) {
+  const dialogState = state.promptsDialog
+  const confirming = dialogState.confirmId === prompt.id
+  const row = make('div', '', 'prompt-row')
+  row.setAttribute('role', 'listitem')
+  const main = button('', 'prompt-main', () => insertPrompt(prompt))
+  main.setAttribute('aria-label', `插入提示词 ${prompt.name}`)
+  main.append(make('span', prompt.name, 'prompt-name'), make('span', prompt.content.trim() || '（空）', 'prompt-preview'))
+  const actions = make('div', '', 'prompt-actions')
+  const edit = button('编辑', 'prompt-action prompt-edit', () => openPromptForm(prompt))
+  edit.disabled = dialogState.saving
+  const remove = button(confirming ? '确认删除' : '删除', confirming ? 'prompt-action prompt-delete confirm' : 'prompt-action prompt-delete', () => void requestDeletePrompt(prompt))
+  if (confirming) remove.dataset.confirm = 'true'
+  remove.disabled = dialogState.saving
+  actions.append(edit, remove)
+  row.append(main, actions)
+  return row
+}
+
+function renderPrompts() {
+  const dialogState = state.promptsDialog
+  const editing = dialogState.editing !== null
+  $('prompt-form').hidden = !editing
+  $('prompts-list').hidden = editing
+  $('prompts-error').textContent = dialogState.error
+  $('prompts-error').hidden = !dialogState.error
+  $('prompt-submit').disabled = dialogState.saving
+  $('prompt-submit').textContent = dialogState.saving ? '保存中…' : '保存'
+  $('prompt-new').disabled = dialogState.saving
+  if (editing) return
+  const shown = dialogState.prompts.filter(prompt => promptMatches(prompt, dialogState.query))
+  const total = dialogState.prompts.length
+  $('prompts-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : total ? `${total} 个提示词${dialogState.query ? ` · 匹配 ${shown.length} 个` : ''}` : '还没有提示词'
+  $('prompts-list').replaceChildren(...(shown.length
+    ? shown.map(promptRow)
+    : [make('div', dialogState.loading ? '正在读取提示词…' : dialogState.query ? '没有匹配的提示词' : '还没有提示词。用 ＋ 新建 添加一个。', 'nav-empty')]))
+}
+
+async function loadPrompts() {
+  const dialogState = state.promptsDialog
+  if (dialogState.loading) return
+  dialogState.loading = true
+  dialogState.error = ''
+  renderPrompts()
+  try {
+    const result = await call('alma.prompts')
+    dialogState.prompts = result.prompts
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.loading = false
+    renderPrompts()
+  }
+}
+
+function openPromptsDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.promptsDialog
+  dialogState.error = ''
+  dialogState.query = ''
+  dialogState.editing = null
+  dialogState.confirmId = ''
+  $('prompt-search').value = ''
+  renderPrompts()
+  if (!promptsDialog.open) promptsDialog.showModal()
+  if (!dialogState.prompts.length && !dialogState.loading) void loadPrompts()
+  else $('prompt-search').focus()
+}
+
+function closePromptsDialog() {
+  if (state.promptsDialog.saving) return
+  state.promptsDialog.editing = null
+  state.promptsDialog.confirmId = ''
+  promptsDialog.close()
+  draft.focus()
+}
+
+function openPromptForm(prompt = null) {
+  const dialogState = state.promptsDialog
+  dialogState.editing = { id: prompt?.id || '' }
+  dialogState.error = ''
+  dialogState.confirmId = ''
+  $('prompt-name').value = prompt?.name || ''
+  $('prompt-content').value = prompt?.content || ''
+  renderPrompts()
+  $('prompt-name').focus()
+}
+
+function cancelPromptForm() {
+  state.promptsDialog.editing = null
+  state.promptsDialog.error = ''
+  renderPrompts()
+  $('prompt-search').focus()
+}
+
+async function savePrompt() {
+  const dialogState = state.promptsDialog
+  if (!dialogState.editing || dialogState.saving) return
+  const name = $('prompt-name').value.trim()
+  const content = $('prompt-content').value
+  if (!name) {
+    dialogState.error = '提示词名称不能为空'
+    renderPrompts()
+    $('prompt-name').focus()
+    return
+  }
+  if (!content.trim()) {
+    dialogState.error = '提示词内容不能为空'
+    renderPrompts()
+    $('prompt-content').focus()
+    return
+  }
+  const editingId = dialogState.editing.id
+  dialogState.saving = true
+  dialogState.error = ''
+  renderPrompts()
+  try {
+    const saved = await call('alma.prompt.save', { name, content, ...(editingId ? { id: editingId } : {}) })
+    dialogState.editing = null
+    showFeedback(`已保存提示词「${saved.name}」`)
+    // Re-read so the list is in Alma's own order, which a create can change.
+    await loadPrompts()
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.saving = false
+    renderPrompts()
+  }
+}
+
+async function requestDeletePrompt(prompt) {
+  const dialogState = state.promptsDialog
+  if (dialogState.saving) return
+  // The first click arms the row; the second deletes it. Nothing is removed on the first.
+  if (dialogState.confirmId !== prompt.id) {
+    dialogState.confirmId = prompt.id
+    renderPrompts()
+    return
+  }
+  dialogState.saving = true
+  dialogState.error = ''
+  renderPrompts()
+  try {
+    await call('alma.prompt.delete', { id: prompt.id })
+    dialogState.prompts = dialogState.prompts.filter(item => item.id !== prompt.id)
+    dialogState.confirmId = ''
+    showFeedback(`已删除提示词「${prompt.name}」`)
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.saving = false
+    renderPrompts()
+  }
+}
+
+function insertPrompt(prompt) {
+  const content = prompt.content.trim()
+  if (!content) return
+  const existing = draft.value.replace(/\s+$/, '')
+  draft.value = existing ? `${existing}\n\n${content}` : content
+  // The composer's own input handler saves the draft and resizes the box, exactly as typing would.
+  draft.dispatchEvent(new Event('input', { bubbles: true }))
+  promptsDialog.close()
+  draft.focus()
+  draft.setSelectionRange(draft.value.length, draft.value.length)
+  showFeedback(`已插入提示词「${prompt.name}」`)
 }
 
 function busy() {
@@ -2198,6 +2377,28 @@ for (const button of document.querySelectorAll('#usage-dialog .usage-periods but
   button.onclick = () => { if (!state.usageDialog.loading || state.usageDialog.period !== button.dataset.period) void loadUsage(button.dataset.period) }
 }
 usageDialog.addEventListener('cancel', () => { state.usageDialog.usage = null })
+$('open-prompts').onclick = openPromptsDialog
+$('close-prompts').onclick = closePromptsDialog
+$('prompt-new').onclick = () => openPromptForm()
+$('prompt-cancel').onclick = cancelPromptForm
+$('prompt-form').onsubmit = event => { event.preventDefault(); void savePrompt() }
+$('prompt-search').oninput = event => {
+  state.promptsDialog.query = event.target.value
+  renderPrompts()
+}
+promptsDialog.addEventListener('cancel', event => {
+  // Esc closes the form first, then the dialog; a save in flight is not interrupted.
+  if (state.promptsDialog.saving) {
+    event.preventDefault()
+    return
+  }
+  if (state.promptsDialog.editing !== null) {
+    event.preventDefault()
+    cancelPromptForm()
+    return
+  }
+  state.promptsDialog.confirmId = ''
+})
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
 $('tab-config').onclick = () => { setProjectTab('config'); renderProjectAgents() }
@@ -2261,7 +2462,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open || promptsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }

@@ -7,7 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
-  AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -89,7 +89,8 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object,
     return typeof error === 'string' ? error : typeof message === 'string' ? message : ''
   }
   if (!response.ok) throw new AlmaError(detail(result) || `Alma HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`, response.status)
-  if (result === null) throw new Error('Alma API 返回了无法读取的响应')
+  // DELETE answers 204 with no body: that is success, not an unreadable reply.
+  if (result === null && response.status !== 204) throw new Error('Alma API 返回了无法读取的响应')
   return result as T
 }
 
@@ -537,6 +538,52 @@ async function getSkills(base: string, workspacePath: string | undefined): Promi
     skills: mapSkills(list?.skills),
     personalPath: text(folder?.personalPath).trim() || null
   }
+}
+
+// Alma's prompt library: a name and its text, in Alma's own order. A template without a name cannot
+// be drawn, and without text it would insert nothing, so both are dropped rather than shown blank.
+function mapPrompt(item: any): AlmaPrompt | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  const name = text(item.name).trim()
+  if (!id || !name) return null
+  const updated = Date.parse(text(item.updatedAt))
+  return {
+    id,
+    name,
+    content: text(item.content),
+    sortOrder: Number.isFinite(Number(item.sortOrder)) ? Number(item.sortOrder) : 0,
+    updatedAt: Number.isFinite(updated) ? updated : null
+  }
+}
+
+async function getPrompts(base: string): Promise<AlmaPrompts> {
+  const list = await api<unknown>(base, '/api/prompts')
+  const rows = Array.isArray(list) ? list : (list as any)?.prompts
+  if (!Array.isArray(rows)) return { prompts: [] }
+  return { prompts: rows.map(mapPrompt).filter((prompt): prompt is AlmaPrompt => prompt !== null) }
+}
+
+// Alma's own prompt screen writes the same two fields. A duplicate name is its answer, not ours, so
+// the error text is surfaced as Alma sent it.
+async function savePrompt(base: string, input: { id?: string; name: string; content: string }): Promise<AlmaPrompt> {
+  const name = required(input.name, '提示词名称')
+  const content = required(input.content, '提示词内容')
+  if (name.length > 120) throw new Error('提示词名称最多 120 个字符')
+  const id = input.id ? required(input.id, '提示词 ID ') : ''
+  const path = id ? `/api/prompts/${encodeURIComponent(id)}` : '/api/prompts'
+  const saved = await api<any>(base, path, id ? 'PUT' : 'POST', { name: name.trim(), content }).catch((error: unknown) => {
+    throw missing(error) ? new Error('提示词不存在或已被删除') : error
+  })
+  const mapped = mapPrompt(saved)
+  if (!mapped) throw new Error('Alma 返回的提示词无法读取')
+  return mapped
+}
+
+async function deletePrompt(base: string, id: string): Promise<void> {
+  await api<unknown>(base, `/api/prompts/${encodeURIComponent(id)}`, 'DELETE').catch((error: unknown) => {
+    throw missing(error) ? new Error('提示词不存在或已被删除') : error
+  })
 }
 
 // Alma's usage screen totals, narrowed to what the panel draws. Every number is coerced: the endpoint
@@ -1428,6 +1475,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     const result = await api<{ skills?: unknown }>(base, '/api/skills/refresh', 'POST', json({ workspacePath: optional(workspacePath, '项目路径') }))
     return mapSkills(result?.skills)
+  })
+  // Alma's prompt library: read on every open, and the three writes its own screen makes.
+  orca.panels.handle('alma.prompts', async () => {
+    const base = await baseUrl(orca)
+    return getPrompts(base)
+  })
+  orca.panels.handle('alma.prompt.save', async ({ id, name, content }) => {
+    const base = await baseUrl(orca)
+    return savePrompt(base, { id: optional(id, '提示词 ID'), name, content })
+  })
+  orca.panels.handle('alma.prompt.delete', async ({ id }) => {
+    const base = await baseUrl(orca)
+    await deletePrompt(base, required(id, '提示词 ID '))
+    return { deleted: true as const }
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.

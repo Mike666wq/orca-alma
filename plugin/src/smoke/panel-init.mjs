@@ -213,6 +213,27 @@ const shim = mode => `(() => {
           { id: 's3', name: 'rescanned', description: '重新扫描到的技能', source: 'bundled', enabled: true, path: '/tmp/skills/rescanned', updatedAt: null, alwaysInject: false, allowedTools: [] }
         ]
         ` : ''}
+        ${mode === 'prompts' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.prompts ||= [
+          { id: 'p1', name: '代码审查', content: '请审查这段代码，指出风险：\\n{{code}}', sortOrder: 0, updatedAt: 1700000000000 },
+          { id: 'p2', name: '周报', content: '把本周工作整理成周报。', sortOrder: 1, updatedAt: null }
+        ]
+        if (name === 'alma.prompts') return { prompts: window.__smoke.prompts }
+        if (name === 'alma.prompt.save') {
+          const id = input?.id || ('p' + Date.now())
+          const saved = { id, name: input?.name || '', content: input?.content || '', sortOrder: 9, updatedAt: 1700000100000 }
+          const index = window.__smoke.prompts.findIndex(prompt => prompt.id === id)
+          if (index >= 0) window.__smoke.prompts[index] = saved
+          else window.__smoke.prompts.push(saved)
+          return saved
+        }
+        if (name === 'alma.prompt.delete') {
+          window.__smoke.prompts = window.__smoke.prompts.filter(prompt => prompt.id !== input?.id)
+          return { deleted: true }
+        }
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -245,7 +266,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -277,7 +298,8 @@ const labels = {
   project: 'project card, run configuration and agent list with a worker shim',
   skills: 'skill library with a worker shim',
   context: 'context usage meter and manual compaction with a worker shim',
-  usage: 'usage totals, period switch and daily columns with a worker shim'
+  usage: 'usage totals, period switch and daily columns with a worker shim',
+  prompts: 'prompt library with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1019,6 +1041,78 @@ async function checkUsage() {
   }
 }
 
+async function checkPrompts() {
+  const label = 'prompt library'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const rowNames = () => page.locator('#prompts-list .prompt-name').allTextContents()
+  try {
+    await page.goto(`${origin}/chat.html?mode=prompts`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#open-prompts')
+    const opened = await page.waitForFunction(() => document.querySelector('#prompts-dialog')?.open
+      && document.querySelectorAll('#prompts-list .prompt-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the library did not load into the dialog')
+    if ((await rowNames()).join(',') !== '代码审查,周报') return fail(`the rows are ${(await rowNames()).join(',')}`)
+    // Inserting puts the template into the composer, which is what the person then edits.
+    await page.locator('#prompts-list .prompt-row').first().locator('.prompt-main').click()
+    const inserted = await page.waitForFunction(() => !document.querySelector('#prompts-dialog')?.open
+      && document.querySelector('#draft')?.value.startsWith('请审查这段代码'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!inserted) return fail('the row did not insert its text into the composer')
+    await page.fill('#draft', '')
+    await page.dispatchEvent('#draft', 'input')
+    // A new prompt is created through the form, then read back from the shim's library.
+    await page.click('#open-prompts')
+    await page.waitForFunction(() => document.querySelectorAll('#prompts-list .prompt-row').length === 2, null, { timeout: 5000 })
+    await page.click('#prompt-new')
+    await page.fill('#prompt-name', 'Smoke prompt')
+    await page.fill('#prompt-content', 'line one\nline two')
+    await page.click('#prompt-submit')
+    const created = await page.waitForFunction(() => [...document.querySelectorAll('#prompts-list .prompt-name')]
+      .some(node => node.textContent === 'Smoke prompt'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!created) return fail('the saved prompt is not in the list')
+    const saveCall = (await asked('alma.prompt.save')).at(-1)?.[1]
+    if (saveCall?.name !== 'Smoke prompt' || saveCall?.content !== 'line one\nline two') return fail(`the save sent ${JSON.stringify(saveCall)}`)
+    // Editing an existing row updates it in place.
+    const editRow = page.locator('#prompts-list .prompt-row', { hasText: 'Smoke prompt' })
+    await editRow.locator('.prompt-edit').click()
+    if ((await page.inputValue('#prompt-name')) !== 'Smoke prompt') return fail('the edit form did not fill with the row')
+    await page.fill('#prompt-name', 'Smoke prompt edited')
+    await page.click('#prompt-submit')
+    const edited = await page.waitForFunction(() => [...document.querySelectorAll('#prompts-list .prompt-name')]
+      .some(node => node.textContent === 'Smoke prompt edited'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!edited) return fail('the edit did not update the row')
+    if ((await asked('alma.prompt.save')).at(-1)?.[1]?.id === undefined) return fail('the edit saved without an id')
+    // Deleting is two clicks: the first only arms the button.
+    const deleteRow = page.locator('#prompts-list .prompt-row', { hasText: 'Smoke prompt edited' })
+    await deleteRow.locator('.prompt-delete').click()
+    if (!(await deleteRow.locator('.prompt-delete').textContent())?.includes('确认删除')) return fail('the first click did not ask to confirm')
+    if ((await asked('alma.prompt.delete')).length) return fail('the first click already deleted')
+    await deleteRow.locator('.prompt-delete').click()
+    const removed = await page.waitForFunction(() => [...document.querySelectorAll('#prompts-list .prompt-name')]
+      .every(node => node.textContent !== 'Smoke prompt edited'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!removed) return fail('the row is still listed after deleting')
+    if (!(await asked('alma.prompt.delete')).length) return fail('the delete never reached the worker')
+    // The search box narrows the rows by name and content.
+    await page.fill('#prompt-search', '周报')
+    const searched = await page.waitForFunction(() => document.querySelectorAll('#prompts-list .prompt-row').length === 1
+      && document.querySelector('#prompts-list .prompt-name')?.textContent === '周报', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!searched) return fail('the search did not narrow the rows')
+    await page.click('#close-prompts')
+    if (await page.locator('#prompts-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: rows, insert, create, edit, two-click delete and search reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1033,6 +1127,7 @@ try {
   await checkSkills()
   await checkContext()
   await checkUsage()
+  await checkPrompts()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

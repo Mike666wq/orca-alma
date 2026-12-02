@@ -124,6 +124,16 @@ export type AlmaSkill = {
 // The same skill plus its markdown body, which only the detail endpoint returns.
 export type AlmaSkillDetail = AlmaSkill & { body: string }
 export type AlmaSkills = { skills: AlmaSkill[]; personalPath: string | null }
+// A saved prompt template from Alma's prompt library: a name and its text. `content` is inserted into
+// the composer as written; any `{{placeholder}}` is left for the person to fill in.
+export type AlmaPrompt = {
+  id: string
+  name: string
+  content: string
+  sortOrder: number
+  updatedAt: number | null
+}
+export type AlmaPrompts = { prompts: AlmaPrompt[] }
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -306,6 +316,10 @@ export type AlmaRequests = {
   'alma.skill.toggle': { input: { id: string; enabled: boolean }; output: AlmaSkill }
   // Re-scan the skill folders, as Alma's own refresh does after files change on disk.
   'alma.skills.refresh': { input: { workspacePath?: string }; output: AlmaSkill[] }
+  // Alma's prompt library, and the writes its own prompt screen makes.
+  'alma.prompts': { input: Record<string, never>; output: AlmaPrompts }
+  'alma.prompt.save': { input: { id?: string; name: string; content: string }; output: AlmaPrompt }
+  'alma.prompt.delete': { input: { id: string }; output: { deleted: true } }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

@@ -164,11 +164,15 @@ try {
   await step('a model is picked for the new chat', async () => {
     await page.click('#choose-model')
     await page.waitForSelector('#models .model-option')
+    // Pick the routing-group model this session runs on (`mint/auto/deepseek-v4.1-flash`), not the
+    // provider's bare default. The search matches the key, the name and the provider.
+    await page.fill('#model-search', 'deepseek-v4.1-flash')
     const options = page.locator('#models .model-option')
-    assert(await options.count() >= 2, 'no models listed besides the default')
-    await options.nth(1).click()
+    assert(await options.count() >= 1, 'the routing model is not in the picker')
+    await options.first().click()
     report.requestedModel = (await text('#model-label')).trim()
     assert(report.requestedModel && report.requestedModel !== 'Alma 默认模型', `model label ${report.requestedModel}`)
+    assert(report.requestedModel.toLowerCase().includes('v4.1'), `picked ${report.requestedModel}`)
     return report.requestedModel
   })
 
@@ -453,6 +457,79 @@ try {
     await shot('08b-usage-year')
     await page.click('#close-usage')
     return { week: asked.result.summary.totalTokens, year: year.result.summary.totalTokens, models: asked.result.models.length }
+  })
+
+  await step('prompt library creates, inserts, edits and deletes a prompt through Alma', async () => {
+    const name = `orca-smoke-${stamp}`
+    const editedName = `${name}-edited`
+    const content = 'ORCA-PROMPT-OK\n第二行'
+    const listAlma = async () => (await (await fetch(`${baseUrl}/api/prompts`)).json())
+    const before = await listAlma()
+    let id = ''
+    try {
+      // Start from an empty draft so the inserted template can be compared exactly.
+      await page.fill('#draft', '')
+      const listedMark = await mark()
+      await page.click('#open-prompts')
+      const listed = await settled('alma.prompts', listedMark)
+      assert(listed?.ok, `alma.prompts failed: ${listed?.error}`)
+      assert(listed.result.prompts.length === before.length, `the dialog lists ${listed.result.prompts.length} of ${before.length}`)
+      // Create through the form; Alma stores exactly the two fields its own prompt screen posts.
+      await page.click('#prompt-new')
+      await page.fill('#prompt-name', name)
+      await page.fill('#prompt-content', content)
+      const savedMark = await mark()
+      await page.click('#prompt-submit')
+      const saved = await settled('alma.prompt.save', savedMark)
+      assert(saved?.ok && saved.input.name === name && saved.input.content === content, `save ${JSON.stringify(saved?.input)}`)
+      id = saved.result.id
+      await page.waitForFunction(expected => [...document.querySelectorAll('#prompts-list .prompt-name')]
+        .some(node => node.textContent === expected), name, { timeout: 10000 })
+      const stored = (await listAlma()).find(prompt => prompt.id === id)
+      assert(stored?.content === content, `Alma stored ${JSON.stringify(stored)}`)
+      await shot('08c-prompt-library')
+      // Inserting puts the template into the composer, then the draft goes back to empty.
+      await page.locator('#prompts-list .prompt-row', { hasText: name }).locator('.prompt-main').click()
+      await page.waitForFunction(() => !document.querySelector('#prompts-dialog')?.open, null, { timeout: 10000 })
+      assert(await page.inputValue('#draft') === content, 'the row did not insert its text')
+      await page.fill('#draft', '')
+      // Edit through the row's form and confirm Alma kept the new name on the same id.
+      await page.click('#open-prompts')
+      await page.waitForFunction(expected => [...document.querySelectorAll('#prompts-list .prompt-name')]
+        .some(node => node.textContent === expected), name, { timeout: 10000 })
+      await page.locator('#prompts-list .prompt-row', { hasText: name }).locator('.prompt-edit').click()
+      assert(await page.inputValue('#prompt-name') === name, 'the edit form did not fill with the row')
+      await page.fill('#prompt-name', editedName)
+      const editMark = await mark()
+      await page.click('#prompt-submit')
+      const edited = await settled('alma.prompt.save', editMark)
+      assert(edited?.ok && edited.input.id === id, `edit ${JSON.stringify(edited?.input)}`)
+      const renamed = (await listAlma()).find(prompt => prompt.id === id)
+      assert(renamed?.name === editedName, `Alma stored ${JSON.stringify(renamed)}`)
+      await page.waitForFunction(expected => [...document.querySelectorAll('#prompts-list .prompt-name')]
+        .some(node => node.textContent === expected), editedName, { timeout: 10000 })
+      await shot('08d-prompt-edit')
+      // Delete takes two clicks: the first arms the row and nothing leaves until the second.
+      const row = page.locator('#prompts-list .prompt-row', { hasText: editedName })
+      await row.locator('.prompt-delete').click()
+      await page.waitForFunction(() => [...document.querySelectorAll('#prompts-list .prompt-delete')]
+        .some(node => node.textContent === '确认删除'), null, { timeout: 5000 })
+      assert((await listAlma()).some(prompt => prompt.id === id), 'the prompt left Alma on the first click')
+      const deleteMark = await mark()
+      await row.locator('.prompt-delete').click()
+      const deleted = await settled('alma.prompt.delete', deleteMark)
+      assert(deleted?.ok && deleted.input.id === id, `delete ${JSON.stringify(deleted?.input)}`)
+      assert(!(await listAlma()).some(prompt => prompt.id === id), 'the prompt is still in Alma')
+      id = ''
+      await page.waitForFunction(() => ![...document.querySelectorAll('#prompts-list .prompt-name')]
+        .some(node => node.textContent?.endsWith('-edited')), null, { timeout: 10000 })
+      await page.click('#close-prompts')
+      return { created: name, edited: editedName, deleted: true }
+    } finally {
+      // Only the prompt this step created is removed; anything that was there before stays.
+      if (id) await fetch(`${baseUrl}/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => undefined)
+      if (await page.locator('#prompts-dialog[open]').count()) await page.click('#close-prompts').catch(() => undefined)
+    }
   })
 
   let retryId
