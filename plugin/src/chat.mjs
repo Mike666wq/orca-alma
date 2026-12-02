@@ -64,6 +64,7 @@ const state = {
     // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
     // board keeps its cards, so reopening it never asks Alma again.
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
+    boardCardBusy: '', boardCardConfirm: '',
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
     swarms: null, swarmLoading: false, swarmError: '',
@@ -1545,6 +1546,7 @@ const approvalCategoryLabels = { web: '网页', browser: '浏览器', files: '�
 let orchestrationRevision = 0
 let orchestrationQueued = false
 let confirmStopTimer = 0
+let boardConfirmTimer = 0
 
 const formatMoment = value => {
   if (!value) return ''
@@ -1842,7 +1844,9 @@ function renderRoutines() {
 const boardColumns = [['todo', '待办'], ['doing', '进行'], ['review', '评审'], ['done', '完成']]
 const boardStatusLabels = { working: '工作中', blocked: '等待你', done: '完成', unknown: '状态未知', gone: '会话已关闭' }
 
-function boardCard(card) {
+function boardCard(card, board) {
+  const dialogState = state.orchestrationDialog
+  const busy = dialogState.boardCardBusy === card.id
   const node = make('div', '', 'board-card')
   node.append(make('div', card.title, 'board-card-title'))
   const meta = make('div', '', 'board-card-meta')
@@ -1855,10 +1859,96 @@ function boardCard(card) {
     meta.append(make('span', '无会话', 'board-card-status'))
   }
   if (card.needsYou) meta.append(make('span', '需要你', 'board-needs'))
+  // The chat behind a card opens in the same read-only screen dialog the 终端会话 list uses; its
+  // composer there can hand that chat the next task.
+  if (card.chat) {
+    const view = button('查看', 'board-card-view', () => openHerdrScreen({ paneId: card.chat.paneId, tab: card.title, agent: card.chat.agent }))
+    view.setAttribute('aria-label', `查看 ${card.title} 的终端屏幕`)
+    meta.append(view)
+  }
   node.append(meta)
   if (card.body) node.append(make('div', card.body, 'board-card-body'))
   if (card.error) node.append(make('div', card.error, 'board-card-error'))
+  const actions = make('div', '', 'board-card-actions')
+  const move = make('select', '', 'board-card-move')
+  move.setAttribute('aria-label', `移动 ${card.title}`)
+  for (const [key, label] of boardColumns) {
+    const option = make('option', label)
+    option.value = key
+    move.append(option)
+  }
+  move.value = card.column
+  move.disabled = !!dialogState.boardCardBusy
+  move.onchange = () => void moveBoardCard(card, board, move.value)
+  actions.append(move)
+  // Running a card starts or continues its chat, which spends that agent's quota; only a card that
+  // is still to do or in progress offers it, and it takes two clicks.
+  if (card.column === 'todo' || card.column === 'doing') {
+    const confirming = dialogState.boardCardConfirm === card.id
+    const run = button(confirming ? '确认运行' : '运行', 'board-card-run', () => void requestRunBoardCard(card, board))
+    run.disabled = !!dialogState.boardCardBusy
+    if (confirming) run.classList.add('confirm')
+    run.setAttribute('aria-label', confirming ? `确认运行 ${card.title}` : `运行 ${card.title}`)
+    actions.append(run)
+  }
+  node.append(actions)
+  if (busy) node.classList.add('busy')
   return node
+}
+
+async function moveBoardCard(card, board, column) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCardBusy || column === card.column) return
+  dialogState.boardCardBusy = card.id
+  dialogState.boardError = ''
+  renderBoards()
+  try {
+    const moved = await call('alma.board.move', { cardId: card.id, column })
+    const cards = dialogState.boardCards[board.id]
+    if (cards) dialogState.boardCards[board.id] = cards.map(item => (item.id === moved.id ? moved : item))
+    showFeedback(`已把「${moved.title}」移到${boardColumns.find(([key]) => key === moved.column)?.[1] || moved.column}`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    dialogState.boardError = `移动卡片失败：${errorText(error)}`
+  } finally {
+    dialogState.boardCardBusy = ''
+    renderBoards()
+  }
+}
+
+async function requestRunBoardCard(card, board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCardBusy) return
+  // Two clicks: the first arms the card for a few seconds, the second asks Alma to start it.
+  if (dialogState.boardCardConfirm !== card.id) {
+    dialogState.boardCardConfirm = card.id
+    renderBoards()
+    clearTimeout(boardConfirmTimer)
+    boardConfirmTimer = setTimeout(() => {
+      if (state.orchestrationDialog.boardCardConfirm !== card.id) return
+      state.orchestrationDialog.boardCardConfirm = ''
+      renderBoards()
+    }, 5000)
+    return
+  }
+  clearTimeout(boardConfirmTimer)
+  dialogState.boardCardConfirm = ''
+  dialogState.boardCardBusy = card.id
+  dialogState.boardError = ''
+  renderBoards()
+  try {
+    const result = await call('alma.board.run', { cardId: card.id })
+    const cards = dialogState.boardCards[board.id]
+    if (cards) dialogState.boardCards[board.id] = cards.map(item => (item.id === result.card.id ? result.card : item))
+    if (result.error) dialogState.boardError = `运行卡片失败：${result.error}`
+    else showFeedback(`已开始运行「${result.card.title}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    dialogState.boardError = `运行卡片失败：${errorText(error)}`
+  } finally {
+    dialogState.boardCardBusy = ''
+    renderBoards()
+  }
 }
 
 function boardCardsBox(board) {
@@ -1874,7 +1964,7 @@ function boardCardsBox(board) {
     column.dataset.column = key
     const inColumn = cards.filter(card => card.column === key)
     column.append(make('div', `${label} · ${inColumn.length}`, 'board-column-head'))
-    for (const card of inColumn) column.append(boardCard(card))
+    for (const card of inColumn) column.append(boardCard(card, board))
     box.append(column)
   }
   return box
@@ -2434,6 +2524,8 @@ function openOrchestrationDialog() {
   dialogState.boardCards = {}
   dialogState.boardOpen = {}
   dialogState.boardBusy = ''
+  dialogState.boardCardBusy = ''
+  dialogState.boardCardConfirm = ''
   dialogState.swarmError = ''
   dialogState.herdrError = ''
   dialogState.herdrOpen = {}
@@ -2453,9 +2545,12 @@ function closeOrchestrationDialog() {
   if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) return
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
+  clearTimeout(boardConfirmTimer)
   state.orchestrationDialog.confirmStop = ''
   state.orchestrationDialog.routineConfirm = ''
   state.orchestrationDialog.boardBusy = ''
+  state.orchestrationDialog.boardCardBusy = ''
+  state.orchestrationDialog.boardCardConfirm = ''
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.herdrOpen = {}
   orchestrationDialog.close()
@@ -3973,10 +4068,13 @@ orchestrationDialog.addEventListener('cancel', event => {
 orchestrationDialog.addEventListener('close', () => {
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
+  clearTimeout(boardConfirmTimer)
   state.orchestrationDialog.confirmStop = ''
   resetSteer()
   state.orchestrationDialog.routineConfirm = ''
   state.orchestrationDialog.boardBusy = ''
+  state.orchestrationDialog.boardCardBusy = ''
+  state.orchestrationDialog.boardCardConfirm = ''
   state.orchestrationDialog.boardOpen = {}
   closeHerdrForm()
 })

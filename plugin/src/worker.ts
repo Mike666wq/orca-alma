@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
-  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
+  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrSend,
@@ -1023,6 +1023,33 @@ async function getBoardCards(base: string, boardId: string): Promise<AlmaBoardCa
   })
   if (!Array.isArray(result?.cards)) throw new Error('Alma 返回的看板卡片无法读取')
   return result.cards.map(mapBoardCard).filter((card: AlmaBoardCard | null): card is AlmaBoardCard => card !== null)
+}
+
+// Moving a card only changes its column; its place inside the column stays Alma's own.
+async function moveBoardCard(base: string, input: { cardId?: unknown; column?: unknown }): Promise<AlmaBoardCard> {
+  const id = required(input?.cardId, '卡片 ID ').trim()
+  const column = required(input?.column, '看板列 ').trim()
+  if (!boardColumnNames.has(column)) throw new Error('看板列只能是 todo、doing、review 或 done')
+  const result = await api<any>(base, `/api/boards/cards/${encodeURIComponent(id)}`, 'PATCH', json({ column })).catch((error: unknown) => {
+    throw missing(error) ? new Error('卡片不存在或已被删除') : error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法移动这张卡片')
+  const card = mapBoardCard(result?.card)
+  if (!card) throw new Error('Alma 返回的看板卡片无法读取')
+  return card
+}
+
+// Starting a card launches or continues its own herdr chat, so it spends that agent's quota. When
+// the chat cannot start, Alma still answers with the card and puts the reason in `error`.
+async function runBoardCard(base: string, cardId: unknown): Promise<AlmaBoardCardRun> {
+  const id = required(cardId, '卡片 ID ').trim()
+  const result = await api<any>(base, `/api/boards/cards/${encodeURIComponent(id)}/run`, 'POST', json({})).catch((error: unknown) => {
+    throw missing(error) ? new Error('卡片不存在或已被删除') : error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法运行这张卡片')
+  const card = mapBoardCard(result?.card)
+  if (!card) throw new Error('Alma 返回的看板卡片无法读取')
+  return { card, error: text(result.error).trim() || null }
 }
 
 // Swarms are read-only here: Alma's own swarm panel adds, posts, ends and kills members, and those
@@ -2216,6 +2243,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.cards', async ({ boardId }) => {
     const base = await baseUrl(orca)
     return getBoardCards(base, boardId)
+  })
+  orca.panels.handle('alma.board.move', async input => {
+    const base = await baseUrl(orca)
+    return moveBoardCard(base, input)
+  })
+  orca.panels.handle('alma.board.run', async ({ cardId }) => {
+    const base = await baseUrl(orca)
+    return runBoardCard(base, cardId)
   })
   // Herdr's swarms, read-only: the roster, its counts, and whether herdr is reachable.
   orca.panels.handle('alma.swarms', async () => {

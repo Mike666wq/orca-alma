@@ -577,6 +577,13 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .board-card-status[data-state="done"] { color: var(--good); }
 .board-card-body { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .board-card-error { color: var(--danger); font-size: 10.5px; overflow-wrap: anywhere; }
+.board-card.busy { opacity: .6; }
+.board-card-actions { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+.board-card-actions select.board-card-move { width: auto; flex: none; padding: 1px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--muted); font-size: 10px; }
+.board-card-view, .board-card-run { padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; }
+.board-card-view { color: var(--accent); }
+.board-card-run.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.board-card-actions button:disabled, .board-card-actions select:disabled { opacity: .5; }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

@@ -291,6 +291,24 @@ const shim = mode => `(() => {
             { id: 'c3', title: '发布 0.18.0', body: '', column: 'done', order: 0, agent: null, needsYou: false, error: '打包失败', chat: null }
           ]
         }
+        window.__smoke.boardMoves ||= []
+        if (name === 'alma.board.move') {
+          window.__smoke.boardMoves.push(input)
+          const base = {
+            c1: { id: 'c1', title: '修复登录', body: '复现并修复登录失败', agent: 'claude', needsYou: true, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: '修复登录' } },
+            c2: { id: 'c2', title: '写文档', body: '', agent: 'claude', needsYou: false, error: null, chat: null }
+          }[input?.cardId]
+          if (!base) throw new Error('卡片不存在')
+          return { ...base, column: input?.column, order: 0 }
+        }
+        window.__smoke.boardRuns ||= []
+        if (name === 'alma.board.run') {
+          window.__smoke.boardRuns.push(input)
+          if (input?.cardId !== 'c1') throw new Error('卡片不存在')
+          return { card: { id: 'c1', title: '修复登录', body: '复现并修复登录失败', column: 'doing', order: 0, agent: 'claude', needsYou: false, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'working', title: '修复登录' } }, error: null }
+        }
+        // A board card's chat screen opens in the same read-only dialog the 终端会话 list uses.
+        if (name === 'alma.herdr.read') return { paneId: input?.paneId, text: 'card screen' }
         ` : ''}
         ${mode === 'herdr' ? `
         if (name === 'alma.models') return []
@@ -512,7 +530,7 @@ const labels = {
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
-  boards: 'read-only boards, per-column cards and needs-you with a worker shim',
+  boards: 'boards, per-column cards, a card screen, move and two-click run with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen and its composer with a worker shim'
 }
@@ -1628,6 +1646,39 @@ async function checkBoards() {
     if (!doingText.includes('修复登录') || !doingText.includes('需要你') || !doingText.includes('等待你')) return fail(`the doing card reads ${JSON.stringify(doingText)}`)
     const done = row.locator('.board-column[data-column="done"]')
     if (!((await done.textContent()) || '').includes('打包失败')) return fail('the card error did not render')
+    // A card's chat opens in the same read-only screen dialog; its composer is offered to the agent.
+    await doing.locator('.board-card-view').click()
+    await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
+    if ((await page.textContent('#herdr-screen-text')) !== 'card screen') return fail('the card chat screen did not render')
+    if (await page.locator('#herdr-send-form').isHidden()) return fail('the composer is hidden for a board card chat with an agent')
+    await page.click('#herdr-screen-close')
+    if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the card chat screen did not close')
+    // Moving a card sends only its new column and redraws it there.
+    const todo = row.locator('.board-column[data-column="todo"]')
+    await todo.locator('.board-card', { hasText: '写文档' }).locator('.board-card-move').selectOption('review')
+    const movedSeen = await page.waitForFunction(() => (window.__smoke.boardMoves || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!movedSeen) return fail('the move did not reach the worker')
+    const movedCall = (await page.evaluate(() => window.__smoke.boardMoves || []))[0]
+    if (movedCall?.cardId !== 'c2' || movedCall?.column !== 'review') return fail(`move sent ${JSON.stringify(movedCall)}`)
+    const reviewText = (await row.locator('.board-column[data-column="review"]').textContent()) || ''
+    if (!reviewText.includes('写文档')) return fail('the moved card did not redraw in its new column')
+    // Running a card takes two clicks: the first only arms it, the second asks Alma to start it.
+    await page.waitForFunction(() => !document.querySelector('#boards-list .board-card.busy'), null, { timeout: 5000 })
+    const runButton = doing.locator('.board-card-run')
+    await runButton.click()
+    if ((await doing.locator('.board-card-run').textContent()) !== '确认运行') return fail('the first click did not arm the card')
+    if ((await page.evaluate(() => (window.__smoke.boardRuns || []).length)) !== 0) return fail('the first click started the card')
+    await doing.locator('.board-card-run').click()
+    const ranSeen = await page.waitForFunction(() => (window.__smoke.boardRuns || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!ranSeen) return fail('the second click did not start the card')
+    const ranCall = (await page.evaluate(() => window.__smoke.boardRuns || []))[0]
+    if (ranCall?.cardId !== 'c1') return fail(`run sent ${JSON.stringify(ranCall)}`)
+    const working = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelector('.board-column[data-column="doing"]')?.textContent.includes('工作中')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!working) return fail('the started card did not redraw as working')
     const first = await page.evaluate(() => window.__smoke.boardCardRequests)
     if (first !== 1) return fail(`opening asked for the cards ${first} times`)
     // Collapsing keeps the loaded cards; reopening them asks Alma for nothing.
@@ -1651,15 +1702,18 @@ async function checkBoards() {
     await page.click('#orchestration-refresh')
     const empty = await page.waitForFunction(() => document.querySelector('#boards-list')?.textContent.includes('Alma 里还没有看板'), null, { timeout: 5000 }).then(() => true, () => false)
     if (!empty) return fail('an empty board list did not explain itself')
-    // Read-only: only the two board reads went out, and nothing mutating did.
+    // Only the board reads, the two writes and the one card screen went out; nothing else moved.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const boardReads = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
-    if (boardReads.sort().join(',') !== 'alma.board.cards,alma.boards') return fail(`unexpected board requests ${boardReads.join(',')}`)
-    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.run$|\.save$|\.delete$|\.create$|\.send$|\.move$|\.update$/.test(name))
-    if (mutating.length) return fail(`a mutating route was sent: ${mutating.join(',')}`)
+    const boardRoutes = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
+    if (boardRoutes.sort().join(',') !== 'alma.board.cards,alma.board.move,alma.board.run,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
+    if (requests.filter(name => name === 'alma.board.move').length !== 1) return fail('the card was not moved exactly once')
+    if (requests.filter(name => name === 'alma.board.run').length !== 1) return fail('the card was not started exactly once')
+    if (requests.filter(name => name === 'alma.herdr.read').length !== 1) return fail('the card screen was not read exactly once')
+    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
+    if (mutating.length) return fail(`an unexpected write was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: counts, needs-you, columns, cached collapse and the empty state all read only`)
+    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, cached collapse and the empty state`)
   } finally {
     if (errors.length) {
       failed = true

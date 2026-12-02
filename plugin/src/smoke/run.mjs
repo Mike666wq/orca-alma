@@ -703,6 +703,9 @@ try {
       assert((await since('alma.board.cards', cardsMark)).length === 1, 'collapsing asked Alma for the cards again')
     }
     await shot('08g-boards')
+    // The step only reads: the new card buttons are never clicked, and no board write goes out.
+    const boardWrites = (await state()).requests.filter(entry => entry.id > boardsMark && /^alma\.board\.(move|run)$/.test(entry.name))
+    assert(boardWrites.length === 0, 'the board step sent a write')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
     return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }

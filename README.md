@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.24.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.25.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -46,7 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
-| Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it and a two-click **运行** to start it. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen and a composer to hand that chat its next task. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
@@ -511,25 +511,33 @@ never leaves the worker.
 
 ### Boards (看板)
 
-The same **编排** dialog lists Alma's task boards under **看板**, read-only. A board's cards
-each run in their own herdr chat, so the list is the closest thing Alma has to a task queue:
-`GET /api/boards` gives every board with Alma's per-column counts (`todo`, `doing`, `review`,
-`done`) and the cards waiting on the person (`needsYou`), and clicking a board reads its cards
-with `GET /api/boards/:id`.
+The same **编排** dialog lists Alma's task boards under **看板**. A board's cards each run in
+their own herdr chat, so the list is the closest thing Alma has to a task queue: `GET /api/boards`
+gives every board with Alma's per-column counts (`todo`, `doing`, `review`, `done`) and the cards
+waiting on the person (`needsYou`), and clicking a board reads its cards with
+`GET /api/boards/:id`.
 
 - A board row shows its name, `并发 n` when it runs cards in parallel, the four column counts,
   and `需要你 n` when a card's chat is blocked. Expanding it groups the cards under Alma's four
   columns, in Alma's order; each card shows its title, agent, body, chat status (`工作中`,
   `等待你`, `完成`, `状态未知`, `会话已关闭`) and `需要你` when Alma says so.
+- **查看** on a card with a chat opens that chat's visible screen in the same dialog the
+  **终端会话** list uses; its composer can hand that chat its next task.
+- A card's column picker moves it: choosing another column patches only
+  `/api/boards/cards/:id` with `{column}` (`alma.board.move`) and redraws the card there, then
+  reloads the boards for fresh counts. Its place inside the column stays Alma's own.
+- **运行** starts a card's chat. It takes two clicks — the first arms the card for five seconds,
+  the second posts `/api/boards/cards/:id/run` (`alma.board.run`). Alma answers with the card
+  plus, when the chat could not start, a reason that is shown beside the board. Starting spends
+  that agent's own quota, so only a card that is still `todo` or `doing` offers it.
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
-- **Nothing here writes to Alma**: there is no create, move, run, send, edit or delete button,
-  and the worker never builds a mutating board route. A board without an id or name is dropped,
-  counts are clamped to non-negative integers, an unknown column reads as `todo`, and a card
-  without an id or title is dropped.
-- This is the first read-only slice of Alma's board runtime. Running a card, moving one between
-  columns and adding new cards belong to Alma's own board screen for now.
+- **Nothing else writes**: there is no create, edit, send or delete button, and the worker builds
+  no other board route. A board without an id or name is dropped, counts are clamped to
+  non-negative integers, an unknown column reads as `todo`, and a card without an id or title is
+  dropped. Moving to a column Alma does not know reads
+  `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`.
 
 ### Swarms and herdr (蜂群)
 
@@ -687,7 +695,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
-        │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
+        │       GET  /api/boards · /api/boards/:id                             (boards and cards)
+        │       PATCH /api/boards/cards/:id · POST …/:id/run                   (moves or starts a card)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
         │       GET  /api/herdr/workspaces                                     (read-only terminal chats)
         │       POST /api/herdr/task                                           (opens or reuses a chat)
@@ -856,6 +865,30 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.25.0 — moving and starting board cards
+
+- A card in **看板** now carries a column picker and, while it is still `todo` or `doing`, a
+  **运行** button. Picking another column patches `/api/boards/cards/:id` with `{column}` through
+  the new `alma.board.move` request; **运行** takes two clicks — the first arms the card for five
+  seconds, the second posts `/api/boards/cards/:id/run` through `alma.board.run`. A started card
+  redraws with its new chat status, and the boards reload for fresh counts.
+- A card with a chat also gets **查看**, which opens that chat's visible screen in the existing
+  screen dialog; its composer can hand the chat its next task. Starting a card spends that
+  agent's own quota, so only a card that is still `todo` or `doing` offers it.
+- The worker trims and validates the card id, accepts only `todo`, `doing`, `review` or `done`
+  as a column (`看板列只能是 todo、doing、review 或 done`), and maps Alma's answer back into the
+  card the panel draws. A deleted card reads `卡片不存在或已被删除`. A start that could not
+  launch its chat still answers with the card and is shown as `运行卡片失败：…`. Creating,
+  editing, sending to and deleting cards or boards stays in Alma.
+- Verified 2026-12-02 from this tree: 90 plugin tests passed (four new: the move body and mapped
+  card; the missing card/column, unknown column, deleted card and unreadable answer; the start
+  body, card and Alma's start error; and the missing/deleted card, top-level error and unreadable
+  answer). TypeScript reported zero errors. `orca plugin check` was valid with no errors or
+  warnings. All twenty-four startup checks passed; the board check now opens a card's screen,
+  moves one card, starts another with two clicks, redraws both and proves no other write went
+  out. The live browser smoke run passed all 26 checks without touching a card: this machine has
+  no boards, and the run asserts only the two board reads were sent.
 
 ### 0.24.0 — continuing an open herdr chat
 
@@ -1538,7 +1571,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0` and `v0.24.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0` and `v0.25.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
