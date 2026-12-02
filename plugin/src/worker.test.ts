@@ -1674,6 +1674,54 @@ test('alma.board.cards names a missing board and refuses an empty id', async () 
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/swarms$/, () => ok({
+      swarms: [
+        { id: 's1', title: ' 迁移登录 ', done: false, updatedAt: '2026-12-02T09:00:00Z', counts: { members: '3', workers: 2, working: -1, waiting: 1.9, blocked: 1, starting: 0, stopped: 0, done: 2 } },
+        { id: 's2', updatedAt: 7 },
+        { id: '  ' },
+        'nonsense'
+      ]
+    })],
+    [/^GET \/api\/herdr\/info$/, () => ok({ online: true, host: 'dev', herdr: { methods: ['hello'] } })],
+    [/^GET \/api\/herdr\/agents$/, () => ok({ installed: [' claude ', '', 'codex', 7] })]
+  ])
+  const data = await entry.worker.request('alma.swarms', {})
+  assert.equal(data.online, true)
+  assert.deepEqual(data.agents, ['claude', 'codex'])
+  // Alma's newest-first order is kept; a row without an id is dropped, and a missing title falls back
+  // to the id so the roster never shows a blank row.
+  assert.deepEqual(data.swarms.map(swarm => swarm.id), ['s1', 's2'])
+  assert.deepEqual(data.swarms[0], {
+    id: 's1', title: '迁移登录', done: false, updatedAt: '2026-12-02T09:00:00Z',
+    counts: { members: 3, workers: 2, working: 0, waiting: 1, blocked: 1, starting: 0, stopped: 0, done: 2 }
+  })
+  assert.equal(data.swarms[1].title, 's2')
+  assert.equal(data.swarms[1].updatedAt, null)
+  assert.ok(!JSON.stringify(data).includes('undefined'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.swarms reports herdr offline without failing, and names an unreadable roster', async () => {
+  const offline = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/swarms$/, () => ok({ swarms: [] })],
+    [/^GET \/api\/herdr\/info$/, () => ({ status: 502, body: { error: 'herdr_unavailable' } })],
+    [/^GET \/api\/herdr\/agents$/, () => ({ status: 502, body: { error: 'herdr_unavailable' } })]
+  ])
+  assert.deepEqual(await offline.worker.request('alma.swarms', {}), { online: false, agents: [], swarms: [] })
+  assert.deepEqual(offline.worker.refusals, [])
+
+  const broken = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/swarms$/, () => ok({ swarms: null })]
+  ])
+  assert.equal(await broken.worker.request('alma.swarms', {}).catch((error: Error) => error.message), 'Alma 返回的蜂群列表无法读取')
+  assert.deepEqual(broken.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

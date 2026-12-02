@@ -628,6 +628,40 @@ try {
     return { jobs: expected.length, enabled: expected.filter(job => job.enabled !== false).length }
   })
 
+  await step('herdr status and the swarm roster match Alma, read-only', async () => {
+    const [listed, info, agents] = await Promise.all([
+      fetch(`${baseUrl}/api/herdr/swarms`).then(response => response.json()),
+      fetch(`${baseUrl}/api/herdr/info`).then(response => response.json()).catch(() => null),
+      fetch(`${baseUrl}/api/herdr/agents`).then(response => response.json()).catch(() => null)
+    ])
+    const expected = (Array.isArray(listed?.swarms) ? listed.swarms : [])
+      .filter(swarm => swarm && typeof swarm.id === 'string' && swarm.id.trim())
+    const expectedAgents = (Array.isArray(agents?.installed) ? agents.installed : [])
+      .filter(agent => typeof agent === 'string' && agent.trim())
+      .slice(0, 20)
+    const swarmsMark = await mark()
+    await page.click('#open-orchestration')
+    const read = await settled('alma.swarms', swarmsMark)
+    assert(read?.ok, `alma.swarms failed: ${read?.error}`)
+    assert(read.result.online === (info?.online === true), `herdr online ${read.result.online} vs Alma ${info?.online}`)
+    assert(read.result.agents.join() === expectedAgents.join(), `agents ${read.result.agents.join()} vs Alma ${expectedAgents.join()}`)
+    assert(read.result.swarms.length === expected.length, `the dialog lists ${read.result.swarms.length} of ${expected.length} swarms`)
+    assert(read.result.swarms.map(swarm => swarm.id).join() === expected.map(swarm => swarm.id).join(), 'the swarm order does not follow Alma')
+    await page.waitForFunction(count => document.querySelectorAll('#swarms-list .swarm-item').length === count, expected.length, { timeout: 10000 })
+    const badge = (await page.textContent('#herdr-status .herdr-badge')) || ''
+    assert(badge === (read.result.online ? 'Herdr 在线' : 'Herdr 离线'), `the herdr badge reads ${badge}`)
+    if (expected.length === 0) {
+      assert(((await page.textContent('#swarms-list')) || '').includes('还没有蜂群'), 'the empty swarm state is missing')
+    }
+    // Reading a roster must never add, post, end or kill a member.
+    const requests = (await state()).requests.map(entry => entry.name)
+    assert(!requests.some(name => /^alma\.swarm\./.test(name)), 'a mutating swarm route was sent')
+    await shot('08f-swarms')
+    await page.click('#close-orchestration')
+    await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+    return { online: read.result.online, agents: read.result.agents.length, swarms: expected.length }
+  })
+
   await step('boards match Alma, and expanding one only reads its cards', async () => {
     const listed = await (await fetch(`${baseUrl}/api/boards`)).json()
     // The panel's own order: by name (code units), then id.

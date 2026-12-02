@@ -260,6 +260,33 @@ export type AlmaBoardCard = {
   chat: AlmaBoardCardChat | null
 }
 export type AlmaBoards = { boards: AlmaBoard[] }
+// An Alma swarm: a herdr chat where one coordinator and several worker agents talk over a shared
+// board. `counts` is Alma's own tally of the members by state. The panel reads swarms, never steers
+// them: adding, posting to, ending or killing a swarm belongs to Alma's own swarm surface.
+export type AlmaSwarmCounts = {
+  members: number
+  workers: number
+  working: number
+  waiting: number
+  blocked: number
+  starting: number
+  stopped: number
+  done: number
+}
+export type AlmaSwarm = {
+  id: string
+  title: string
+  done: boolean
+  updatedAt: string | null
+  counts: AlmaSwarmCounts
+}
+// Herdr is the terminal layer Alma runs swarms and board cards in. `online` says whether it is
+// reachable from this Alma; `agents` are the coding CLIs it can start.
+export type AlmaSwarms = {
+  online: boolean
+  agents: string[]
+  swarms: AlmaSwarm[]
+}
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -469,6 +496,8 @@ export type AlmaRequests = {
   // Alma's task boards, read-only: the list with per-column counts, then one board's cards.
   'alma.boards': { input: Record<string, never>; output: AlmaBoards }
   'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
+  // Alma's swarms and the herdr layer they run in, read-only.
+  'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

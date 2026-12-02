@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.17.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.18.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -47,6 +47,7 @@ contain Alma; it only talks to it.
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
+| Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
@@ -528,6 +529,24 @@ with `GET /api/boards/:id`.
 - This is the first read-only slice of Alma's board runtime. Running a card, moving one between
   columns and adding new cards belong to Alma's own board screen for now.
 
+### Swarms and herdr (蜂群)
+
+Above the boards, the same **编排** dialog reads Alma's herdr layer: whether herdr is reachable
+(`GET /api/herdr/info`), which coding agents it can start (`GET /api/herdr/agents`), and the swarm
+roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`.
+
+- The heading carries a `Herdr 在线` / `Herdr 离线` badge and, when agents are installed,
+  `可启动：claude、codex`. An offline herdr is a normal state, not an error: the roster still
+  draws, and only a failed roster read is reported.
+- Each swarm row shows its title, `已结束` once Alma marks it done, and its non-zero counts
+  (`成员`, `工作中`, `等待`, `受阻`, `完成`), with Alma's newest-first order kept. A swarm without
+  a title falls back to its id, and a row without an id is dropped; counters are clamped to
+  non-negative integers.
+- The roster is read on open and on the refresh button, not by the four-second personal poll.
+- **Nothing here writes to a swarm**: there is no add, post, end, kill, model, title or plan
+  button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Steering a swarm
+  belongs to Alma's own swarm panel.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -585,6 +604,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
+        │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
@@ -746,6 +766,28 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.18.0 — swarms and herdr
+
+- **蜂群** in the **编排** dialog reads Alma's herdr layer read-only: a `Herdr 在线` / `Herdr 离线`
+  badge, the agents it can start (`可启动：claude、codex`), and the swarm roster with each
+  swarm's title, `已结束` mark and non-zero member counts (`成员`, `工作中`, `等待`, `受阻`,
+  `完成`). Alma's newest-first order is kept, and an empty roster explains itself.
+- The new worker request `alma.swarms` reads `GET /api/herdr/swarms`, `/api/herdr/info` and
+  `/api/herdr/agents` together. An unreachable herdr answers `online:false` with the roster
+  intact, not an error; a roster that is not a list is `Alma 返回的蜂群列表无法读取`. The worker
+  drops a swarm without an id, falls back to the id when the title is missing, and clamps every
+  counter. Nothing adds, posts to, ends or kills a swarm.
+- Verified 2026-12-02 from this tree: 72 plugin tests passed (two new: the roster mapping, herdr
+  availability and agent list with clamping and row dropping; and the offline-herdr answer plus
+  the unreadable-roster error). TypeScript reported zero errors. `orca plugin check` was valid
+  with no errors or warnings. All twenty-two startup checks passed, including the new swarm check
+  (online and offline badges, the agent line, counts, the finished mark, the empty roster and no
+  mutating route). The live browser smoke run passed all 24 checks: a new step compares the
+  online flag, agents and roster with Alma's three herdr endpoints and proves no mutating swarm
+  route was sent (`08f-swarms.png`). This machine reports `online:true`, two agents and no
+  swarms, so the live run exercised the empty roster; the non-empty mapping is covered by the
+  unit and startup checks. The live run writes nothing.
 
 ### 0.17.0 — task graph and boards
 
@@ -1256,7 +1298,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0` and `v0.17.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0` and `v0.18.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

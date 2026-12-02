@@ -6,6 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
+  AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1022,6 +1023,52 @@ async function getBoardCards(base: string, boardId: string): Promise<AlmaBoardCa
   return result.cards.map(mapBoardCard).filter((card: AlmaBoardCard | null): card is AlmaBoardCard => card !== null)
 }
 
+// Swarms are read-only here: Alma's own swarm panel adds, posts, ends and kills members, and those
+// writes carry agent instructions. The worker maps the roster and herdr's availability only.
+function mapSwarmCounts(value: any): AlmaSwarmCounts {
+  const counts = value && typeof value === 'object' ? value : {}
+  return {
+    members: count(counts.members),
+    workers: count(counts.workers),
+    working: count(counts.working),
+    waiting: count(counts.waiting),
+    blocked: count(counts.blocked),
+    starting: count(counts.starting),
+    stopped: count(counts.stopped),
+    done: count(counts.done)
+  }
+}
+
+function mapSwarm(item: any): AlmaSwarm | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!id) return null
+  return {
+    id,
+    // A swarm Alma has not titled yet is still a real one; its id is the only stable label.
+    title: text(item.title).trim() || id,
+    done: item.done === true,
+    updatedAt: boardText(item.updatedAt),
+    counts: mapSwarmCounts(item.counts)
+  }
+}
+
+// Herdr drives swarms and board cards; `online:false` is a normal answer (Herdr not started), so it
+// must not turn into an error. The roster keeps Alma's own newest-first order.
+async function getSwarms(base: string): Promise<AlmaSwarms> {
+  const [listed, info, agents] = await Promise.all([
+    api<any>(base, '/api/herdr/swarms'),
+    api<any>(base, '/api/herdr/info').catch(() => null),
+    api<any>(base, '/api/herdr/agents').catch(() => null)
+  ])
+  if (!Array.isArray(listed?.swarms)) throw new Error('Alma 返回的蜂群列表无法读取')
+  return {
+    online: info?.online === true,
+    agents: stringList(agents?.installed).slice(0, 20),
+    swarms: listed.swarms.map(mapSwarm).filter((swarm: AlmaSwarm | null): swarm is AlmaSwarm => swarm !== null)
+  }
+}
+
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
 // so a project made here is indistinguishable from one made in a terminal.
 function projectPath(name: string, given?: string): string {
@@ -1923,6 +1970,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.cards', async ({ boardId }) => {
     const base = await baseUrl(orca)
     return getBoardCards(base, boardId)
+  })
+  // Herdr's swarms, read-only: the roster, its counts, and whether herdr is reachable.
+  orca.panels.handle('alma.swarms', async () => {
+    const base = await baseUrl(orca)
+    return getSwarms(base)
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.

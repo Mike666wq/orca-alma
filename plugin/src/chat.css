@@ -458,6 +458,25 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .routine-run { display: flex; gap: 6px; align-items: baseline; padding: 3px 4px; border-radius: 5px; text-align: left; background: none; color: inherit; font-size: 10.5px; }
 .routine-run-time { flex: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .routine-run-result { min-width: 0; overflow-wrap: anywhere; }
+/* Swarms: herdr's availability and the roster, read-only. */
+.herdr-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 0 4px 4px; }
+.herdr-badge { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10px; font-weight: 600; white-space: nowrap; }
+.herdr-badge[data-state="online"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.herdr-badge[data-state="offline"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.herdr-agents { color: var(--muted); font-size: 10px; }
+.swarms-list { display: grid; gap: 3px; }
+.swarm-item { display: grid; gap: 2px; padding: 5px 6px; border: 1px solid transparent; border-radius: 8px; }
+.swarm-item:hover { border-color: var(--line); background: var(--hover); }
+.swarm-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.swarm-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swarm-done { flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); font-size: 9.5px; font-weight: 600; }
+.swarm-counts { display: flex; flex-wrap: wrap; gap: 3px; }
+.swarm-count { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.swarm-count[data-kind="working"] { background: var(--accent-soft); color: var(--accent); }
+.swarm-count[data-kind="waiting"] { background: color-mix(in srgb, #a16207 14%, transparent); color: #a16207; }
+.swarm-count[data-kind="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.swarm-count[data-kind="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.swarm-meta { color: var(--muted); font-size: 9.5px; }
 /* Boards: read-only rows above the routines, each expanding to its cards grouped by column. */
 .boards-list { display: grid; gap: 3px; }
 .board-item { border: 1px solid transparent; border-radius: 8px; }

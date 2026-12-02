@@ -56,7 +56,10 @@ const state = {
     // Boards are read-only and change slowly, so they load on open and on refresh only. `boardCards`
     // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
     // board keeps its cards, so reopening it never asks Alma again.
-    boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: ''
+    boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
+    // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
+    // messaged, ended or killed from here.
+    swarms: null, swarmLoading: false, swarmError: ''
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -1753,6 +1756,75 @@ async function toggleBoardCards(id) {
   }
 }
 
+// Herdr runs Alma's swarms and board cards. Its roster is read-only here: a membership change is a
+// write that carries agent instructions, so the panel only draws what Alma already has.
+function swarmCountChips(counts) {
+  const chips = make('div', '', 'swarm-counts')
+  const add = (value, label, kind) => {
+    if (!value) return
+    const chip = make('span', `${label} ${value}`, 'swarm-count')
+    if (kind) chip.dataset.kind = kind
+    chips.append(chip)
+  }
+  add(counts.members, '成员')
+  add(counts.working, '工作中', 'working')
+  add(counts.waiting, '等待', 'waiting')
+  add(counts.blocked, '受阻', 'blocked')
+  add(counts.done, '完成', 'done')
+  return chips
+}
+
+function swarmRow(swarm) {
+  const row = make('div', 'swarm-row', 'swarm-item')
+  row.setAttribute('role', 'listitem')
+  const main = make('div', '', 'swarm-main')
+  main.append(make('span', swarm.title, 'swarm-title'))
+  if (swarm.done) main.append(make('span', '已结束', 'swarm-done'))
+  row.append(main, swarmCountChips(swarm.counts))
+  if (swarm.updatedAt) row.append(make('div', `更新：${formatMoment(swarm.updatedAt)}`, 'swarm-meta'))
+  return row
+}
+
+function renderSwarms() {
+  const dialogState = state.orchestrationDialog
+  const data = dialogState.swarms
+  $('swarms-heading').textContent = data ? `蜂群 · ${data.swarms.length}` : '蜂群'
+  const status = $('herdr-status')
+  if (!data) {
+    status.replaceChildren(dialogState.swarmLoading ? make('span', '正在读取 Herdr…', 'herdr-badge') : make('span', '', 'herdr-badge'))
+  } else {
+    const online = make('span', data.online ? 'Herdr 在线' : 'Herdr 离线', 'herdr-badge')
+    online.dataset.state = data.online ? 'online' : 'offline'
+    status.replaceChildren(online)
+    if (data.agents.length) status.append(make('span', `可启动：${data.agents.join('、')}`, 'herdr-agents'))
+  }
+  $('swarms-error').textContent = dialogState.swarmError
+  $('swarms-error').hidden = !dialogState.swarmError
+  const children = []
+  if (!data) children.push(make('div', dialogState.swarmLoading ? '' : '', 'nav-empty'))
+  else if (!data.swarms.length) children.push(make('div', '还没有蜂群。在 Alma 的 herdr 会话里创建后会显示。', 'nav-empty'))
+  else children.push(...data.swarms.map(swarmRow))
+  $('swarms-list').replaceChildren(...children)
+}
+
+// Swarms change with their members' turns; the dialog's four-second poll already covers the runs, so
+// the roster is read on open and on refresh to keep the request count small.
+async function loadSwarms() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.swarmLoading) return
+  dialogState.swarmLoading = true
+  dialogState.swarmError = ''
+  renderSwarms()
+  try {
+    dialogState.swarms = await call('alma.swarms')
+  } catch (error) {
+    dialogState.swarmError = `读取蜂群失败：${errorText(error)}`
+  } finally {
+    dialogState.swarmLoading = false
+    renderSwarms()
+  }
+}
+
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
@@ -1883,12 +1955,14 @@ function openOrchestrationDialog() {
   dialogState.boardCards = {}
   dialogState.boardOpen = {}
   dialogState.boardBusy = ''
+  dialogState.swarmError = ''
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
   void loadRoutines()
   void loadBoards()
+  void loadSwarms()
   startOrchestrationPoll()
   $('dispatch-task').focus()
 }
@@ -3342,7 +3416,7 @@ promptsDialog.addEventListener('cancel', event => {
 })
 $('open-orchestration').onclick = openOrchestrationDialog
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms() }
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {

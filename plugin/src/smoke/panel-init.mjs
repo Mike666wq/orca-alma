@@ -259,6 +259,20 @@ const shim = mode => `(() => {
           return { deleted: true }
         }
         ` : ''}
+        ${mode === 'swarms' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.swarms ||= {
+          online: true,
+          agents: ['claude', 'codex'],
+          swarms: [
+            { id: 's1', title: '发布 0.18.0', done: false, updatedAt: '2026-12-02T09:00:00Z', counts: { members: 3, workers: 2, working: 1, waiting: 1, blocked: 0, starting: 0, stopped: 0, done: 1 } },
+            { id: 's2', title: '旧蜂群', done: true, updatedAt: null, counts: { members: 0, workers: 0, working: 0, waiting: 0, blocked: 0, starting: 0, stopped: 0, done: 0 } }
+          ]
+        }
+        window.__smoke.swarmRequests ||= 0
+        if (name === 'alma.swarms') { window.__smoke.swarmRequests += 1; return window.__smoke.swarms }
+        ` : ''}
         ${mode === 'boards' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -360,7 +374,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'boards'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -397,6 +411,7 @@ const labels = {
   prompts: 'prompt library with a worker shim',
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
+  swarms: 'herdr status and the swarm roster with a worker shim',
   boards: 'read-only boards, per-column cards and needs-you with a worker shim'
 }
 async function check(mode) {
@@ -1415,6 +1430,62 @@ async function checkRoutines() {
   }
 }
 
+// Herdr's availability and Alma's swarm roster sit above the boards, read-only: the badge says
+// whether herdr is reachable, each row shows its member counts, and nothing adds, posts, ends or
+// kills a member.
+async function checkSwarms() {
+  const label = 'swarms'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=swarms`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#swarms-list .swarm-item').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the swarms did not load into the dialog')
+    if ((await page.textContent('#swarms-heading')) !== '蜂群 · 2') return fail('the heading does not count the swarms')
+    const badge = page.locator('#herdr-status .herdr-badge')
+    if ((await badge.textContent()) !== 'Herdr 在线') return fail(`the herdr badge reads ${await badge.textContent()}`)
+    if ((await badge.getAttribute('data-state')) !== 'online') return fail('the herdr badge is not marked online')
+    const agents = (await page.textContent('#herdr-status .herdr-agents')) || ''
+    if (agents !== '可启动：claude、codex') return fail(`the agent line reads ${JSON.stringify(agents)}`)
+    const titles = await page.locator('#swarms-list .swarm-title').allTextContents()
+    if (titles.join(',') !== '发布 0.18.0,旧蜂群') return fail(`the swarm order is ${titles.join(',')}`)
+    const row = page.locator('#swarms-list .swarm-item', { hasText: '发布 0.18.0' })
+    const counts = await row.locator('.swarm-count').allTextContents()
+    if (counts.join(',') !== '成员 3,工作中 1,等待 1,完成 1') return fail(`the swarm counts are ${counts.join(',')}`)
+    const doneRow = page.locator('#swarms-list .swarm-item', { hasText: '旧蜂群' })
+    if ((await doneRow.locator('.swarm-done').textContent()) !== '已结束') return fail('the finished swarm is not marked')
+    // An offline herdr is a normal state, not an error, and the roster still draws.
+    await page.evaluate(() => { window.__smoke.swarms.online = false })
+    await page.click('#orchestration-refresh')
+    const offline = await page.waitForFunction(() => document.querySelector('#herdr-status .herdr-badge')?.textContent === 'Herdr 离线', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!offline) return fail('the offline herdr badge did not render')
+    // An empty roster explains itself.
+    await page.evaluate(() => { window.__smoke.swarms.swarms.length = 0 })
+    await page.click('#orchestration-refresh')
+    const empty = await page.waitForFunction(() => document.querySelector('#swarms-list')?.textContent.includes('还没有蜂群'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('an empty swarm roster did not explain itself')
+    if ((await page.evaluate(() => window.__smoke.swarmRequests)) < 2) return fail('the refresh did not re-read the roster')
+    // Read-only: no swarm mutation went out.
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.run$|\.save$|\.delete$|\.create$|\.send$|\.move$|\.update$|swarm\.(add|post|kill|end|model|title|plan|channel)/.test(name))
+    if (mutating.length) return fail(`a mutating route was sent: ${mutating.join(',')}`)
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: herdr online/offline, agent list, counts and the empty roster all read only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 // Alma's boards sit above the routines, read-only: a row shows its counts and needs-you mark,
 // opening it draws its cards under the four column labels, and collapsing keeps them cached so
 // reopening asks Alma for nothing.
@@ -1514,6 +1585,7 @@ try {
   await checkPrompts()
   await checkOrchestration()
   await checkRoutines()
+  await checkSwarms()
   await checkBoards()
 } finally {
   await browser.close()
