@@ -12,6 +12,7 @@ const projectDialog = $('project-dialog')
 const skillsDialog = $('skills-dialog')
 const usageDialog = $('usage-dialog')
 const promptsDialog = $('prompts-dialog')
+const memoriesDialog = $('memories-dialog')
 const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
@@ -46,6 +47,9 @@ const state = {
   // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
+  // Alma's memory store: one page at a time, plus the semantic search answer when the person presses
+  // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
+  memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -968,6 +972,112 @@ function closeSkillsDialog() {
   state.skillsDialog.detailId = ''
   state.skillsDialog.detail = null
   skillsDialog.close()
+  $('thread-actions').focus()
+}
+
+// Alma's memory store. The list is paged, and the search box runs Alma's own semantic search only on
+// Enter (each search embeds the query and counts an access, so typing must not send one per keystroke).
+// Nothing here writes a memory.
+const memorySourceLabels = { conversation: '会话', manual: '手动', sleep: '睡眠整理', import: '导入' }
+const memoryDurabilityLabels = { temporary: '临时', permanent: '长期' }
+
+function memoryRow(memory) {
+  const row = make('div', '', 'memory-item')
+  row.setAttribute('role', 'listitem')
+  row.append(make('p', memory.content, 'memory-content'))
+  const meta = make('div', '', 'memory-meta')
+  if (memory.source) meta.append(make('span', memorySourceLabels[memory.source] || memory.source, 'memory-chip'))
+  if (memory.durability) meta.append(make('span', memoryDurabilityLabels[memory.durability] || memory.durability, 'memory-chip'))
+  for (const tag of memory.tags) meta.append(make('span', `#${tag}`, 'memory-chip memory-tag'))
+  if (memory.score !== null) meta.append(make('span', `相关度 ${Math.round(memory.score * 100)}%`, 'memory-score'))
+  if (memory.threadId) {
+    const open = button('会话', 'memory-thread', () => {
+      void call('alma.thread.open', { threadId: memory.threadId }).catch(error => showFeedback(errorText(error), true))
+    })
+    open.setAttribute('aria-label', '在 Alma 中打开这条记忆所属的会话')
+    meta.append(open)
+  }
+  const when = formatMoment(memory.createdAt)
+  if (when) meta.append(make('span', when, 'memory-time'))
+  row.append(meta)
+  return row
+}
+
+function renderMemories() {
+  const dialogState = state.memoriesDialog
+  $('memories-error').textContent = dialogState.error
+  $('memories-error').hidden = !dialogState.error
+  const summary = dialogState.searching
+    ? `搜索到 ${dialogState.items.length} 条`
+    : dialogState.loading && !dialogState.items.length
+      ? '正在读取…'
+      : `共 ${dialogState.total} 条 · 已显示 ${dialogState.items.length} 条`
+  $('memories-summary').textContent = summary
+  $('memories-more').hidden = dialogState.searching || dialogState.loading || dialogState.more || dialogState.items.length >= dialogState.total
+  if (dialogState.loading && !dialogState.items.length) {
+    $('memories-list').replaceChildren(make('div', '正在读取 Alma 的记忆…', 'nav-empty project-loading'))
+    return
+  }
+  if (!dialogState.items.length) {
+    const message = dialogState.searching ? '没有匹配的记忆' : dialogState.query ? '没有匹配的记忆' : 'Alma 里还没有记忆'
+    $('memories-list').replaceChildren(make('div', message, 'nav-empty'))
+    return
+  }
+  $('memories-list').replaceChildren(...dialogState.items.map(memoryRow))
+}
+
+async function loadMemories({ append = false } = {}) {
+  const dialogState = state.memoriesDialog
+  if (dialogState.loading || dialogState.more) return
+  const query = dialogState.query.trim()
+  if (append && query) return
+  if (append) dialogState.more = true
+  else dialogState.loading = true
+  dialogState.searching = Boolean(query)
+  dialogState.error = ''
+  renderMemories()
+  try {
+    if (query) {
+      const result = await call('alma.memories.search', { query, limit: 20 })
+      dialogState.items = result.items
+      dialogState.total = result.total
+      dialogState.offset = 0
+      dialogState.searching = true
+    } else {
+      const offset = append ? dialogState.offset : 0
+      const result = await call('alma.memories', { limit: dialogState.limit, offset })
+      dialogState.items = append ? [...dialogState.items, ...result.items] : result.items
+      dialogState.total = result.total
+      dialogState.offset = offset + result.items.length
+      dialogState.searching = false
+    }
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.loading = false
+    dialogState.more = false
+    renderMemories()
+  }
+}
+
+function openMemoriesDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.memoriesDialog
+  dialogState.items = []
+  dialogState.total = 0
+  dialogState.offset = 0
+  dialogState.query = ''
+  dialogState.searching = false
+  dialogState.error = ''
+  $('memory-search').value = ''
+  renderMemories()
+  if (!memoriesDialog.open) memoriesDialog.showModal()
+  void loadMemories()
+  $('memory-search').focus()
+}
+
+function closeMemoriesDialog() {
+  memoriesDialog.close()
   $('thread-actions').focus()
 }
 
@@ -3386,6 +3496,29 @@ skillsDialog.addEventListener('cancel', event => {
   state.skillsDialog.detailId = ''
   state.skillsDialog.detail = null
 })
+$('open-memories').onclick = openMemoriesDialog
+$('close-memories').onclick = closeMemoriesDialog
+$('memories-refresh').onclick = () => {
+  // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
+  state.memoriesDialog.query = ''
+  state.memoriesDialog.items = []
+  state.memoriesDialog.total = 0
+  state.memoriesDialog.offset = 0
+  $('memory-search').value = ''
+  renderMemories()
+  void loadMemories()
+}
+$('memories-more').onclick = () => void loadMemories({ append: true })
+$('memory-search').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  state.memoriesDialog.query = $('memory-search').value
+  state.memoriesDialog.items = []
+  state.memoriesDialog.total = 0
+  state.memoriesDialog.offset = 0
+  renderMemories()
+  void loadMemories()
+})
 $('open-usage').onclick = openUsageDialog
 $('close-usage').onclick = closeUsageDialog
 for (const button of document.querySelectorAll('#usage-dialog .usage-periods button')) {
@@ -3505,7 +3638,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }

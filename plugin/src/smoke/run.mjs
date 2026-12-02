@@ -119,6 +119,12 @@ const waitIdle = (timeout = 300000) =>
 const waitAssistants = (count, timeout = 60000) =>
   page.waitForFunction(count => document.querySelectorAll('article.message.assistant').length >= count, count, { timeout })
 const lastAssistant = () => page.locator('article.message.assistant').last().innerText()
+// Idle can arrive a beat before the last streamed delta reaches the transcript, so a step that
+// asserts on reply text waits for that text rather than sleeping a fixed time.
+const waitReply = (marker, timeout = 60000) => page.waitForFunction(marker => {
+  const articles = document.querySelectorAll('article.message.assistant')
+  return ((articles[articles.length - 1]?.innerText) || '').includes(marker)
+}, marker, { timeout })
 const send = async prompt => {
   await page.fill('#draft', prompt)
   await page.waitForFunction(() => !document.querySelector('#send').disabled, null, { timeout: 15000 })
@@ -183,6 +189,7 @@ try {
     await waitRunning()
     await waitIdle()
     await waitAssistants(1)
+    await waitReply('ORCA-SMOKE-OK-1')
     await sleep(300)
     const created = (await since('alma.thread.create', id))[0]
     assert(created?.ok, `alma.thread.create failed: ${created?.error}`)
@@ -205,6 +212,7 @@ try {
     await waitRunning()
     await waitIdle()
     await waitAssistants(2)
+    await waitReply('ORCA-SMOKE-OK-2')
     await sleep(300)
     const record = await sendRecord((await since('alma.send', id))[0], mainId)
     assert((await since('alma.thread.create', id)).length === 0, 'a follow-up created a new thread')
@@ -700,6 +708,38 @@ try {
     return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }
   })
 
+  await step('the memory list matches Alma page by page, read-only', async () => {
+    const listed = await (await fetch(`${baseUrl}/api/memories?limit=20&offset=0`)).json()
+    const expectedIds = (Array.isArray(listed?.items) ? listed.items : [])
+      .filter(item => item && typeof item.id === 'string' && item.id.trim() && typeof item.content === 'string' && item.content.trim())
+      .map(item => item.id)
+    const memoryMark = await mark()
+    await page.click('#thread-actions')
+    await page.click('#open-memories')
+    const read = await settled('alma.memories', memoryMark)
+    assert(read?.ok, `alma.memories failed: ${read?.error}`)
+    assert(read.input.limit === 20 && read.input.offset === 0, `memories asked for ${JSON.stringify(read.input)}`)
+    assert(read.result.total === (Number(listed?.total) || 0), `total ${read.result.total} vs Alma ${listed?.total}`)
+    assert(read.result.items.map(item => item.id).join() === expectedIds.join(), 'the memory page does not follow Alma')
+    // An empty page is drawn only after the read settles, so wait for the summary rather than the row count.
+    const summary = `共 ${read.result.total} 条 · 已显示 ${read.result.items.length} 条`
+    await page.waitForFunction(text => document.querySelector('#memories-summary')?.textContent === text, summary, { timeout: 10000 })
+    await page.waitForFunction(count => document.querySelectorAll('#memories-list .memory-item').length === count, expectedIds.length, { timeout: 10000 })
+    const drawn = await page.locator('#memories-list .memory-item').count()
+    assert(drawn === expectedIds.length, `the panel drew ${drawn} memories`)
+    if (expectedIds.length === 0) {
+      assert(((await page.textContent('#memories-list')) || '').includes('还没有记忆'), 'the empty memory state is missing')
+    }
+    // Reading a page never searches: semantic search embeds the query and counts an access, so the
+    // live smoke leaves it to the person and only checks that nothing wrote or searched.
+    const requests = (await state()).requests.map(entry => entry.name)
+    assert(!requests.some(name => /memor(y|ies)\.(search|add|create|delete|update|save|post|edit)/.test(name)), 'a memory write or search was sent')
+    await shot('08h-memories')
+    await page.click('#close-memories')
+    await page.waitForFunction(() => !document.querySelector('#memories-dialog')?.open, null, { timeout: 5000 })
+    return { total: read.result.total, page: expectedIds.length, searching: 'left to the user' }
+  })
+
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
     await page.click('#new-chat')
     await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话')
@@ -722,6 +762,7 @@ try {
     await waitRunning()
     await waitIdle()
     await waitAssistants(1)
+    await waitReply('ORCA-SMOKE-OK-3')
     await sleep(300)
     const record = await sendRecord((await since('alma.send', second))[0], retryId)
     report.replies.retry = (await lastAssistant()).trim().slice(0, 200)

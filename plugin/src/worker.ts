@@ -6,7 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
-  AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
+  AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1069,6 +1069,78 @@ async function getSwarms(base: string): Promise<AlmaSwarms> {
   }
 }
 
+// Alma stores a memory's extra fields as one bag; the panel draws only the source, durability and
+// tags, so everything else stays in the worker. Older rows may hold that bag as a JSON string.
+function memoryMetadata(value: unknown): Record<string, any> {
+  let parsed = value
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed) } catch { return {} }
+  }
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, any> : {}
+}
+
+function mapMemory(item: any): AlmaMemory | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  const content = text(item.content).trim()
+  if (!id || !content) return null
+  const meta = memoryMetadata(item.metadata)
+  const score = Number(item.score)
+  return {
+    id,
+    content,
+    source: typeof meta.source === 'string' && meta.source.trim() ? meta.source.trim() : null,
+    durability: meta.durability === 'temporary' || meta.durability === 'permanent' ? meta.durability : null,
+    tags: stringList(meta.tags).slice(0, 20),
+    threadId: text(item.threadId).trim() || null,
+    createdAt: text(item.createdAt).trim() || null,
+    updatedAt: text(item.updatedAt).trim() || null,
+    // A search answer carries a cosine score; a plain list has none.
+    score: Number.isFinite(score) && score >= 0 ? score : null
+  }
+}
+
+const memoryLimit = (value: unknown, fallback: number): number => {
+  const limit = Math.trunc(Number(value))
+  return Number.isFinite(limit) ? Math.min(50, Math.max(1, limit)) : fallback
+}
+
+// The plain list is Alma's own page: newest last in its store, so the panel asks for an offset and
+// keeps Alma's order rather than re-sorting what it cannot see the whole of.
+async function getMemories(base: string, limit?: unknown, offset?: unknown): Promise<AlmaMemories> {
+  const page = memoryLimit(limit, 20)
+  const start = Math.max(0, Math.trunc(Number(offset)) || 0)
+  const result = await api<any>(base, `/api/memories?limit=${page}&offset=${start}`).catch((error: unknown) => {
+    throw error instanceof AlmaError && error.status === 503
+      ? new Error('Alma 的记忆服务还没有就绪')
+      : error
+  })
+  if (!Array.isArray(result?.items)) throw new Error('Alma 返回的记忆列表无法读取')
+  return {
+    items: result.items.map(mapMemory).filter((memory: AlmaMemory | null): memory is AlmaMemory => memory !== null),
+    total: count(result.total),
+    limit: page,
+    offset: start
+  }
+}
+
+// Search is read-shaped but Alma counts the access in the memory's metadata, so the panel only runs
+// it when the person asks (Enter), never while typing.
+async function searchMemories(base: string, query: unknown, limit?: unknown): Promise<AlmaMemories> {
+  const text = required(query, '搜索内容 ').trim()
+  if (text.length > 500) throw new Error('搜索内容太长了')
+  const page = memoryLimit(limit, 10)
+  const result = await api<any>(base, '/api/memories/search', 'POST', json({ query: text, limit: page })).catch((error: unknown) => {
+    if (!(error instanceof AlmaError)) throw error
+    if (error.status === 503) throw new Error('Alma 的记忆服务还没有就绪')
+    if (error.status === 400 && /embedding provider/i.test(error.message)) throw new Error('Alma 没有配置可用的嵌入模型，无法搜索记忆')
+    throw error
+  })
+  if (!Array.isArray(result?.results)) throw new Error('Alma 返回的记忆搜索结果无法读取')
+  const items = result.results.map(mapMemory).filter((memory: AlmaMemory | null): memory is AlmaMemory => memory !== null)
+  return { items, total: items.length, limit: page, offset: 0 }
+}
+
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
 // so a project made here is indistinguishable from one made in a terminal.
 function projectPath(name: string, given?: string): string {
@@ -1975,6 +2047,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.swarms', async () => {
     const base = await baseUrl(orca)
     return getSwarms(base)
+  })
+  // Alma's memory store: a page of it, or a semantic search. Read-only: nothing adds or deletes one.
+  orca.panels.handle('alma.memories', async ({ limit, offset }) => {
+    const base = await baseUrl(orca)
+    return getMemories(base, limit, offset)
+  })
+  orca.panels.handle('alma.memories.search', async ({ query, limit }) => {
+    const base = await baseUrl(orca)
+    return searchMemories(base, query, limit)
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.

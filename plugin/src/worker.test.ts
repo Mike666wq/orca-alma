@@ -1722,6 +1722,115 @@ test('alma.swarms reports herdr offline without failing, and names an unreadable
   assert.deepEqual(broken.worker.refusals, [])
 })
 
+test('alma.memories pages Alma\'s store, reads metadata objects and JSON strings, and drops empty rows', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/memories$/, (_body, url) => {
+      assert.equal(url.searchParams.get('limit'), '20')
+      assert.equal(url.searchParams.get('offset'), '0')
+      return ok({
+        total: 42,
+        items: [
+          { id: 'm1', content: '  用户偏好深色模式  ', metadata: { source: 'conversation', durability: 'permanent', tags: ['ui', ' 偏好 ', '', 7] }, threadId: 't1', createdAt: '2026-12-01T10:00:00Z', updatedAt: 5 },
+          { id: 'm2', content: '手动写入', metadata: '{"source":"manual","durability":"temporary","tags":"a,b"}', threadId: null },
+          { id: 'm3', content: '未知耐久度', metadata: { durability: 'forever', tags: 'nope' } },
+          { id: 'm4', content: '坏掉的 JSON', metadata: '{oops' },
+          { id: ' ', content: '没有 id' },
+          { id: 'm5', content: '   ' },
+          'nonsense'
+        ]
+      })
+    }]
+  ])
+  const data = await entry.worker.request('alma.memories', {})
+  assert.equal(data.total, 42)
+  assert.equal(data.limit, 20)
+  assert.equal(data.offset, 0)
+  // A row without an id or content is dropped; Alma's order is otherwise kept.
+  assert.deepEqual(data.items.map(memory => memory.id), ['m1', 'm2', 'm3', 'm4'])
+  assert.deepEqual(data.items[0], {
+    id: 'm1', content: '用户偏好深色模式', source: 'conversation', durability: 'permanent', tags: ['ui', '偏好'],
+    threadId: 't1', createdAt: '2026-12-01T10:00:00Z', updatedAt: null, score: null
+  })
+  // A JSON-string bag reads like an object; a string `tags` is not a list and is dropped.
+  assert.equal(data.items[1].source, 'manual')
+  assert.equal(data.items[1].durability, 'temporary')
+  assert.deepEqual(data.items[1].tags, [])
+  assert.deepEqual(data.items[2], {
+    id: 'm3', content: '未知耐久度', source: null, durability: null, tags: [],
+    threadId: null, createdAt: null, updatedAt: null, score: null
+  })
+  assert.equal(data.items[3].source, null)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.memories clamps the page and names an unreadable list or a starting service', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/memories$/, (_body, url) => {
+      assert.equal(url.searchParams.get('limit'), '50')
+      assert.equal(url.searchParams.get('offset'), '12')
+      return ok({ total: '3', items: [] })
+    }]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.memories', { limit: 999, offset: 12 }), { items: [], total: 3, limit: 50, offset: 12 })
+
+  const lower = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/memories$/, (_body, url) => {
+      assert.equal(url.searchParams.get('limit'), '1')
+      assert.equal(url.searchParams.get('offset'), '0')
+      return ok({ total: 1, items: [] })
+    }]
+  ])
+  assert.equal((await lower.worker.request('alma.memories', { limit: 0, offset: -4 })).limit, 1)
+
+  const broken = await mount([...catalogRoutes(), [/^GET \/api\/memories$/, () => ok({ items: null })]])
+  assert.equal(await broken.worker.request('alma.memories', {}).catch((error: Error) => error.message), 'Alma 返回的记忆列表无法读取')
+
+  const starting = await mount([...catalogRoutes(), [/^GET \/api\/memories$/, () => ({ status: 503, body: { error: 'memory service not ready' } })]])
+  assert.equal(await starting.worker.request('alma.memories', {}).catch((error: Error) => error.message), 'Alma 的记忆服务还没有就绪')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.memories.search sends the trimmed query once, keeps scores, and explains a missing embedding model', async () => {
+  let seen: unknown = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/memories\/search$/, body => {
+      seen = body
+      return ok({
+        results: [
+          { id: 'm1', content: '深色模式', metadata: { source: 'conversation' }, score: 0.8123 },
+          { id: 'm2', content: '旧的 JSON', metadata: '{"durability":"permanent"}', score: 0.5 },
+          { id: 'm3', content: '' }
+        ]
+      })
+    }]
+  ])
+  const data = await entry.worker.request('alma.memories.search', { query: '  主题设置 ', limit: 5 })
+  assert.deepEqual(seen, { query: '主题设置', limit: 5 })
+  assert.deepEqual(data.items.map(memory => memory.id), ['m1', 'm2'])
+  assert.equal(data.items[0].score, 0.8123)
+  assert.equal(data.items[0].source, 'conversation')
+  assert.equal(data.items[1].durability, 'permanent')
+  assert.equal(data.total, 2)
+  assert.equal(data.limit, 5)
+
+  const noEmbedding = await mount([...catalogRoutes(), [/^POST \/api\/memories\/search$/, () => ({ status: 400, body: { error: 'No embedding provider configured for semantic search' } })]])
+  assert.equal(await noEmbedding.worker.request('alma.memories.search', { query: '主题' }).catch((error: Error) => error.message), 'Alma 没有配置可用的嵌入模型，无法搜索记忆')
+
+  const starting = await mount([...catalogRoutes(), [/^POST \/api\/memories\/search$/, () => ({ status: 503, body: { error: 'memory service not ready' } })]])
+  assert.equal(await starting.worker.request('alma.memories.search', { query: '主题' }).catch((error: Error) => error.message), 'Alma 的记忆服务还没有就绪')
+
+  const broken = await mount([...catalogRoutes(), [/^POST \/api\/memories\/search$/, () => ok({ results: null })]])
+  assert.equal(await broken.worker.request('alma.memories.search', { query: '主题' }).catch((error: Error) => error.message), 'Alma 返回的记忆搜索结果无法读取')
+
+  assert.equal(await entry.worker.request('alma.memories.search', bad<{ query: string }>({ query: '  ' })).catch((error: Error) => error.message), '搜索内容 不能为空')
+  assert.equal(await entry.worker.request('alma.memories.search', { query: 'x'.repeat(501) }).catch((error: Error) => error.message), '搜索内容太长了')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

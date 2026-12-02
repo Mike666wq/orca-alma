@@ -292,6 +292,31 @@ const shim = mode => `(() => {
           ]
         }
         ` : ''}
+        ${mode === 'memories' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.memories ||= Array.from({ length: 25 }, (_, index) => {
+          const number = String(index + 1).padStart(2, '0')
+          return index === 0
+            ? { id: 'm01', content: '用户偏好深色模式，命令输出要贴原文。', source: 'conversation', durability: 'permanent', tags: ['偏好', 'ui'], threadId: 't-mem', createdAt: '2026-12-01T10:00:00Z', updatedAt: '2026-12-01T10:00:00Z', score: null }
+            : { id: 'm' + number, content: '记忆 ' + number + '：构建前先跑类型检查。', source: 'sleep', durability: 'temporary', tags: [], threadId: null, createdAt: '2026-12-01T09:00:00Z', updatedAt: '2026-12-01T09:00:00Z', score: null }
+        })
+        window.__smoke.memoryRequests ||= 0
+        window.__smoke.memorySearches ||= []
+        if (name === 'alma.memories') {
+          window.__smoke.memoryRequests += 1
+          const limit = input?.limit ?? 20
+          const offset = input?.offset ?? 0
+          return { items: window.__smoke.memories.slice(offset, offset + limit), total: window.__smoke.memories.length, limit, offset }
+        }
+        if (name === 'alma.memories.search') {
+          window.__smoke.memorySearches.push(input)
+          const query = String(input?.query || '')
+          const items = window.__smoke.memories.filter(memory => memory.content.includes(query)).slice(0, input?.limit ?? 10)
+          return { items, total: items.length, limit: input?.limit ?? 10, offset: 0 }
+        }
+        if (name === 'alma.thread.open') return { opened: true }
+        ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -374,7 +399,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -412,7 +437,8 @@ const labels = {
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
-  boards: 'read-only boards, per-column cards and needs-you with a worker shim'
+  boards: 'read-only boards, per-column cards and needs-you with a worker shim',
+  memories: 'read-only memory list, paging and semantic search with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1567,6 +1593,81 @@ async function checkBoards() {
   }
 }
 
+// Alma's memory store sits in the thread menu, read-only: a page of memories, a `加载更多` that
+// asks for the next offset, and a search box that reaches semantic search only on Enter.
+async function checkMemories() {
+  const label = 'memories'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=memories`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't-mem', title: 'Memory chat', workspaceId: 'w1', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.locator('.nav-item', { hasText: 'Memory chat' }).click()
+    await page.click('#thread-actions')
+    await page.click('#open-memories')
+    const opened = await page.waitForFunction(() => document.querySelector('#memories-dialog')?.open
+      && document.querySelectorAll('#memories-list .memory-item').length === 20, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the first page of memories did not load')
+    if ((await page.textContent('#memories-summary')) !== '共 25 条 · 已显示 20 条') return fail(`the summary reads ${await page.textContent('#memories-summary')}`)
+    const first = page.locator('#memories-list .memory-item').first()
+    const content = (await first.locator('.memory-content').textContent()) || ''
+    if (!content.includes('用户偏好深色模式')) return fail(`the first memory reads ${JSON.stringify(content)}`)
+    const chips = await first.locator('.memory-chip').allTextContents()
+    if (chips.join(',') !== '会话,长期,#偏好,#ui') return fail(`the chips read ${chips.join(',')}`)
+    // A memory that names its thread can open it in Alma.
+    await first.locator('.memory-thread').click()
+    const openedThread = await page.evaluate(() => window.__smoke.requests()
+      .some(([name, input]) => name === 'alma.thread.open' && input?.threadId === 't-mem'))
+    if (!openedThread) return fail('the thread button did not open its conversation')
+    // The second page asks for the next offset and appends to the list.
+    await page.click('#memories-more')
+    const appended = await page.waitForFunction(() => document.querySelectorAll('#memories-list .memory-item').length === 25, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!appended) return fail('加载更多 did not append the second page')
+    if (await page.locator('#memories-more').isVisible()) return fail('加载更多 stayed visible past the last page')
+    const offsets = await page.evaluate(() => window.__smoke.requests()
+      .filter(([name]) => name === 'alma.memories').map(([, input]) => input?.offset))
+    if (offsets.join(',') !== '0,20') return fail(`the page offsets are ${offsets.join(',')}`)
+    // Enter in the search box runs Alma's semantic search once, with the trimmed query.
+    await page.fill('#memory-search', '  深色  ')
+    await page.press('#memory-search', 'Enter')
+    const searched = await page.waitForFunction(() => document.querySelectorAll('#memories-list .memory-item').length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!searched) return fail('the search did not narrow the list')
+    if ((await page.textContent('#memories-summary')) !== '搜索到 1 条') return fail(`the search summary reads ${await page.textContent('#memories-summary')}`)
+    const searches = await page.evaluate(() => window.__smoke.memorySearches)
+    if (searches.length !== 1 || searches[0]?.query !== '深色' || searches[0]?.limit !== 20) return fail(`the search sent ${JSON.stringify(searches)}`)
+    // A search with no hits says so rather than showing an empty box.
+    await page.fill('#memory-search', '不存在的记忆')
+    await page.press('#memory-search', 'Enter')
+    const emptySearch = await page.waitForFunction(() => document.querySelector('#memories-list')?.textContent.includes('没有匹配的记忆'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptySearch) return fail('an empty search did not explain itself')
+    // Clearing the box and pressing Enter goes back to the first page.
+    await page.fill('#memory-search', '')
+    await page.press('#memory-search', 'Enter')
+    const cleared = await page.waitForFunction(() => document.querySelectorAll('#memories-list .memory-item').length === 20, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!cleared) return fail('clearing the search did not return to the list')
+    // Read-only: nothing created, changed or deleted a memory.
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const mutating = requests.filter(name => /memor(y|ies)\.(add|create|delete|update|save|post|edit)/.test(name))
+    if (mutating.length) return fail(`a memory mutation was sent: ${mutating.join(',')}`)
+    await page.click('#close-memories')
+    if (await page.locator('#memories-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: first page, 加载更多, thread open, semantic search on Enter and the empty search all read only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1587,6 +1688,7 @@ try {
   await checkRoutines()
   await checkSwarms()
   await checkBoards()
+  await checkMemories()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

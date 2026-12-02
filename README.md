@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.18.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.19.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -49,6 +49,7 @@ contain Alma; it only talks to it.
 | Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
+| Memories | Thread menu **记忆** | Alma's stored memories, read-only: a paged list with each memory's source, durability and tags, a **加载更多** page, and semantic search on Enter. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -547,6 +548,31 @@ roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`
   button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Steering a swarm
   belongs to Alma's own swarm panel.
 
+### Memories (记忆)
+
+The thread menu's **记忆** opens Alma's long-term memory store, read-only. Memory is what Alma
+keeps between sessions: facts, preferences and notes it wrote while working, tagged with where
+they came from and whether they are temporary or permanent.
+
+- The list is Alma's own page (`GET /api/memories?limit=20&offset=0`), newest first in Alma's
+  order. Each row shows the content (clamped to four lines), `会话` / `手动` / `睡眠整理` /
+  `导入` as its source, `临时` or `长期` as its durability, its `#tags`, the relevance when it
+  came from a search, and the time it was written. A memory that names its thread gets a
+  **会话** button that opens that conversation in Alma.
+- **加载更多** asks for the next offset and appends, so the list never re-sorts what the panel
+  cannot see the whole of. The summary reads `共 N 条 · 已显示 M 条`.
+- Typing in the search box is free; pressing **Enter** runs Alma's semantic search
+  (`POST /api/memories/search`), because each search embeds the query and counts an access on
+  the memories it returns. Clearing the box and pressing Enter goes back to the first page. A
+  search with no hits says so, and a missing embedding provider reads as
+  `Alma 没有配置可用的嵌入模型，无法搜索记忆` rather than a raw 400.
+- **Nothing here writes to Alma**: there is no create, edit or delete button, and the worker
+  never builds a mutating memory route. A memory without an id or content is dropped, a
+  metadata bag stored as a JSON string is read like an object, an unknown durability or a
+  malformed bag reads as absent, and tags are trimmed and capped at 20.
+- The list is read when the dialog opens and on the refresh button, not by the four-second
+  poll. A 503 from Alma reads as `Alma 的记忆服务还没有就绪`.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -605,6 +631,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
+        │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (read-only memories)
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
@@ -766,6 +793,36 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.19.0 — memories
+
+- The thread menu's **记忆** opens Alma's long-term memory store, read-only: a page of memories
+  with each row's content, source (`会话` / `手动` / `睡眠整理` / `导入`), durability (`临时` /
+  `长期`), `#tags`, write time and a **会话** button that opens the memory's thread. **加载更多**
+  asks for the next offset and appends; the summary reads `共 N 条 · 已显示 M 条`. Pressing
+  **Enter** in the search box runs Alma's semantic search (typing never does), and clearing the
+  box and pressing Enter returns to the first page. A search with no hits says so.
+- The new worker requests are `alma.memories` (`GET /api/memories?limit=&offset=`, limit clamped
+  to 1–50, offset to ≥0) and `alma.memories.search` (`POST /api/memories/search`, trimmed query
+  capped at 500 characters). The worker reads a metadata bag stored as an object or a JSON
+  string, keeps only a known `temporary` / `permanent` durability, trims and caps tags at 20,
+  drops a row without an id or content, and passes a search score through as `score`. A 503 reads
+  as `Alma 的记忆服务还没有就绪`, and a 400 naming a missing embedding provider as
+  `Alma 没有配置可用的嵌入模型，无法搜索记忆`. Nothing creates, edits or deletes a memory.
+- Verified 2026-12-02 from this tree: 75 plugin tests passed (three new: page mapping with
+  object/JSON metadata, row dropping and clamping; page clamping plus the unreadable-list and
+  starting-service errors; and search trimming, scores, the missing-embedding message and the
+  empty/too-long query refusals). TypeScript reported zero errors. `orca plugin check` was valid
+  with no errors or warnings. All twenty-three startup checks passed, including the new memory
+  check (first page, **加载更多** offsets `0,20`, the thread button, semantic search on Enter only,
+  the empty search and no mutating memory route). The live browser smoke run passed all 25
+  checks: a new step compares the first page and total with `GET /api/memories` and proves no
+  memory search or write was sent (`08h-memories.png`; semantic search is left to the person
+  because it embeds the query and counts an access). This machine's memory store is empty, so
+  the live run exercised the empty state; the non-empty mapping, paging and search are covered
+  by the unit and startup checks. The live run writes nothing. The run also fixed a reply-text
+  race in the harness: `waitIdle` can arrive a beat before the last streamed delta, so reply
+  steps now wait for the marker text itself.
 
 ### 0.18.0 — swarms and herdr
 
@@ -1298,7 +1355,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0` and `v0.18.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0` and `v0.19.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

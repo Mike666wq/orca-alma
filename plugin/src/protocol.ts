@@ -287,6 +287,26 @@ export type AlmaSwarms = {
   agents: string[]
   swarms: AlmaSwarm[]
 }
+// One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
+// draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
+// on a semantic search answer.
+export type AlmaMemory = {
+  id: string
+  content: string
+  source: string | null
+  durability: string | null
+  tags: string[]
+  threadId: string | null
+  createdAt: string | null
+  updatedAt: string | null
+  score: number | null
+}
+export type AlmaMemories = {
+  items: AlmaMemory[]
+  total: number
+  limit: number
+  offset: number
+}
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -498,6 +518,9 @@ export type AlmaRequests = {
   'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
+  // Alma's memory store: one page, or a semantic search over it. Both read-only.
+  'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
+  'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.
