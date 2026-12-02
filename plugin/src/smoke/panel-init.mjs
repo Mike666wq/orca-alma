@@ -347,6 +347,37 @@ const shim = mode => `(() => {
         }
         window.__smoke.swarmRequests ||= 0
         if (name === 'alma.swarms') { window.__smoke.swarmRequests += 1; return window.__smoke.swarms }
+        // One detail per swarm id. The panel loads it only when a row expands; the read route is
+        // the only swarm request this mode ever answers.
+        window.__smoke.swarmDetails ||= {
+          s1: { swarm: {
+            id: 's1', title: '发布 0.18.0', createdAt: '2026-12-02T08:00:00Z', updatedAt: '2026-12-02T09:00:00Z',
+            workspaceId: 'w1', done: false, counts: { members: 2, workers: 1, working: 1, waiting: 1, blocked: 0, starting: 0, stopped: 0, done: 0 }, stalls: 1,
+            members: [
+              { name: '协调者', role: 'coordinator', pane: 'p1', tab: '协调者', agent: 'claude', model: 'opus', parent: null, group: 'core', state: 'working', done: false, posts: 12, lastPostAt: '2026-12-02T09:00:00Z', activity: '整理发布清单', unread: 2, brief: '负责协调整个蜂群', channels: ['main'], workdir: '/tmp/w', joinedAt: '2026-12-02T08:00:00Z' },
+              { name: '写手', role: 'worker', pane: 'p2', tab: '写手', agent: 'codex', model: 'gpt-5', parent: '协调者', group: 'docs', state: 'waiting', done: false, posts: 3, lastPostAt: '2026-12-02T09:03:00Z', activity: '等待审阅', unread: 0, brief: '负责文档', channels: ['docs'], workdir: '/tmp/w', joinedAt: '2026-12-02T08:01:00Z' }
+            ],
+            posts: [
+              { seq: 1, agent: '协调者', text: '大家先看一下迁移计划。', time: '2026-12-02T09:00:00Z', kind: 'chat', channel: 'main', to: null },
+              { seq: 2, agent: '写手', text: '文档骨架已经提交。', time: '2026-12-02T09:03:00Z', kind: 'chat', channel: 'docs', to: '协调者' }
+            ],
+            total: 2, channels: ['main', 'docs']
+          } },
+          s2: { swarm: {
+            id: 's2', title: '旧蜂群', createdAt: '2026-12-01T08:00:00Z', updatedAt: null,
+            workspaceId: 'w1', done: true, counts: { members: 1, workers: 1, working: 0, waiting: 0, blocked: 0, starting: 0, stopped: 0, done: 1 }, stalls: 0,
+            members: [{ name: '旧成员', role: 'worker', pane: 'p9', tab: '旧成员', agent: 'pi', model: null, parent: null, group: null, state: 'done', done: true, posts: 1, lastPostAt: '2026-12-01T08:02:00Z', activity: '', unread: 0, brief: '旧的成员', channels: [], workdir: null, joinedAt: '2026-12-01T08:00:00Z' }],
+            posts: [{ seq: 1, agent: '旧成员', text: '旧消息', time: '2026-12-01T08:02:00Z', kind: 'chat', channel: null, to: null }],
+            total: 1, channels: []
+          } }
+        }
+        window.__smoke.swarmDetailRequests ||= []
+        window.__smoke.swarmDetailOffline ??= false
+        if (name === 'alma.swarm.detail') {
+          window.__smoke.swarmDetailRequests.push(input?.swarmId)
+          if (window.__smoke.swarmDetailOffline) throw new Error('Herdr 离线，无法读取蜂群详情')
+          return window.__smoke.swarmDetails[input?.swarmId] || { swarm: null }
+        }
         ` : ''}
         ${mode === 'boards' ? `
         if (name === 'alma.models') return []
@@ -711,6 +742,7 @@ const labels = {
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
+  swarmDetail: 'one swarm expanding to its members and recent board messages with a worker shim',
   boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim'
@@ -2016,6 +2048,128 @@ async function checkSwarms() {
   }
 }
 
+// One swarm expands in place, read-only: its members and newest board messages come from the detail
+// request keyed by that swarm's id. Switching rows must never show the other row's data, a refresh
+// re-reads exactly that swarm, and nothing but the roster and the detail read is ever requested.
+async function checkSwarmDetail() {
+  const label = 'swarm detail'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const textOf = async locator => (await locator.textContent()) || ''
+  try {
+    await page.goto(`${origin}/chat.html?mode=swarms`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#swarms-list .swarm-item').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the roster did not load')
+    const s1 = page.locator('#swarms-list .swarm-item', { hasText: '发布 0.18.0' })
+    const s2 = page.locator('#swarms-list .swarm-item', { hasText: '旧蜂群' })
+
+    await s1.locator('.swarm-row').click()
+    const expanded = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.querySelector('.swarm-member-name')?.textContent === '协调者'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('expanding did not read the members')
+    if ((await s1.locator('.swarm-row').getAttribute('aria-expanded')) !== 'true') return fail('the row is not marked expanded')
+    if ((await s1.locator('.swarm-member-name').allTextContents()).join(',') !== '协调者,写手') return fail('the member order is wrong')
+    const lead = s1.locator('.swarm-member', { hasText: '协调者' })
+    for (const [selector, expected] of [
+      ['.swarm-member-role', 'coordinator'],
+      ['.swarm-member-state', '工作中'],
+      ['.swarm-member-agent', 'claude · opus'],
+      ['.swarm-member-unread', '未读 2']
+    ]) {
+      const actual = await textOf(lead.locator(selector))
+      if (actual !== expected) return fail(`the lead's ${selector} is ${JSON.stringify(actual)}`)
+    }
+    for (const word of ['整理发布清单', '负责协调整个蜂群']) {
+      if (!(await textOf(lead)).includes(word)) return fail(`the lead is missing ${word}`)
+    }
+    if ((await s1.locator('.swarm-post-agent').allTextContents()).join(',') !== '@协调者,@写手') return fail('the posts are not attributed')
+    const firstPost = s1.locator('.swarm-post').first()
+    if ((await textOf(firstPost.locator('.swarm-post-channel'))) !== '#main') return fail('the first post has no channel')
+    if ((await textOf(firstPost.locator('.swarm-post-text'))) !== '大家先看一下迁移计划。') return fail('the first post text is wrong')
+    if (!(await firstPost.locator('.swarm-post-time').count())) return fail('the first post has no time')
+
+    // Refresh re-reads exactly this swarm and draws what changed.
+    await page.evaluate(() => { window.__smoke.swarmDetails.s1.swarm.members[0].activity = '正在发布' })
+    await s1.locator('.swarm-detail-refresh').click()
+    const refreshed = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.textContent.includes('正在发布')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refreshed) return fail('the detail refresh did not show the new activity')
+
+    // Switching to another swarm draws its own detail and leaves the first row intact.
+    await s2.locator('.swarm-row').click()
+    const switched = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('旧蜂群'))
+      return item?.querySelector('.swarm-member-name')?.textContent === '旧成员'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!switched) return fail('the second swarm did not load its own members')
+    if ((await textOf(s1)).includes('旧成员')) return fail('the first row showed the second swarm')
+    if ((await textOf(s2)).includes('协调者')) return fail('the second row showed the first swarm')
+    if (!(await textOf(s1)).includes('写手')) return fail('the first row lost its own detail')
+
+    // An empty detail explains itself.
+    await page.evaluate(() => {
+      window.__smoke.swarmDetails.s1.swarm.members = []
+      window.__smoke.swarmDetails.s1.swarm.posts = []
+      window.__smoke.swarmDetails.s1.swarm.total = 0
+    })
+    await s1.locator('.swarm-detail-refresh').click()
+    const empty = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.textContent.includes('这个蜂群还没有成员。') && item?.textContent.includes('这个蜂群还没有看板消息。')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('an empty detail did not explain itself')
+
+    // A failed detail read is visible, and retrying after herdr comes back draws it.
+    await page.evaluate(() => { window.__smoke.swarmDetailOffline = true })
+    await s1.locator('.swarm-detail-refresh').click()
+    const failedRead = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.querySelector('.swarm-detail .dialog-error')?.textContent.includes('Herdr 离线')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed detail read was not visible')
+    if (!(await s1.locator('.swarm-detail-retry').count())) return fail('a failed detail read offers no retry')
+    await page.evaluate(() => { window.__smoke.swarmDetailOffline = false })
+    await s1.locator('.swarm-detail-retry').click()
+    const retried = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#swarms-list .swarm-item')].find(node => node.textContent.includes('发布 0.18.0'))
+      return item?.textContent.includes('这个蜂群还没有成员。') && !item.querySelector('.swarm-detail .dialog-error')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not clear the error')
+
+    // Herdr offline is a normal list state; the rows and their details stay where they were.
+    await page.evaluate(() => { window.__smoke.swarms.online = false })
+    await page.click('#orchestration-refresh')
+    const offline = await page.waitForFunction(() => document.querySelector('#herdr-status .herdr-badge')?.textContent === 'Herdr 离线', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!offline) return fail('the offline herdr badge did not render')
+
+    // Read-only in the strongest form: only the roster and the one detail read were ever requested.
+    const names = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const unexpected = names.filter(name => name.startsWith('alma.swarm') && name !== 'alma.swarms' && name !== 'alma.swarm.detail')
+    if (unexpected.length) return fail(`a route other than the detail read was sent: ${unexpected.join(',')}`)
+    const ids = await page.evaluate(() => window.__smoke.swarmDetailRequests)
+    if (!ids.includes('s1') || !ids.includes('s2')) return fail(`the detail reads were ${ids.join(',')}`)
+    if (ids.some(id => id !== 's1' && id !== 's2')) return fail(`an unexpected swarm id was requested: ${ids.join(',')}`)
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: expand, members, posts, refresh, switching, empty, offline and retry, detail reads only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 // Alma's boards sit above the routines, read-only: a row shows its counts and needs-you mark,
 // opening it draws its cards under the four column labels, and collapsing keeps them cached so
 // reopening asks Alma for nothing.
@@ -2669,6 +2823,7 @@ try {
   await checkOrchestration()
   await checkRoutines()
   await checkSwarms()
+  await checkSwarmDetail()
   await checkBoards()
   await checkMemories()
   await checkHerdr()

@@ -8,6 +8,7 @@ import type {
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
+  AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrKeys, AlmaHerdrRun,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
@@ -1188,6 +1189,112 @@ async function getSwarms(base: string): Promise<AlmaSwarms> {
     agents: stringList(agents?.installed).slice(0, 20),
     swarms: listed.swarms.map(mapSwarm).filter((swarm: AlmaSwarm | null): swarm is AlmaSwarm => swarm !== null)
   }
+}
+
+// A swarm detail is one read of the swarm's own id: the member roster and the newest board messages.
+// Nothing here mutates the swarm; the id must be one Alma could have issued before it is echoed back.
+const swarmIdPattern = /^[A-Za-z0-9_-]{1,200}$/
+const swarmPostLimit = 50
+
+function mapSwarmMember(item: any): AlmaSwarmMember | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+  const name = text(item.name).trim()
+  if (!name) return null
+  return {
+    name,
+    role: text(item.role).trim(),
+    pane: text(item.pane).trim() || null,
+    tab: text(item.tab).trim() || null,
+    agent: text(item.agent).trim() || null,
+    model: text(item.model).trim() || null,
+    parent: text(item.parent).trim() || null,
+    group: text(item.group).trim() || null,
+    state: text(item.state).trim() || 'unknown',
+    done: item.done === true,
+    posts: count(item.posts),
+    lastPostAt: boardText(item.lastPostAt),
+    activity: text(item.activity).trim(),
+    unread: count(item.unread),
+    brief: text(item.brief).trim(),
+    channels: stringList(item.channels).slice(0, 20),
+    workdir: text(item.workdir).trim() || null,
+    joinedAt: boardText(item.joinedAt)
+  }
+}
+
+// A post without both an author and text is a bad row: a `@` with nothing behind it would make the
+// board look like someone spoke when nobody did. `order` keeps Alma's sequence for sorting while
+// rows without a usable `seq` stay where Alma put them.
+function mapSwarmPost(item: any, index: number): { post: AlmaSwarmPost; order: number } | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+  const agent = text(item.agent).trim()
+  const body = text(item.text).trim()
+  if (!agent || !body) return null
+  const rawSeq = Number(item.seq)
+  const hasSeq = Number.isFinite(rawSeq) && rawSeq >= 0
+  const seq = hasSeq ? Math.trunc(rawSeq) : index + 1
+  return {
+    order: hasSeq ? seq : index,
+    post: {
+      seq,
+      agent,
+      text: body,
+      time: boardText(item.time),
+      kind: text(item.kind).trim() || 'post',
+      channel: text(item.channel).trim() || null,
+      to: text(item.to).trim() || null
+    }
+  }
+}
+
+function mapSwarmDetail(value: any): AlmaSwarmDetail | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const id = text(value.id).trim()
+  if (!id) return null
+  const members = Array.isArray(value.members)
+    ? value.members.map(mapSwarmMember).filter((member: AlmaSwarmMember | null): member is AlmaSwarmMember => member !== null)
+    : []
+  const rows: { post: AlmaSwarmPost; order: number }[] = Array.isArray(value.posts)
+    ? value.posts.map(mapSwarmPost).filter((row: { post: AlmaSwarmPost; order: number } | null): row is { post: AlmaSwarmPost; order: number } => row !== null)
+    : []
+  // Alma's board sequence is the order the posts were made; the panel shows the newest 50 only.
+  rows.sort((left, right) => left.order - right.order)
+  const posts = rows.slice(-swarmPostLimit).map(row => row.post)
+  return {
+    id,
+    // As in the roster, an untitled swarm is still real and its id is the only stable label.
+    title: text(value.title).trim() || id,
+    createdAt: boardText(value.createdAt),
+    updatedAt: boardText(value.updatedAt),
+    workspaceId: text(value.workspaceId).trim() || null,
+    // The roster sends a boolean but the detail sends Alma's own `done` record (null until ended),
+    // so any truthy value marks the swarm ended.
+    done: !!value.done,
+    counts: mapSwarmCounts(value.counts),
+    stalls: count(value.stalls),
+    members,
+    posts,
+    // A missing `total` still counts every row Alma sent, not just the 50 kept here.
+    total: Math.max(count(value.total), rows.length),
+    channels: stringList(value.channels).slice(0, 50)
+  }
+}
+
+// `swarm:null` is Alma's deliberate answer that the id no longer names a swarm. An unreadable body
+// and a 404 are different: the first is a contract failure, the second means the swarm is gone.
+async function getSwarmDetail(base: string, swarmId: unknown): Promise<AlmaSwarmDetailResult> {
+  const id = required(swarmId, '蜂群 ID ').trim()
+  if (!swarmIdPattern.test(id)) throw new Error('蜂群 ID 格式无效')
+  const result = await api<any>(base, `/api/herdr/swarm?id=${encodeURIComponent(id)}`).catch((error: unknown) => {
+    if (missing(error)) throw new Error('蜂群不存在或已被结束')
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法读取蜂群详情')
+    throw error
+  })
+  if (!result || typeof result !== 'object' || !('swarm' in result)) throw new Error('Alma 返回的蜂群详情无法读取')
+  if (result.swarm === null) return { swarm: null }
+  const swarm = mapSwarmDetail(result.swarm)
+  if (!swarm) throw new Error('Alma 返回的蜂群详情无法读取')
+  return { swarm }
 }
 
 // Herdr's workspaces hold the chats a person can hand work to. The list is read-only: `pane_id` is
@@ -3198,6 +3305,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.swarms', async () => {
     const base = await baseUrl(orca)
     return getSwarms(base)
+  })
+  // One swarm's members and recent board posts: a read, loaded only when the row is expanded.
+  orca.panels.handle('alma.swarm.detail', async ({ swarmId }) => {
+    const base = await baseUrl(orca)
+    return getSwarmDetail(base, swarmId)
   })
   orca.panels.handle('alma.herdr.workspaces', async () => {
     const base = await baseUrl(orca)

@@ -70,8 +70,10 @@ const state = {
     // board keeps this draft: reopening the board draws the form again with what was typed.
     boardEdit: '', boardEditTitle: '', boardEditBody: '', boardEditError: '', boardEditBusy: false,
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
-    // messaged, ended or killed from here.
+    // messaged, ended or killed from here. `swarmOpen` says which row is expanded; `swarmDetails`
+    // caches one read per swarm id, so switching rows can never show another swarm's members.
     swarms: null, swarmLoading: false, swarmError: '',
+    swarmOpen: {}, swarmDetails: {}, swarmDetailLoading: {}, swarmDetailErrors: {},
     // Herdr's workspaces and the chats in them, also read-only. `herdrOpen` says which workspace is
     // expanded; a workspace's chats stay cached when it collapses. `herdrTargets` is the small list
     // of Alma conversations that may follow a chat; it is read lazily, not on every poll.
@@ -2628,19 +2630,107 @@ function swarmCountChips(counts) {
   return chips
 }
 
-function swarmRow(swarm) {
-  const row = make('div', 'swarm-row', 'swarm-item')
+// Each expanded swarm draws its cached read: members first, then the newest board messages. The
+// cache is keyed by swarm id, so a slow answer for one swarm can never land in another row.
+function swarmMemberRow(member) {
+  const row = make('div', '', 'swarm-member')
   row.setAttribute('role', 'listitem')
+  const head = make('div', '', 'swarm-member-head')
+  head.append(make('span', member.name, 'swarm-member-name'))
+  if (member.role) head.append(make('span', member.role, 'swarm-member-role'))
+  const status = make('span', herdrStatusLabels[member.state] || member.state || '状态未知', 'swarm-member-state')
+  status.dataset.state = member.state || 'unknown'
+  head.append(status)
+  if (member.unread) head.append(make('span', `未读 ${member.unread}`, 'swarm-member-unread'))
+  row.append(head)
+  const meta = make('div', '', 'swarm-member-meta')
+  if (member.agent || member.model) meta.append(make('span', [member.agent, member.model].filter(Boolean).join(' · '), 'swarm-member-agent'))
+  if (member.activity) meta.append(make('span', member.activity, 'swarm-member-activity'))
+  if (meta.childNodes.length) row.append(meta)
+  if (member.brief) row.append(make('div', member.brief, 'swarm-member-brief'))
+  return row
+}
+
+function swarmPostRow(post) {
+  const row = make('div', '', 'swarm-post')
+  row.setAttribute('role', 'listitem')
+  const head = make('div', '', 'swarm-post-head')
+  head.append(make('span', `@${post.agent}`, 'swarm-post-agent'))
+  if (post.time) head.append(make('span', formatMoment(post.time), 'swarm-post-time'))
+  if (post.channel) head.append(make('span', `#${post.channel}`, 'swarm-post-channel'))
+  if (post.to) head.append(make('span', `→ ${post.to}`, 'swarm-post-to'))
+  row.append(head, make('div', post.text, 'swarm-post-text'))
+  return row
+}
+
+function swarmDetailBody(detail) {
+  const body = make('div', '', 'swarm-detail-body')
+  if (detail.total > detail.posts.length) body.append(make('div', `最近 ${detail.posts.length} 条消息，共 ${detail.total} 条`, 'swarm-detail-note'))
+  const members = make('div', '', 'swarm-members')
+  members.setAttribute('role', 'list')
+  members.append(...(detail.members.length ? detail.members.map(swarmMemberRow) : [make('div', '这个蜂群还没有成员。', 'nav-empty')]))
+  body.append(members)
+  const posts = make('div', '', 'swarm-posts')
+  posts.setAttribute('role', 'list')
+  posts.append(...(detail.posts.length ? detail.posts.map(swarmPostRow) : [make('div', '这个蜂群还没有看板消息。', 'nav-empty')]))
+  body.append(posts)
+  return body
+}
+
+function swarmDetailBox(swarm) {
+  const dialogState = state.orchestrationDialog
+  const detail = dialogState.swarmDetails[swarm.id]
+  const error = dialogState.swarmDetailErrors[swarm.id] || ''
+  const loading = !!dialogState.swarmDetailLoading[swarm.id]
+  const box = make('div', '', 'swarm-detail')
+  const head = make('div', '', 'swarm-detail-head')
+  head.append(make('span', '成员与看板消息', 'swarm-detail-title'))
+  const refresh = button('刷新', 'swarm-detail-refresh', () => void loadSwarmDetail(swarm.id))
+  refresh.dataset.focusKey = `swarm-refresh:${swarm.id}`
+  refresh.setAttribute('aria-label', `刷新蜂群 ${swarm.title} 的详情`)
+  refresh.disabled = loading
+  head.append(refresh)
+  box.append(head)
+  if (loading && detail === undefined) {
+    box.append(make('div', '正在读取蜂群详情…', 'nav-empty'))
+  } else {
+    // A failed refresh keeps whatever was read before and puts the error above it, so the failure
+    // is visible without discarding the last good members and messages.
+    if (error) {
+      const line = make('div', '', 'dialog-error')
+      line.setAttribute('role', 'alert')
+      line.append(make('span', error), button('重试', 'swarm-detail-retry', () => void loadSwarmDetail(swarm.id)))
+      box.append(line)
+    }
+    if (detail === null) box.append(make('div', '这个蜂群已经不存在了。', 'nav-empty'))
+    else if (detail) box.append(swarmDetailBody(detail))
+    else if (!error) box.append(make('div', '正在读取蜂群详情…', 'nav-empty'))
+  }
+  return box
+}
+
+function swarmRow(swarm) {
+  const dialogState = state.orchestrationDialog
+  const open = !!dialogState.swarmOpen[swarm.id]
+  const item = make('div', '', 'swarm-item')
+  item.setAttribute('role', 'listitem')
+  const row = button('', 'swarm-row', () => void toggleSwarm(swarm.id))
+  row.dataset.focusKey = `swarm-open:${swarm.id}`
+  row.setAttribute('aria-expanded', open ? 'true' : 'false')
+  row.setAttribute('aria-label', `${open ? '收起' : '展开'}蜂群 ${swarm.title} 的成员和看板消息`)
   const main = make('div', '', 'swarm-main')
   main.append(make('span', swarm.title, 'swarm-title'))
   if (swarm.done) main.append(make('span', '已结束', 'swarm-done'))
   row.append(main, swarmCountChips(swarm.counts))
   if (swarm.updatedAt) row.append(make('div', `更新：${formatMoment(swarm.updatedAt)}`, 'swarm-meta'))
-  return row
+  item.append(row)
+  if (open) item.append(swarmDetailBox(swarm))
+  return item
 }
 
 function renderSwarms() {
   const dialogState = state.orchestrationDialog
+  const focusedKey = focusKeyNow()
   const data = dialogState.swarms
   $('swarms-heading').textContent = data ? `蜂群 · ${data.swarms.length}` : '蜂群'
   const status = $('herdr-status')
@@ -2659,10 +2749,45 @@ function renderSwarms() {
   else if (!data.swarms.length) children.push(make('div', '还没有蜂群。在 Alma 的 herdr 会话里创建后会显示。', 'nav-empty'))
   else children.push(...data.swarms.map(swarmRow))
   $('swarms-list').replaceChildren(...children)
+  restoreFocusKey(focusedKey)
+}
+
+// One click opens a row and asks for its detail the first time; later clicks reuse that read until
+// **刷新**. A second click collapses it. The row is a read-only list item: it never writes.
+async function toggleSwarm(id) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.swarmOpen[id]) {
+    dialogState.swarmOpen[id] = false
+    renderSwarms()
+    return
+  }
+  dialogState.swarmOpen[id] = true
+  renderSwarms()
+  if (!(id in dialogState.swarmDetails)) await loadSwarmDetail(id)
+}
+
+// The detail is read only for the row that is open, keyed by its id. A failed read stays visible
+// with a retry; a `swarm:null` answer is an empty state, not an error.
+async function loadSwarmDetail(id) {
+  const dialogState = state.orchestrationDialog
+  if (!id || dialogState.swarmDetailLoading[id]) return
+  dialogState.swarmDetailLoading[id] = true
+  delete dialogState.swarmDetailErrors[id]
+  renderSwarms()
+  try {
+    const result = await call('alma.swarm.detail', { swarmId: id })
+    dialogState.swarmDetails[id] = result?.swarm || null
+  } catch (error) {
+    dialogState.swarmDetailErrors[id] = `读取蜂群详情失败：${errorText(error)}`
+  } finally {
+    delete dialogState.swarmDetailLoading[id]
+    renderSwarms()
+  }
 }
 
 // Swarms change with their members' turns; the dialog's four-second poll already covers the runs, so
-// the roster is read on open and on refresh to keep the request count small.
+// the roster is read on open and on refresh to keep the request count small. A refresh also re-reads
+// each expanded row's detail, so the members and board messages do not lag the counts.
 async function loadSwarms() {
   const dialogState = state.orchestrationDialog
   if (dialogState.swarmLoading) return
@@ -2678,6 +2803,11 @@ async function loadSwarms() {
     renderSwarms()
     // The empty terminal list says "Herdr 离线" when the roster knows it, so redraw it too.
     renderHerdr()
+  }
+  if (!dialogState.swarms) return
+  const listed = new Set(dialogState.swarms.swarms.map(swarm => swarm.id))
+  for (const id of Object.keys(dialogState.swarmOpen)) {
+    if (dialogState.swarmOpen[id] && listed.has(id)) await loadSwarmDetail(id)
   }
 }
 
@@ -3512,6 +3642,10 @@ function openOrchestrationDialog() {
   dialogState.boardAddBusy = false
   resetBoardEdit()
   dialogState.swarmError = ''
+  dialogState.swarmOpen = {}
+  dialogState.swarmDetails = {}
+  dialogState.swarmDetailLoading = {}
+  dialogState.swarmDetailErrors = {}
   dialogState.herdrError = ''
   dialogState.herdrOpen = {}
   dialogState.herdrTargets = null
@@ -3546,6 +3680,10 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.boardAddBusy = false
   resetBoardEdit()
   state.orchestrationDialog.boardOpen = {}
+  state.orchestrationDialog.swarmOpen = {}
+  state.orchestrationDialog.swarmDetails = {}
+  state.orchestrationDialog.swarmDetailLoading = {}
+  state.orchestrationDialog.swarmDetailErrors = {}
   state.orchestrationDialog.herdrOpen = {}
   state.orchestrationDialog.herdrTargets = null
   state.orchestrationDialog.herdrTargetsLoading = false
@@ -5197,6 +5335,10 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.boardAddBusy = false
   resetBoardEdit()
   state.orchestrationDialog.boardOpen = {}
+  state.orchestrationDialog.swarmOpen = {}
+  state.orchestrationDialog.swarmDetails = {}
+  state.orchestrationDialog.swarmDetailLoading = {}
+  state.orchestrationDialog.swarmDetailErrors = {}
   state.orchestrationDialog.herdrTargets = null
   state.orchestrationDialog.herdrTargetsLoading = false
   state.orchestrationDialog.herdrTargetsError = ''

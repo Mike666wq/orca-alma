@@ -745,10 +745,19 @@ try {
     assert(badge === (read.result.online ? 'Herdr 在线' : 'Herdr 离线'), `the herdr badge reads ${badge}`)
     if (expected.length === 0) {
       assert(((await page.textContent('#swarms-list')) || '').includes('还没有蜂群'), 'the empty swarm state is missing')
+    } else {
+      // The row is the detail control: it exists collapsed and is never opened in this run, because
+      // a real swarm's members and board messages are not this smoke's to inspect.
+      const rows = page.locator('#swarms-list .swarm-row')
+      assert(await rows.count() === expected.length, 'a swarm row has no detail control')
+      assert((await rows.first().getAttribute('aria-expanded')) === 'false', 'a swarm row opened without a click')
     }
-    // Reading a roster must never add, post, end or kill a member.
+    assert(await page.locator('#orchestration-refresh').count() === 1, 'the swarm refresh control is missing')
+    // Reading a roster must never add, post, end or kill a member, and no detail is read unless a
+    // row is expanded.
     const requests = (await state()).requests.map(entry => entry.name)
-    assert(!requests.some(name => /^alma\.swarm\./.test(name)), 'a mutating swarm route was sent')
+    assert(!requests.some(name => /^alma\.swarm\.(add|post|kill|end|model|title|plan|channel|wait)$/.test(name)), 'a mutating swarm route was sent')
+    assert(!requests.includes('alma.swarm.detail'), 'a swarm detail was read without expanding a row')
     await shot('08f-swarms')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
@@ -835,12 +844,15 @@ try {
           .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
           .replace(/\r/g, '')
           .replace(/\s+$/, '')
-        const paneRead = await (await fetch(`${baseUrl}/api/herdr/rpc`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ method: 'pane.read', params: { pane_id: panes[0].pane_id, source: 'visible' } })
-        })).json()
-        const expectedScreen = clean(paneRead?.result?.read?.text)
+        const readPane = async () => {
+          const paneRead = await (await fetch(`${baseUrl}/api/herdr/rpc`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ method: 'pane.read', params: { pane_id: panes[0].pane_id, source: 'visible' } })
+          })).json()
+          return clean(paneRead?.result?.read?.text)
+        }
+        const expectedScreen = await readPane()
         const screenMark = await mark()
         await page.locator('#herdr-workspaces .herdr-chat-view').first().click()
         const screenCall = await settled('alma.herdr.read', screenMark)
@@ -849,8 +861,17 @@ try {
         assert((await page.textContent('#herdr-screen-title')) === (panes[0].tab || ''), 'the screen dialog does not name the chat')
         const shown = (await page.textContent('#herdr-screen-text')) || ''
         assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
-        if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
-        else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
+        // A live agent rewrites its screen while the dialog reads it, so two API reads of the same
+        // pane can differ. Compare exactly only when the screen stayed still across the read; an
+        // active screen is reported rather than turned into a false mismatch.
+        const afterScreen = await readPane()
+        const screenChanged = expectedScreen !== afterScreen
+        if (!screenChanged) {
+          if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
+          else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
+        } else if (!shown.includes('没有可显示的屏幕内容')) {
+          assert(shown.trim().length > 0, 'a changing screen was drawn empty')
+        }
         // The key row is drawn from local state only; this run only checks that it is visible and
         // never clicks it, because a key would type into the person's real terminal.
         assert(await page.locator('#herdr-keys').isVisible(), 'the key row is missing')

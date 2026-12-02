@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.35.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.36.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -47,7 +47,7 @@ contain Alma; it only talks to it.
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
-| Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
+| Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
@@ -689,9 +689,25 @@ roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`
   a title falls back to its id, and a row without an id is dropped; counters are clamped to
   non-negative integers.
 - The roster is read on open and on the refresh button, not by the four-second personal poll.
+- Clicking a swarm expands it in place and reads `GET /api/herdr/swarm?id=<swarmId>` once
+  (`alma.swarm.detail`). The row stays a collapsed/expanded button with `aria-expanded`; a
+  second click collapses it without another request.
+- The detail shows each member's name, role, state (`工作中`, `等待`, `等待你`, `完成`, …), agent
+  and model, current activity, unread count and brief, in Alma's member order. Below them are the
+  newest board messages, each with its `@author`, time, text and channel. Alma's `seq` order is
+  kept; only the newest 50 messages are mapped, and a row without both an author and text is
+  dropped. A detail without members or messages says `这个蜂群还没有成员。` /
+  `这个蜂群还没有看板消息。`.
+- **刷新** on the detail re-reads only that swarm; the dialog's own refresh button re-reads the
+  roster and each expanded detail. Details are cached per swarm id, so expanding a second swarm
+  never shows the first one's members or messages.
+- A detail that no longer exists (`swarm:null`) reads `这个蜂群已经不存在了。`; a 404 reads
+  `蜂群不存在或已被结束`, a 502 reads `Herdr 离线，无法读取蜂群详情`, and a body without a
+  usable swarm reads `Alma 返回的蜂群详情无法读取`. A failed read stays visible with **重试**.
+  Ids that Alma could not have issued are refused before any request (`蜂群 ID 格式无效`).
 - **Nothing here writes to a swarm**: there is no add, post, end, kill, model, title or plan
-  button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Steering a swarm
-  belongs to Alma's own swarm panel.
+  button, and the worker never builds a mutating `/api/herdr/swarm/...` route. Reading a detail
+  is a GET; steering a swarm belongs to Alma's own swarm panel.
 
 ### Herdr workspaces (终端会话)
 
@@ -1086,6 +1102,44 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.36.0 — reading one swarm's members and board messages
+
+- A swarm row in **编排 → 蜂群** now expands in place, read-only. It loads
+  `GET /api/herdr/swarm?id=<swarmId>` through the new `alma.swarm.detail` request on the first
+  click and draws the member roster — name, role, state, agent/model, current activity, unread
+  count and brief — followed by the newest board messages with their `@author`, time, text and
+  channel. A second click collapses the row; **刷新** re-reads only that swarm, and the dialog's
+  refresh re-reads the roster and every expanded detail.
+- The worker validates the id against Alma's own id shape before building the query, then maps
+  members in Alma's order and posts in ascending `seq` order, keeping at most the newest 50 and
+  dropping any post without both an author and text. `swarm:null` is an empty state
+  (`这个蜂群已经不存在了。`); a 404 reads `蜂群不存在或已被结束`, a 502 reads
+  `Herdr 离线，无法读取蜂群详情`, and a body without a usable swarm reads
+  `Alma 返回的蜂群详情无法读取`. The panel keeps the error visible with **重试**.
+- The detail is cached per swarm id, so switching or expanding a second row can never show the
+  first row's members or messages. Details are loaded on demand, not by the four-second poll.
+- **No swarm is ever written**: the panel sends only `alma.swarms` and `alma.swarm.detail`, both
+  GETs. There is no add, post, end, kill, model, title or plan control, and the worker builds no
+  mutating `/api/herdr/swarm/...` route.
+- Verified 2026-12-02 from this tree with mock hosts and fixtures only:
+  - `orca plugin test plugin --json`: **142 tests passed**, none failed or skipped. Three are
+    new: one GET from a valid id with member-order mapping, ascending `seq`, the newest 50 and
+    dropped bad rows; `swarm:null` plus 404, 502 and unreadable bodies; and invalid ids refused
+    before any request.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.36.0.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 27 startup checks passed**. The new check
+    expands both mock swarms, reads the lead member's role, state, agent/model, activity, unread
+    and brief, checks the post authors, channel, text and time, refreshes one detail, switches
+    between swarms without either row showing the other's data, shows the empty state, a visible
+    failed read and its retry, and the offline badge — while the only swarm routes requested are
+    the roster and the detail read.
+  - The live browser smoke's swarm step asserts the collapsed row and refresh control exist,
+    reads no detail, and still proves no mutating swarm route is sent. All 27 live checks passed
+    read-only; this machine has no swarm to expand. The herdr screen comparison now re-reads the
+    pane and compares exactly only when the screen stayed still, so an agent actively rewriting
+    its screen is reported instead of failing the run. The disposable workspace was archived.
 
 ### 0.35.0 — remembering one real command as a project rule
 
@@ -2211,7 +2265,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0` and `v0.35.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0` and `v0.36.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

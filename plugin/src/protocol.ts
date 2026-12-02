@@ -288,6 +288,58 @@ export type AlmaSwarm = {
   updatedAt: string | null
   counts: AlmaSwarmCounts
 }
+// One member of a swarm and the recent messages on its shared board. `state` is Alma's own member
+// state (`working`, `waiting`, `blocked`, `done`, …); `activity` is what the member is doing now.
+// The detail view is a read: no field here is ever sent back to Alma.
+export type AlmaSwarmMember = {
+  name: string
+  role: string
+  pane: string | null
+  tab: string | null
+  agent: string | null
+  model: string | null
+  parent: string | null
+  group: string | null
+  state: string
+  done: boolean
+  posts: number
+  lastPostAt: string | null
+  activity: string
+  unread: number
+  brief: string
+  channels: string[]
+  workdir: string | null
+  joinedAt: string | null
+}
+// A board message. `agent` is who posted it (the panel shows it as `@agent`) and `text` what was
+// said; `seq` is Alma's board order, kept ascending and capped to the newest 50 on the way out.
+export type AlmaSwarmPost = {
+  seq: number
+  agent: string
+  text: string
+  time: string | null
+  kind: string
+  channel: string | null
+  to: string | null
+}
+// One swarm read from `GET /api/herdr/swarm`. `total` is Alma's board total (or the rows it sent
+// when no total is given), while `posts` holds at most the newest 50.
+export type AlmaSwarmDetail = {
+  id: string
+  title: string
+  createdAt: string | null
+  updatedAt: string | null
+  workspaceId: string | null
+  done: boolean
+  counts: AlmaSwarmCounts
+  stalls: number
+  members: AlmaSwarmMember[]
+  posts: AlmaSwarmPost[]
+  total: number
+  channels: string[]
+}
+// `swarm:null` is Alma's answer when that id no longer names a swarm; it is a normal empty state.
+export type AlmaSwarmDetailResult = { swarm: AlmaSwarmDetail | null }
 // Herdr is the terminal layer Alma runs swarms and board cards in. `online` says whether it is
 // reachable from this Alma; `agents` are the coding CLIs it can start.
 export type AlmaSwarms = {
@@ -697,6 +749,8 @@ export type AlmaRequests = {
   'alma.board.add': { input: { boardId: string; title: string; body?: string }; output: AlmaBoardCard }
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
+  // One swarm's members and recent board messages, read-only and loaded only when a row expands.
+  'alma.swarm.detail': { input: { swarmId: string }; output: AlmaSwarmDetailResult }
   'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }
   // The conversations Alma will accept as the follower for a chat: its personal assistant's main
   // thread and the personal runs parented to it. Read before a follow is offered or sent.

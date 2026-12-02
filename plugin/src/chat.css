@@ -535,18 +535,47 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .herdr-badge[data-state="offline"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .herdr-agents { color: var(--muted); font-size: 10px; }
 .swarms-list { display: grid; gap: 3px; }
-.swarm-item { display: grid; gap: 2px; padding: 5px 6px; border: 1px solid transparent; border-radius: 8px; }
+.swarm-item { border: 1px solid transparent; border-radius: 8px; }
 .swarm-item:hover { border-color: var(--line); background: var(--hover); }
-.swarm-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.swarm-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 6px; width: 100%; padding: 5px 6px; border: 1px solid transparent; border-radius: 8px; background: none; color: inherit; text-align: left; }
+.swarm-row[aria-expanded="true"] { border-color: var(--line); }
+.swarm-main { flex: 1 1 auto; display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .swarm-title { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .swarm-done { flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); font-size: 9.5px; font-weight: 600; }
-.swarm-counts { display: flex; flex-wrap: wrap; gap: 3px; }
+.swarm-counts { flex: none; display: flex; flex-wrap: wrap; gap: 3px; }
 .swarm-count { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
 .swarm-count[data-kind="working"] { background: var(--accent-soft); color: var(--accent); }
 .swarm-count[data-kind="waiting"] { background: color-mix(in srgb, #a16207 14%, transparent); color: #a16207; }
 .swarm-count[data-kind="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .swarm-count[data-kind="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
-.swarm-meta { color: var(--muted); font-size: 9.5px; }
+.swarm-meta { flex-basis: 100%; color: var(--muted); font-size: 9.5px; }
+/* One swarm's members and recent board messages, read-only and loaded when the row expands. */
+.swarm-detail { display: grid; gap: 6px; margin: 0 6px 6px 10px; padding: 6px 0 0 9px; border-left: 1px solid var(--line); }
+.swarm-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.swarm-detail-title { color: var(--muted); font-size: 10px; font-weight: 600; }
+.swarm-detail-refresh, .swarm-detail-retry { flex: none; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.swarm-detail-refresh:hover:not(:disabled), .swarm-detail-retry:hover { border-color: var(--accent); color: var(--accent); }
+.swarm-detail-refresh:disabled { opacity: .45; }
+.swarm-detail-note { color: var(--muted); font-size: 9.5px; }
+.swarm-members, .swarm-posts { display: grid; gap: 4px; }
+.swarm-member { display: grid; gap: 2px; padding: 4px 5px; border-radius: 6px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.swarm-member-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
+.swarm-member-name { font-size: 11.5px; font-weight: 600; }
+.swarm-member-role { color: var(--muted); font-size: 9.5px; }
+.swarm-member-state { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.swarm-member-state[data-state="working"] { background: var(--accent-soft); color: var(--accent); }
+.swarm-member-state[data-state="waiting"] { background: color-mix(in srgb, #a16207 14%, transparent); color: #a16207; }
+.swarm-member-state[data-state="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.swarm-member-state[data-state="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.swarm-member-unread { padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 9.5px; font-weight: 600; }
+.swarm-member-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; color: var(--muted); font-size: 10px; min-width: 0; }
+.swarm-member-activity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swarm-member-brief { color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.swarm-post { display: grid; gap: 1px; padding: 4px 5px; border-left: 2px solid var(--line); }
+.swarm-post-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
+.swarm-post-agent { color: var(--accent); font-size: 10.5px; font-weight: 600; }
+.swarm-post-time, .swarm-post-channel, .swarm-post-to { color: var(--muted); font-size: 9.5px; }
+.swarm-post-text { font-size: 11px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Herdr workspaces and their chats: read-only, one workspace expanding to its panes. */
 .herdr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .herdr-head .usage-heading { margin-bottom: 6px; }

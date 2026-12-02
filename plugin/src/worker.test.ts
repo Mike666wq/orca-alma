@@ -2753,6 +2753,104 @@ test('alma.swarms reports herdr offline without failing, and names an unreadable
   assert.deepEqual(broken.worker.refusals, [])
 })
 
+test('alma.swarm.detail is one GET: member order, newest 50 posts sorted by seq, bad rows dropped', async () => {
+  const posts: any[] = []
+  for (let seq = 1; seq <= 55; seq++) {
+    posts.push({ seq, agent: seq % 2 ? 'lead' : 'worker', text: ` post ${seq} `, time: `2026-12-02T09:${String(seq).padStart(2, '0')}:00Z`, kind: 'chat', channel: seq % 2 ? 'main' : '', to: seq % 3 === 0 ? 'worker' : undefined })
+  }
+  // Alma's board sequence, not the array order, decides what "recent" means.
+  posts.reverse()
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/swarm$/, (_body, url) => {
+      assert.equal(url.searchParams.get('id'), 'swarm-1')
+      return ok({
+        swarm: {
+          id: 'swarm-1', title: ' 迁移登录 ', createdAt: '2026-12-02T08:00:00Z', updatedAt: '2026-12-02T09:00:00Z',
+          workspaceId: 'w1', done: { seq: 3, at: '2026-12-02T09:05:00Z', summary: '完成' },
+          counts: { members: 2, workers: 1, working: 1, waiting: -1, blocked: 0, starting: 0, stopped: 0, done: 0 },
+          stalls: 2,
+          members: [
+            { name: ' lead ', role: 'coordinator', pane: 'p1', tab: 'Lead', agent: 'claude', model: 'opus', parent: null, group: 'core', state: 'working', done: false, posts: 9, lastPostAt: '2026-12-02T09:00:00Z', activity: ' 写计划 ', unread: 3, brief: ' 负责协调 ', channels: ['main', '', 7], workdir: '/tmp/w', joinedAt: '2026-12-02T08:00:00Z' },
+            { name: '', role: 'orphan' },
+            'nonsense',
+            { name: 'worker', role: 7, state: '' }
+          ],
+          posts: [
+            { seq: 2, agent: 'worker', text: ' 第二条 ', time: '2026-12-02T09:02:00Z', kind: 'chat', channel: 'main', to: 'lead' },
+            ...posts,
+            { seq: 3, agent: '', text: 'no agent' },
+            { seq: 4, agent: 'lead', text: '   ' },
+            null,
+            { seq: 1, agent: 'lead', text: '第一条' }
+          ],
+          total: 60, edges: [], channels: ['main', ' ops ', ''], plan: null
+        },
+        me: 'lead', etag: 'abc'
+      })
+    }]
+  ])
+  const result = await entry.worker.request('alma.swarm.detail', { swarmId: 'swarm-1' })
+  // Only reads left the worker: the detail is never a write.
+  assert.ok(entry.calls.every(call => call.method === 'GET'), `a non-GET request was sent: ${entry.calls.map(call => `${call.method} ${call.path}`).join(', ')}`)
+  assert.equal(entry.calls.filter(call => call.path.startsWith('/api/herdr/swarm?id=')).length, 1)
+  const swarm = result.swarm!
+  assert.deepEqual(swarm, {
+    id: 'swarm-1', title: '迁移登录', createdAt: '2026-12-02T08:00:00Z', updatedAt: '2026-12-02T09:00:00Z',
+    workspaceId: 'w1', done: true,
+    counts: { members: 2, workers: 1, working: 1, waiting: 0, blocked: 0, starting: 0, stopped: 0, done: 0 },
+    stalls: 2,
+    members: [
+      { name: 'lead', role: 'coordinator', pane: 'p1', tab: 'Lead', agent: 'claude', model: 'opus', parent: null, group: 'core', state: 'working', done: false, posts: 9, lastPostAt: '2026-12-02T09:00:00Z', activity: '写计划', unread: 3, brief: '负责协调', channels: ['main'], workdir: '/tmp/w', joinedAt: '2026-12-02T08:00:00Z' },
+      { name: 'worker', role: '', pane: null, tab: null, agent: null, model: null, parent: null, group: null, state: 'unknown', done: false, posts: 0, lastPostAt: null, activity: '', unread: 0, brief: '', channels: [], workdir: null, joinedAt: null }
+    ],
+    // 57 sound rows, the newest 50 kept: seq 6 through 55, in board order.
+    posts: [...Array(50)].map((_, index) => {
+      const seq = index + 6
+      return { seq, agent: seq % 2 ? 'lead' : 'worker', text: `post ${seq}`, time: `2026-12-02T09:${String(seq).padStart(2, '0')}:00Z`, kind: 'chat', channel: seq % 2 ? 'main' : null, to: seq % 3 === 0 ? 'worker' : null }
+    }),
+    total: 60,
+    channels: ['main', 'ops']
+  })
+  assert.equal(swarm.posts.length, 50)
+  assert.equal(swarm.posts[0].seq, 6)
+  assert.equal(swarm.posts.at(-1)!.seq, 55)
+  assert.deepEqual(swarm.posts.map(post => post.seq), [...Array(50)].map((_, index) => index + 6))
+  assert.deepEqual(swarm.posts[0], { seq: 6, agent: 'worker', text: 'post 6', time: '2026-12-02T09:06:00Z', kind: 'chat', channel: null, to: 'worker' })
+  assert.ok(!JSON.stringify(result).includes('undefined'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.swarm.detail treats swarm:null as empty and maps 404, 502 and unreadable bodies', async () => {
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/swarm$/, () => ok({ swarm: null })]])
+  assert.deepEqual(await empty.worker.request('alma.swarm.detail', { swarmId: 'swarm-1' }), { swarm: null })
+
+  const gone = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/swarm$/, () => ({ status: 404, body: { error: 'Swarm not found' } })]])
+  assert.equal(await gone.worker.request('alma.swarm.detail', { swarmId: 'swarm-1' }).catch((error: Error) => error.message), '蜂群不存在或已被结束')
+
+  const offline = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/swarm$/, () => ({ status: 502, body: { error: 'herdr_unavailable' } })]])
+  assert.equal(await offline.worker.request('alma.swarm.detail', { swarmId: 'swarm-1' }).catch((error: Error) => error.message), 'Herdr 离线，无法读取蜂群详情')
+
+  // A 200 without a swarm member, a non-object swarm and a swarm without an id cannot be shown.
+  for (const swarm of ['missing', 'string', 'empty'] as const) {
+    const body = swarm === 'missing' ? {} : swarm === 'string' ? { swarm: 'nope' } : { swarm: { title: 'no id' } }
+    const broken = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/swarm$/, () => ok(body)]])
+    assert.equal(await broken.worker.request('alma.swarm.detail', { swarmId: 'swarm-1' }).catch((error: Error) => error.message), 'Alma 返回的蜂群详情无法读取')
+    assert.deepEqual(broken.worker.refusals, [])
+  }
+})
+
+test('alma.swarm.detail refuses an invalid id before asking Alma', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: 'bad/id' }).catch((error: Error) => error.message), '蜂群 ID 格式无效')
+  assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: 'has space' }).catch((error: Error) => error.message), '蜂群 ID 格式无效')
+  assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: 'x'.repeat(201) }).catch((error: Error) => error.message), '蜂群 ID 格式无效')
+  assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: '   ' }).catch((error: Error) => error.message), '蜂群 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.swarm.detail', { swarmId: bad<string>(undefined) }).catch((error: Error) => error.message), '蜂群 ID 不能为空')
+  assert.equal(entry.calls.filter(call => call.path.startsWith('/api/herdr/swarm')).length, 0)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.memories pages Alma\'s store, reads metadata objects and JSON strings, and drops empty rows', async () => {
   const entry = await mount([
     ...catalogRoutes(),
