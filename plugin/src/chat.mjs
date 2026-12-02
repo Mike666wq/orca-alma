@@ -75,6 +75,10 @@ const state = {
     data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '',
     steerId: '', steerText: '', steering: false, steerError: '',
     routines: null, routineLoading: false, routineError: '', routineBusy: '', routineConfirm: '', routineHistory: {},
+    // The inline routine form: `routineEditing` is null when it is closed, else `{ id, main }` with an
+    // empty id for a new routine. `routineRemove` is the row whose delete is armed by a first click.
+    // The form's values live in its own inputs, so a failed save keeps exactly what was typed.
+    routineEditing: null, routineFormError: '', routineSaving: false, routineRemove: '',
     // Boards are read-only and change slowly, so they load on open and on refresh only. `boardCards`
     // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
     // board keeps its cards, so reopening it never asks Alma again.
@@ -2251,23 +2255,252 @@ function routineRow(job) {
   if (job.lastResult) main.append(make('span', job.lastResult, 'routine-detail'))
   const actions = make('div', '', 'routine-actions')
   const confirming = dialogState.routineConfirm === job.id
+  const removing = dialogState.routineRemove === job.id
+  const busy = !!dialogState.routineBusy || dialogState.routineSaving
   const history = button('历史', 'run-action', () => void toggleRoutineHistory(job))
   const start = button(confirming ? '确认运行' : '运行', 'run-action', () => void requestRunRoutine(job))
   if (confirming) start.dataset.confirm = 'true'
+  const edit = button('编辑', 'run-action routine-edit', () => openRoutineForm(job))
+  const remove = button(removing ? '确认删除' : '删除', removing ? 'run-action routine-delete confirm' : 'run-action routine-delete', () => void requestRemoveRoutine(job))
+  if (removing) remove.dataset.confirm = 'true'
   const toggle = button(job.enabled ? '停用' : '启用', 'run-action', () => void toggleRoutine(job))
   history.dataset.focusKey = `routine-history:${job.id}`
   start.dataset.focusKey = `routine-run:${job.id}`
+  edit.dataset.focusKey = `routine-edit:${job.id}`
+  remove.dataset.focusKey = `routine-delete:${job.id}`
   toggle.dataset.focusKey = `routine-toggle:${job.id}`
   history.setAttribute('aria-label', `查看 ${job.name} 的运行历史`)
   start.setAttribute('aria-label', `立即运行 ${job.name}`)
+  edit.setAttribute('aria-label', `编辑 ${job.name}`)
+  remove.setAttribute('aria-label', removing ? `确认删除 ${job.name}` : `删除 ${job.name}`)
   toggle.setAttribute('aria-label', `${job.enabled ? '停用' : '启用'} ${job.name}`)
-  for (const action of [history, start, toggle]) action.disabled = !!dialogState.routineBusy
-  actions.append(history, start, toggle)
+  for (const action of [history, start, edit, remove, toggle]) action.disabled = busy
+  actions.append(history, start, edit, remove, toggle)
   row.append(status, main, actions)
   item.append(row)
-  // The history stays inside the routine's own row, so a long list never hides which job it belongs to.
-  if (dialogState.routineHistory[job.id]?.open) item.append(routineHistory(job))
+  // A delete waits for a second click and says what it costs; the warning replaces the history.
+  if (removing) item.append(make('div', '删除后不再运行，也无法恢复。再点一次「确认删除」才会真的删除。', 'routine-error'))
+  // The edit form and the history share the row: opening one closes the other.
+  if (dialogState.routineEditing?.id === job.id) item.append(routineForm())
+  else if (dialogState.routineHistory[job.id]?.open) item.append(routineHistory(job))
   return item
+}
+
+// The schedule hint follows the chosen type, so the expression's shape is on screen before a save.
+const routineScheduleHints = {
+  cron: 'cron 写法：分 时 日 月 周，例如 0 9 * * *（每天 9:00）或 30 9,13,17 * * *。',
+  every: '间隔写法：数字加 s/m/h/d，例如 15m、2h、1d。',
+  at: '相对时间或具体时间：30m、2h，或 2026-12-02T09:00:00+08:00。'
+}
+// What a new form starts with for each type.
+const routineFormDefaults = { cron: '0 9 * * *', every: '15m', at: '30m' }
+
+// The form draws from `routineEditing`, not from the job: every keystroke writes back there, so a
+// failed save redraws exactly what was typed. `id` empty means a new routine.
+function routineForm() {
+  const dialogState = state.orchestrationDialog
+  const editing = dialogState.routineEditing
+  const isMain = !!editing.main
+  const update = patch => Object.assign(editing, patch)
+  const form = make('form', '', 'routine-form-box')
+  const name = make('input', '', 'routine-form-name')
+  name.type = 'text'
+  name.maxLength = 120
+  name.placeholder = '例程名称'
+  name.setAttribute('aria-label', '例程名称')
+  name.value = editing.name
+  name.disabled = dialogState.routineSaving
+  name.dataset.focusKey = 'routine-form-name'
+  name.oninput = () => update({ name: name.value })
+  const prompt = make('textarea', '', 'routine-form-prompt')
+  prompt.rows = 3
+  prompt.maxLength = 8000
+  prompt.placeholder = isMain ? '由 Alma 管理，不能在这里修改' : '每次运行时交给 Alma 的提示词'
+  prompt.setAttribute('aria-label', '例程提示词')
+  prompt.value = editing.prompt
+  // A main-mode routine's payload is Alma's own; its prompt is shown but never written from here.
+  prompt.readOnly = isMain
+  prompt.disabled = dialogState.routineSaving
+  prompt.dataset.focusKey = 'routine-form-prompt'
+  prompt.oninput = () => update({ prompt: prompt.value })
+  const type = make('select', '', 'routine-form-type')
+  type.setAttribute('aria-label', '例程类型')
+  for (const [value, label] of [['cron', '按 cron 时间'], ['every', '固定间隔'], ['at', '指定时间']]) {
+    const option = make('option', label)
+    option.value = value
+    type.append(option)
+  }
+  type.value = editing.scheduleType
+  type.disabled = dialogState.routineSaving
+  type.dataset.focusKey = 'routine-form-type'
+  const schedule = make('input', '', 'routine-form-schedule')
+  schedule.type = 'text'
+  schedule.maxLength = 120
+  schedule.setAttribute('aria-label', '例程时间')
+  schedule.value = editing.schedule
+  schedule.disabled = dialogState.routineSaving
+  schedule.dataset.focusKey = 'routine-form-schedule'
+  schedule.oninput = () => update({ schedule: schedule.value })
+  const hint = make('p', routineScheduleHints[type.value], 'project-hint')
+  type.onchange = () => {
+    // Only an untouched or example schedule follows the type; a real expression is left alone.
+    const next = { scheduleType: type.value }
+    if (!schedule.value.trim() || Object.values(routineFormDefaults).includes(schedule.value.trim())) {
+      schedule.value = routineFormDefaults[type.value]
+      next.schedule = schedule.value
+    }
+    update(next)
+    hint.textContent = routineScheduleHints[type.value]
+  }
+  const enabled = make('input')
+  enabled.type = 'checkbox'
+  enabled.id = 'routine-form-enabled'
+  enabled.checked = editing.enabled
+  enabled.disabled = dialogState.routineSaving
+  enabled.dataset.focusKey = 'routine-form-enabled'
+  enabled.onchange = () => update({ enabled: enabled.checked })
+  const check = make('label', '', 'routine-form-check')
+  check.append(enabled, make('span', '保存后启用'))
+  const mainHint = make('p', '这个例程由 Alma 自己管理（主会话例程），提示词只能在那里修改。', 'project-hint')
+  mainHint.hidden = !isMain
+  const error = make('div', dialogState.routineFormError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.routineFormError
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', '', () => closeRoutineForm())
+  cancel.disabled = dialogState.routineSaving
+  const submit = button(dialogState.routineSaving ? '保存中…' : '保存', 'routine-form-submit', () => void saveRoutine())
+  submit.type = 'button'
+  submit.disabled = dialogState.routineSaving
+  actions.append(cancel, submit)
+  form.append(name, prompt, type, schedule, hint, check, mainHint, error, actions)
+  form.onsubmit = event => { event.preventDefault(); void saveRoutine() }
+  return form
+}
+
+// Opening the form prefills everything the job shows, so an edit starts from Alma's own values.
+function openRoutineForm(job = null) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineSaving || dialogState.routineBusy) return
+  // Pressing 新建例程 while its form is open returns to it rather than wiping the draft.
+  if (!job && dialogState.routineEditing && !dialogState.routineEditing.id) {
+    document.querySelector('#routines-list .routine-form-name')?.focus()
+    return
+  }
+  const scheduleType = job?.scheduleType || 'cron'
+  dialogState.routineEditing = {
+    id: job?.id || '',
+    main: job?.executionMode === 'main',
+    name: job?.name || '',
+    prompt: job?.prompt || '',
+    scheduleType: routineScheduleHints[scheduleType] ? scheduleType : 'cron',
+    schedule: job?.schedule || routineFormDefaults[scheduleType] || routineFormDefaults.cron,
+    enabled: job ? job.enabled : true
+  }
+  dialogState.routineFormError = ''
+  dialogState.routineRemove = ''
+  // One inline form at a time: an open history closes with it.
+  if (job) delete dialogState.routineHistory[job.id]
+  renderRoutines()
+  document.querySelector('#routines-list .routine-form-name')?.focus()
+}
+
+function closeRoutineForm() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineSaving) return
+  dialogState.routineEditing = null
+  dialogState.routineFormError = ''
+  renderRoutines()
+}
+
+// A new routine is always an isolated agent run; an edit sends only the fields that changed. A failed
+// save keeps the form and everything in it, so nothing typed is lost.
+async function saveRoutine() {
+  const dialogState = state.orchestrationDialog
+  const editing = dialogState.routineEditing
+  if (!editing || dialogState.routineSaving) return
+  const name = editing.name.trim()
+  const prompt = editing.prompt.trim()
+  const schedule = editing.schedule.trim()
+  dialogState.routineFormError = ''
+  const invalid = !name ? '例程名称不能为空'
+    : !editing.main && !prompt ? '例程提示词不能为空'
+    : !schedule ? '例程时间不能为空'
+    : ''
+  if (invalid) {
+    dialogState.routineFormError = invalid
+    renderRoutines()
+    return
+  }
+  const job = editing.id ? dialogState.routines?.jobs.find(item => item.id === editing.id) : null
+  dialogState.routineSaving = true
+  renderRoutines()
+  try {
+    if (!editing.id) {
+      const created = await call('alma.routine.create', {
+        name, scheduleType: editing.scheduleType, schedule, prompt, enabled: editing.enabled
+      })
+      showFeedback(`已新建例程「${created.name}」`)
+    } else {
+      // Compare against the job as it stands: an untouched field never leaves the panel.
+      const patch = {}
+      if (job) {
+        if (name !== job.name) patch.name = name
+        if (editing.scheduleType !== job.scheduleType) patch.scheduleType = editing.scheduleType
+        if (schedule !== job.schedule) patch.schedule = schedule
+        if (editing.enabled !== job.enabled) patch.enabled = editing.enabled
+        // A main-mode prompt is read-only, so it is never compared, let alone sent.
+        if (!editing.main && prompt !== (job.prompt || '').trim()) patch.prompt = prompt
+      }
+      if (!job || !Object.keys(patch).length) {
+        dialogState.routineFormError = job ? '没有要保存的更改' : '这个例程已经不在列表里了，请刷新后再试'
+        dialogState.routineSaving = false
+        renderRoutines()
+        return
+      }
+      const updated = await call('alma.routine.update', { id: editing.id, ...patch })
+      showFeedback(`已保存例程「${updated.name}」`)
+    }
+    dialogState.routineEditing = null
+    await loadRoutines({ quiet: true })
+  } catch (error) {
+    // Keep the form and what was typed so a failed save loses nothing.
+    dialogState.routineFormError = `${editing.id ? '保存例程失败' : '新建例程失败'}：${errorText(error)}`
+  } finally {
+    dialogState.routineSaving = false
+    renderRoutines()
+  }
+}
+
+// Deleting takes two clicks, like starting a routine: the first arms the row, the second removes it.
+async function requestRemoveRoutine(job) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineBusy || dialogState.routineSaving) return
+  if (dialogState.routineRemove !== job.id) {
+    dialogState.routineRemove = job.id
+    dialogState.routineConfirm = ''
+    if (dialogState.routineEditing?.id === job.id) dialogState.routineEditing = null
+    renderRoutines()
+    return
+  }
+  dialogState.routineRemove = ''
+  dialogState.routineBusy = job.id
+  dialogState.routineError = ''
+  renderRoutines()
+  try {
+    await call('alma.routine.delete', { id: job.id })
+    if (dialogState.routines) {
+      dialogState.routines = { jobs: dialogState.routines.jobs.filter(item => item.id !== job.id) }
+    }
+    delete dialogState.routineHistory[job.id]
+    showFeedback(`已删除例程「${job.name}」`)
+    await loadRoutines({ quiet: true })
+  } catch (error) {
+    dialogState.routineError = errorText(error)
+  } finally {
+    dialogState.routineBusy = ''
+    renderRoutines()
+  }
 }
 
 function renderRoutines() {
@@ -2275,12 +2508,17 @@ function renderRoutines() {
   const focusedKey = focusKeyNow()
   const data = dialogState.routines
   $('routines-heading').textContent = data ? `例行 · ${data.jobs.length}` : '例行'
+  const newButton = $('routine-new')
+  newButton.disabled = !!dialogState.routineSaving || !!dialogState.routineBusy
+  newButton.textContent = dialogState.routineEditing && !dialogState.routineEditing.id ? '填写中…' : '新建例程'
   const children = []
+  // A new routine's form sits above the list; an edit's form sits inside its own row.
+  if (dialogState.routineEditing && !dialogState.routineEditing.id) children.push(routineForm())
   if (dialogState.routineError) children.push(make('div', dialogState.routineError, 'routine-error'))
   if (!data) {
     if (!dialogState.routineError) children.push(make('div', dialogState.routineLoading ? '正在读取…' : '', 'nav-empty'))
   } else if (!data.jobs.length) {
-    children.push(make('div', '还没有例行任务。在 Alma 里添加后会出现在这里。', 'nav-empty'))
+    children.push(make('div', '还没有例行任务。用「新建例程」添加一个。', 'nav-empty'))
   } else {
     children.push(...data.jobs.map(routineRow))
   }
@@ -3998,6 +4236,10 @@ function openOrchestrationDialog() {
   resetSteer()
   dialogState.routineConfirm = ''
   dialogState.routineHistory = {}
+  dialogState.routineEditing = null
+  dialogState.routineFormError = ''
+  dialogState.routineSaving = false
+  dialogState.routineRemove = ''
   dialogState.boardError = ''
   dialogState.boardCards = {}
   dialogState.boardOpen = {}
@@ -4039,6 +4281,10 @@ function closeOrchestrationDialog() {
   clearTimeout(boardConfirmTimer)
   state.orchestrationDialog.confirmStop = ''
   state.orchestrationDialog.routineConfirm = ''
+  state.orchestrationDialog.routineEditing = null
+  state.orchestrationDialog.routineFormError = ''
+  state.orchestrationDialog.routineSaving = false
+  state.orchestrationDialog.routineRemove = ''
   state.orchestrationDialog.boardBusy = ''
   state.orchestrationDialog.boardCardBusy = ''
   state.orchestrationDialog.boardCardConfirm = ''
@@ -5700,6 +5946,7 @@ promptsDialog.addEventListener('cancel', event => {
   state.promptsDialog.confirmId = ''
 })
 $('open-orchestration').onclick = openOrchestrationDialog
+$('routine-new').onclick = () => openRoutineForm()
 $('close-orchestration').onclick = closeOrchestrationDialog
 $('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms(); void loadHerdr() }
 $('herdr-new').onclick = openHerdrForm

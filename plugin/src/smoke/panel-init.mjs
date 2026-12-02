@@ -734,9 +734,11 @@ const shim = (mode, config = {}) => `(() => {
         }
         if (name === 'alma.orchestration') return window.__smoke.orchestration
         window.__smoke.routines ||= [
-          { id: 'j1', name: '每日摘要', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent', enabled: true, nextRunAt: 1800000000000, lastRunAt: 1700000000000, lastResult: '[Delivery Success]', runCount: 5 },
-          { id: 'j2', name: '周报', schedule: '0 18 * * 5', scheduleType: 'cron', executionMode: 'agent', enabled: false, nextRunAt: null, lastRunAt: null, lastResult: '', runCount: 0 }
+          { id: 'j1', name: '每日摘要', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent', enabled: true, nextRunAt: 1800000000000, lastRunAt: 1700000000000, lastResult: '[Delivery Success]', runCount: 5, prompt: '总结今天的消息' },
+          { id: 'j2', name: '周报', schedule: '0 18 * * 5', scheduleType: 'cron', executionMode: 'main', enabled: false, nextRunAt: null, lastRunAt: null, lastResult: '', runCount: 0, prompt: '' }
         ]
+        // The routine writes: what the panel sent, and a switch that makes one fail on purpose.
+        window.__smoke.routineWrites ||= { creates: [], updates: [], deletes: [], fail: '', seq: 2 }
         if (name === 'alma.routines') return { jobs: window.__smoke.routines }
         if (name === 'alma.routine.toggle') {
           const job = window.__smoke.routines.find(item => item.id === input?.id)
@@ -748,6 +750,31 @@ const shim = (mode, config = {}) => `(() => {
           { id: 'run2', startedAt: 1700000000000, completedAt: 1700000060000, result: '', error: '[Delivery Success]', threadId: 't2' },
           { id: 'run1', startedAt: 1699990000000, completedAt: 1699990060000, result: 'done', error: '', threadId: 't1' }
         ]
+        if (name === 'alma.routine.create') {
+          const write = window.__smoke.routineWrites
+          write.creates.push(input)
+          if (write.fail === 'create') throw new Error('烟雾测试：新建例程失败')
+          const job = { id: 'j' + (write.seq += 1), name: input?.name, schedule: input?.schedule, scheduleType: input?.scheduleType, executionMode: 'isolated', enabled: input?.enabled !== false, nextRunAt: null, lastRunAt: null, lastResult: '', runCount: 0, prompt: input?.prompt || '' }
+          window.__smoke.routines.push(job)
+          return job
+        }
+        if (name === 'alma.routine.update') {
+          const write = window.__smoke.routineWrites
+          write.updates.push(input)
+          if (write.fail === 'update') throw new Error('烟雾测试：保存例程失败')
+          const job = window.__smoke.routines.find(item => item.id === input?.id)
+          if (!job) throw new Error('例行任务不存在或已被删除')
+          for (const key of ['name', 'scheduleType', 'schedule', 'enabled']) if (input?.[key] !== undefined) job[key] = input[key]
+          if (input?.prompt !== undefined) job.prompt = input.prompt
+          return job
+        }
+        if (name === 'alma.routine.delete') {
+          const write = window.__smoke.routineWrites
+          write.deletes.push(input)
+          if (write.fail === 'delete') throw new Error('烟雾测试：删除例程失败')
+          window.__smoke.routines = window.__smoke.routines.filter(item => item.id !== input?.id)
+          return { id: input?.id }
+        }
         if (name === 'alma.personal.dispatch') {
           const run = { id: 'r' + Date.now(), kind: 'dispatch', status: 'running', title: input?.title || (input?.task || '').slice(0, 60), startedAt: Date.now(), completedAt: null, threadId: 'personal', costUsd: 0, steps: 0, error: '', lastStep: '', summary: '' }
           window.__smoke.orchestration.runs.unshift(run)
@@ -2274,7 +2301,7 @@ async function checkRoutines() {
     if (names.join(',') !== '每日摘要,周报') return fail(`the routine order is ${names.join(',')}`)
     const row = page.locator('#routines-list .routine-item', { hasText: '每日摘要' })
     // Toggling sends the one boolean Alma reads, and the reload flips the chip.
-    await row.locator('.routine-actions .run-action').nth(2).click()
+    await row.locator('.routine-actions .run-action').nth(4).click()
     const toggled = await page.waitForFunction(() => {
       const item = [...document.querySelectorAll('#routines-list .routine-item')].find(node => node.querySelector('.routine-name')?.textContent === '每日摘要')
       return item?.querySelector('.routine-status')?.textContent === '停用'
@@ -2301,9 +2328,80 @@ async function checkRoutines() {
     // A history row opens the conversation that run used.
     await first.click()
     if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 't2') return fail('the history row did not open its thread')
+    // 新建例程 opens an inline form above the list and sends exactly what was typed.
+    await page.click('#routine-new')
+    const formOpen = await page.waitForFunction(() => !!document.querySelector('#routines-list .routine-form-box'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!formOpen) return fail('the new-routine form did not open')
+    if ((await page.textContent('#routine-new')) !== '填写中…') return fail('the new button did not show the form is open')
+    await page.fill('#routines-list .routine-form-name', '新例程')
+    await page.fill('#routines-list .routine-form-prompt', '写一份简报')
+    await page.fill('#routines-list .routine-form-schedule', '0 10 * * *')
+    await page.uncheck('#routine-form-enabled')
+    await page.click('#routines-list .routine-form-submit')
+    const created = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.routine.create'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!created) return fail('the form did not create the routine')
+    const createCall = (await asked('alma.routine.create')).at(-1)?.[1]
+    if (JSON.stringify(createCall) !== JSON.stringify({ name: '新例程', scheduleType: 'cron', schedule: '0 10 * * *', prompt: '写一份简报', enabled: false })) {
+      return fail(`create sent ${JSON.stringify(createCall)}`)
+    }
+    const listed = await page.waitForFunction(() => document.querySelectorAll('#routines-list .routine-row').length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!listed) return fail('the new routine did not join the list')
+    if (!(await page.textContent('#routines-heading')).includes('3')) return fail('the heading did not count the new routine')
+    // A refused save keeps the form and everything typed in it.
+    await page.evaluate(() => { window.__smoke.routineWrites.fail = 'create' })
+    await page.click('#routine-new')
+    await page.fill('#routines-list .routine-form-name', '失败例程')
+    await page.fill('#routines-list .routine-form-prompt', '不要丢掉这段')
+    await page.fill('#routines-list .routine-form-schedule', '0 11 * * *')
+    await page.click('#routines-list .routine-form-submit')
+    const refused = await page.waitForFunction(() => document.querySelector('#routines-list .routine-form-box .dialog-error')?.textContent?.includes('新建例程失败'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refused) return fail('the failed save did not explain itself')
+    if ((await page.inputValue('#routines-list .routine-form-name')) !== '失败例程') return fail('the failed save lost the name')
+    if ((await page.inputValue('#routines-list .routine-form-prompt')) !== '不要丢掉这段') return fail('the failed save lost the prompt')
+    if ((await page.inputValue('#routines-list .routine-form-schedule')) !== '0 11 * * *') return fail('the failed save lost the schedule')
+    await page.evaluate(() => { window.__smoke.routineWrites.fail = '' })
+    await page.locator('#routines-list .routine-form-box').getByText('取消').click()
+    // 编辑 prefills Alma's values and sends only what changed.
+    await row.locator('.routine-actions .routine-edit').click()
+    const prefilled = await page.waitForFunction(() => document.querySelector('#routines-list .routine-form-name')?.value === '每日摘要', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!prefilled) return fail('the edit form did not prefill the name')
+    if ((await page.inputValue('#routines-list .routine-form-prompt')) !== '总结今天的消息') return fail('the edit form did not prefill the prompt')
+    if ((await page.inputValue('#routines-list .routine-form-schedule')) !== '0 9 * * *') return fail('the edit form did not prefill the schedule')
+    await page.fill('#routines-list .routine-form-name', '每日摘要2')
+    await page.fill('#routines-list .routine-form-schedule', '0 8 * * *')
+    await page.click('#routines-list .routine-form-submit')
+    const saved = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.routine.update'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!saved) return fail('the edit form did not save')
+    const updateCall = (await asked('alma.routine.update')).at(-1)?.[1]
+    if (JSON.stringify(updateCall) !== JSON.stringify({ id: 'j1', name: '每日摘要2', schedule: '0 8 * * *' })) {
+      return fail(`update sent ${JSON.stringify(updateCall)}`)
+    }
+    const renamed = await page.waitForFunction(() => [...document.querySelectorAll('#routines-list .routine-name')].some(node => node.textContent === '每日摘要2'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!renamed) return fail('the saved name did not reach the list')
+    // A main-mode routine's prompt is Alma's own: shown, but read-only and never sent.
+    const mainRow = page.locator('#routines-list .routine-item', { hasText: '周报' })
+    await mainRow.locator('.routine-actions .routine-edit').click()
+    const mainOpen = await page.waitForFunction(() => {
+      const box = document.querySelector('#routines-list .routine-form-box')
+      return !!box && box.querySelector('.routine-form-prompt')?.readOnly === true
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!mainOpen) return fail("a main-mode routine's prompt was editable")
+    if (!(await page.textContent('#routines-list .routine-form-box')).includes('由 Alma 自己管理')) return fail('the main-mode form did not explain the read-only prompt')
+    await page.locator('#routines-list .routine-form-box').getByText('取消').click()
+    // Deleting takes two clicks: the first arms the row and says what it costs.
+    const newRow = page.locator('#routines-list .routine-item', { hasText: '新例程' })
+    await newRow.locator('.routine-actions .routine-delete').click()
+    if ((await asked('alma.routine.delete')).length) return fail('the first delete click already deleted the routine')
+    if (!(await newRow.textContent()).includes('删除后不再运行')) return fail('the first delete click did not warn')
+    await newRow.locator('.routine-actions .routine-delete').click()
+    const deleted = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.routine.delete'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!deleted) return fail('the second delete click did not delete the routine')
+    if ((await asked('alma.routine.delete')).at(-1)?.[1]?.id !== 'j3') return fail('the delete did not name the routine')
+    const gone = await page.waitForFunction(() => document.querySelectorAll('#routines-list .routine-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!gone) return fail('the deleted routine stayed in the list')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: list, toggle, two-click run, history and open-thread reach the worker`)
+    console.log(`ok    ${label}: list, toggle, two-click run, history, open-thread and the create/edit/delete form reach the worker`)
   } finally {
     if (errors.length) {
       failed = true

@@ -707,14 +707,25 @@ try {
     assert(listed?.ok, `alma.routines failed: ${listed?.error}`)
     assert(listed.result.jobs.length === expected.length, `the dialog lists ${listed.result.jobs.length} of ${expected.length} routines`)
     assert(listed.result.jobs.map(job => job.id).join() === expected.map(job => job.id).join(), 'the routine order does not follow the panel rule')
+    // Only an isolated job's prompt travels; a main-mode job's payload stays in the worker.
+    for (const job of expected) {
+      const drawn = listed.result.jobs.find(item => item.id === job.id)
+      const wanted = job.executionMode === 'main' ? '' : String(job.payload?.agentTurn || '').trim()
+      assert(drawn.prompt === wanted, `routine ${job.id} carried the wrong prompt`)
+    }
     await page.waitForFunction(count => document.querySelectorAll('#routines-list .routine-row').length === count, expected.length, { timeout: 10000 })
     const rows = await page.locator('#routines-list .routine-row').count()
     assert(rows === expected.length, `the panel drew ${rows} routine rows`)
     const heading = (await page.textContent('#routines-heading')) || ''
     assert(heading.startsWith('例行'), `the routines heading is ${heading}`)
-    // Reading a routine list must never toggle or run one: the user's schedule stays untouched.
-    assert((await since('alma.routine.toggle', routinesMark)).length === 0, 'the check toggled a real routine')
-    assert((await since('alma.routine.run', routinesMark)).length === 0, 'the check ran a real routine')
+    // Reading a routine list must never write: the user's schedule stays untouched.
+    for (const route of ['alma.routine.toggle', 'alma.routine.run', 'alma.routine.create', 'alma.routine.update', 'alma.routine.delete']) {
+      assert((await since(route, routinesMark)).length === 0, `the check called ${route} on a real routine`)
+    }
+    // Every row offers 编辑 and 删除 without arming either one.
+    const editButtons = await page.locator('#routines-list .routine-edit').count()
+    assert(editButtons === expected.length, `the panel drew ${editButtons} edit buttons for ${expected.length} routines`)
+    assert((await page.locator('#routines-list .routine-delete.confirm').count()) === 0, 'a delete was armed by the read')
     await shot('08f-routines')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })

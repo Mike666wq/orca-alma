@@ -916,7 +916,10 @@ function mapRoutine(item: any): AlmaRoutine | null {
     nextRunAt: stamp(item.nextRunAt),
     lastRunAt: stamp(item.lastRunAt),
     lastResult: text(item.lastRunResult).trim(),
-    runCount: count(item.runCount)
+    runCount: count(item.runCount),
+    // Only an isolated job's prompt is drawn; a main-mode payload holds the check-in's thread and
+    // system event and stays in the worker.
+    prompt: text(item.executionMode).trim() === 'main' ? '' : text(item.payload?.agentTurn).trim()
   }
 }
 
@@ -979,6 +982,129 @@ async function getRoutineRuns(base: string, id: string, limit?: number): Promise
   const rows = await api<unknown>(base, `${routinePath(id)}/runs?limit=${size}`).catch((error: unknown) => routineFailure(error))
   if (!Array.isArray(rows)) throw new Error('Alma 返回的例行运行记录无法读取')
   return rows.map(mapRoutineRun).filter((run: AlmaRoutineRun | null): run is AlmaRoutineRun => run !== null)
+}
+
+// Writing a routine: Alma barely validates its own cron jobs (it accepts an empty name and a
+// four-field cron), so the panel checks the shape first and lets Alma's own 400 text through when it
+// does refuse. A create is always an isolated agent run; a main-mode job can be switched off or
+// renamed, but its payload (the check-in's thread and system event) is never written from here.
+const routineScheduleTypes = new Set(['cron', 'every', 'at'])
+const routineInterval = /^\d+(s|m|h|d)$/
+
+function routineName(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('例程名称必须是文本')
+  const name = value.trim()
+  if (!name) throw new Error('例程名称不能为空')
+  if (name.length > 120) throw new Error('例程名称太长了（最多 120 个字符）')
+  return name
+}
+
+function routinePrompt(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('例程提示词必须是文本')
+  const prompt = value.trim()
+  if (!prompt) throw new Error('例程提示词不能为空')
+  if (prompt.length > 8000) throw new Error('例程提示词太长了（最多 8000 个字符）')
+  return prompt
+}
+
+function routineScheduleType(value: unknown): string {
+  if (typeof value !== 'string' || !routineScheduleTypes.has(value.trim())) {
+    throw new Error('例程类型只能是 cron、every 或 at')
+  }
+  return value.trim()
+}
+
+function routineSchedule(type: string, value: unknown): string {
+  if (typeof value !== 'string') throw new Error('例程时间必须是文本')
+  const schedule = value.trim()
+  if (!schedule) throw new Error('例程时间不能为空')
+  if (type === 'cron') {
+    // A light check only: five or more fields. Alma decides what the fields mean, and a refusal
+    // arrives with her own text.
+    if (schedule.split(/\s+/).length < 5) throw new Error('cron 时间至少要有 5 段，例如 0 9 * * *')
+    return schedule
+  }
+  if (type === 'every') {
+    if (!routineInterval.test(schedule)) throw new Error('every 时间要写成 15m、2h 这样的间隔')
+    return schedule
+  }
+  // `at` takes the same relative form or an absolute time Alma can parse.
+  if (routineInterval.test(schedule)) return schedule
+  if (!Number.isNaN(Date.parse(schedule))) return schedule
+  throw new Error('at 时间要写成 30m、2h 这样的间隔或可读的时间')
+}
+
+// Alma's write errors: a gone job, a stopped cron service, or a 400 whose own text is clearer than a
+// generic one. `what` names the write in the fallback.
+function routineWriteFailure(error: unknown, what: string): never {
+  if (missing(error)) throw new Error('例行任务不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 503) throw new Error('Alma 的例行任务服务没有启动')
+  if (error instanceof AlmaError && error.status === 400) {
+    throw new Error(/^Alma HTTP 400/.test(error.message) ? `${what}失败：Alma 认为这个设置无效` : error.message)
+  }
+  throw error
+}
+
+function routineResult(value: unknown): AlmaRoutine {
+  const routine = mapRoutine(value)
+  if (!routine) throw new Error('Alma 返回的例行任务无法读取')
+  return routine
+}
+
+async function createRoutine(base: string, input: { name?: unknown; scheduleType?: unknown; schedule?: unknown; prompt?: unknown; enabled?: unknown }): Promise<AlmaRoutine> {
+  const name = routineName(input?.name)
+  const scheduleType = routineScheduleType(input?.scheduleType)
+  const schedule = routineSchedule(scheduleType, input?.schedule)
+  const prompt = routinePrompt(input?.prompt)
+  if (input?.enabled !== undefined && typeof input.enabled !== 'boolean') throw new Error('启用状态必须是布尔值')
+  const created = await api<any>(base, '/api/cron/jobs', 'POST', {
+    name,
+    scheduleType,
+    schedule,
+    // Never `main`: a routine made here is an isolated agent run with its own conversation.
+    executionMode: 'isolated',
+    // No timezone: Alma fills in its own for a cron job, which is the schedule the person sees there.
+    payload: { agentTurn: prompt },
+    ...(input?.enabled === undefined ? {} : { enabled: input.enabled })
+  }).catch((error: unknown) => routineWriteFailure(error, '新建例程'))
+  return routineResult(created)
+}
+
+async function updateRoutine(base: string, input: { id?: unknown; name?: unknown; scheduleType?: unknown; schedule?: unknown; prompt?: unknown; enabled?: unknown }): Promise<AlmaRoutine> {
+  const id = required(input?.id, '例行任务 ID ').trim()
+  // Only the fields the person changed go out; Alma merges the rest. Everything that does not need
+  // the current job is checked before any request reaches Alma.
+  const patch: { name?: string; scheduleType?: string; schedule?: string; enabled?: boolean; payload?: { agentTurn: string } } = {}
+  if (input?.name !== undefined) patch.name = routineName(input.name)
+  if (input?.scheduleType !== undefined) patch.scheduleType = routineScheduleType(input.scheduleType)
+  if (input?.enabled !== undefined) {
+    if (typeof input.enabled !== 'boolean') throw new Error('启用状态必须是布尔值')
+    patch.enabled = input.enabled
+  }
+  const prompt = input?.prompt === undefined ? undefined : routinePrompt(input.prompt)
+  if (!Object.keys(patch).length && prompt === undefined && input?.schedule === undefined) throw new Error('没有要保存的更改')
+  const current = await api<any>(base, routinePath(id)).catch((error: unknown) => routineFailure(error))
+  const main = text(current?.executionMode).trim() === 'main'
+  if (prompt !== undefined) {
+    // A main-mode job's payload is Alma's own: writing it would drop the check-in's thread and
+    // system event, so the prompt is read-only there.
+    if (main) throw new Error('Alma 自己管理的例程不能改提示词')
+    patch.payload = { agentTurn: prompt }
+  }
+  if (input?.schedule !== undefined) {
+    const scheduleType = patch.scheduleType || text(current?.scheduleType).trim()
+    if (!scheduleType) throw new Error('先选例程类型再写时间')
+    patch.schedule = routineSchedule(scheduleType, input.schedule)
+  }
+  const updated = await api<any>(base, routinePath(id), 'PUT', patch).catch((error: unknown) => routineWriteFailure(error, '保存例程'))
+  return routineResult(updated)
+}
+
+async function deleteRoutine(base: string, id: string): Promise<{ id: string }> {
+  const result = await api<any>(base, routinePath(id), 'DELETE').catch((error: unknown) => routineFailure(error))
+  // A missing job answers 200 { removed: false } rather than a 404.
+  if (result && typeof result === 'object' && result.removed === false) throw new Error('例行任务不存在或已被删除')
+  return { id }
 }
 
 // Alma's boards: the panel lists them with Alma's own counts, reads one board's cards, then adds,
@@ -3415,6 +3541,26 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.routine.runs', async ({ id, limit }) => {
     const base = await baseUrl(orca)
     return getRoutineRuns(base, required(id, '例行任务 ID '), limit)
+  })
+  // Creating, editing and deleting a routine. Each success refreshes the catalog, as every other
+  // write does; the panel re-reads the job list itself.
+  orca.panels.handle('alma.routine.create', async input => {
+    const base = await baseUrl(orca)
+    const routine = await createRoutine(base, input)
+    scheduleRefresh()
+    return routine
+  })
+  orca.panels.handle('alma.routine.update', async input => {
+    const base = await baseUrl(orca)
+    const routine = await updateRoutine(base, input)
+    scheduleRefresh()
+    return routine
+  })
+  orca.panels.handle('alma.routine.delete', async ({ id }) => {
+    const base = await baseUrl(orca)
+    const removed = await deleteRoutine(base, required(id, '例行任务 ID ').trim())
+    scheduleRefresh()
+    return removed
   })
   // Alma's task boards: the list with counts, one board's cards, and a card's own writes.
   orca.panels.handle('alma.boards', async () => {

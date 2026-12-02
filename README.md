@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.38.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.39.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -45,7 +45,7 @@ contain Alma; it only talks to it.
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
-| Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
+| Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. **新建例程** adds one with a name, prompt, schedule and enabled switch; **编辑** reuses that form prefilled; **删除** takes two clicks. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. An **在蜂群发言** box at the bottom posts a message as you, optionally to a channel, after a two-click confirmation. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
@@ -596,11 +596,12 @@ seconds while it is open; nothing is cached after it closes.
 
 The same **编排** dialog lists Alma's cron jobs above the background runs, under **例行**. One
 read — `GET /api/cron/jobs` — becomes `alma.routines`. Jobs are sorted enabled first, then by
-name; a job without an id or a name is dropped, and `payload` (the person's own prompt text)
-never leaves the worker.
+name; a job without an id or a name is dropped, and a main-mode job's `payload` (the check-in's
+thread and system event) never leaves the worker. Only an isolated job's prompt
+(`payload.agentTurn`) travels with its row, because the edit form prefills it.
 
-- Each row shows `启用` / `停用`, the name, the raw cron expression with `下次 …` when Alma has
-  a next run, and the last result clamped to two lines.
+- Each row shows `启用` / `停用`, the name, the raw schedule expression with `下次 …` when Alma
+  has a next run, and the last result clamped to two lines.
 - **历史** expands up to ten runs inline under the row: start time, duration, and Alma's result
   label (`result` or `error`, shown as-is). Clicking a run opens the conversation it used
   (`alma.thread.open`) when Alma recorded one.
@@ -610,9 +611,31 @@ never leaves the worker.
   whole run, which can take minutes.
 - **停用** / **启用** posts the one field Alma writes (`POST /api/cron/jobs/:id/toggle` with
   `{enabled}`) and re-reads the list.
-- Routines are read when the dialog opens, on the refresh button and after each write; they are
-  not part of the four-second poll, because they change slowly. A 404 reads as "this routine is
-  gone", and a 503 as Alma's cron service not being started.
+- **新建例程** sits above the list and opens an inline form: name, prompt, schedule type
+  (`cron` / `every` / `at`), the schedule expression with an example hint that follows the type,
+  and a `保存后启用` switch. A create always posts `POST /api/cron/jobs` with
+  `executionMode: "isolated"` and `payload: {agentTurn: prompt}` — a main-mode routine can never
+  be made from the panel — and no `timezone`, so Alma fills in her own. The name is trimmed and
+  at most 120 characters; the prompt is trimmed, at most 8000; a `cron` expression needs five
+  fields, `every` needs `15m`-style intervals, and `at` takes the same interval or a parseable
+  time. Alma barely validates, so the panel does these checks itself; when Alma does refuse, her
+  own 400 text is shown. An empty list still offers the button.
+- **编辑** reuses that form, prefilled from the job. It sends `PUT /api/cron/jobs/:id` with only
+  the fields the person actually changed — never the whole job — after reading it once with
+  `GET /api/cron/jobs/:id`. A prompt update carries only `payload.agentTurn`; Alma deep-merges
+  `payload`, so `timezone`, `timeoutSeconds` and `sourceThreadId` survive (verified against the
+  live API). A main-mode routine's prompt is drawn read-only with an explanation that Alma
+  manages it, and the worker refuses to write that payload at all. An unchanged form reads
+  `没有要保存的更改` and sends nothing.
+- **删除** takes two clicks: the first arms the row as **确认删除** and says
+  `删除后不再运行，也无法恢复。`; the second sends `DELETE /api/cron/jobs/:id`, drops the row and
+  re-reads the list. Alma answers a missing job with `200 {removed: false}`, which reads as
+  `例行任务不存在或已被删除`.
+- A failed save keeps the form and everything typed in it and shows why; saving disables the
+  controls. Routines are read when the dialog opens, on the refresh button and after each write;
+  they are not part of the four-second poll, because they change slowly. A 404 reads as "this
+  routine is gone", and a 503 as Alma's cron service not being started. Toggling, running and
+  history are untouched.
 
 ### Boards (看板)
 
@@ -1173,6 +1196,51 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.39.0 — creating, editing and deleting routines
+
+- The **例行** list now has **新建例程** above it. It opens an inline form with a name, a prompt,
+  a schedule type (`cron` / `every` / `at`), the schedule expression with an example hint that
+  follows the type, and a `保存后启用` switch. A create always posts one isolated job
+  (`executionMode: "isolated"`, `payload: {agentTurn: prompt}`) and no timezone, so Alma fills in
+  her own; a main-mode routine cannot be created from the panel.
+- Each row gained **编辑** and **删除**. Editing reuses the form prefilled from the job and sends
+  `PUT /api/cron/jobs/:id` with only the fields that changed, after reading the job once. A prompt
+  update carries only `payload.agentTurn`; a main-mode routine's prompt is drawn read-only with an
+  explanation, and the worker refuses to write its payload at all. Deleting takes two clicks, the
+  first arming the row and saying `删除后不再运行，也无法恢复。`.
+- Three worker requests were added: `alma.routine.create`, `alma.routine.update` and
+  `alma.routine.delete`. Each validates its input before calling Alma (name ≤ 120 characters,
+  prompt ≤ 8000, five-field cron, `15m`-style intervals or a parseable time), maps 400/404/503 to
+  readable Chinese, and schedules the existing directory refresh after a successful write.
+  `alma.routines` now carries an isolated job's prompt; a main-mode job's payload still never
+  leaves the worker. A failed save keeps the form and everything typed in it.
+- Verified 2026-12-02 from this tree with mock hosts, fixtures and the live read-only smoke:
+  - `orca plugin test plugin --json`: **159 tests passed**, none failed or skipped. Six are new
+    and the list test was rewritten: one covers the list's enabled-first order and the per-job
+    prompt (a main job reads `''`); one covers create's exact route, body and input refusals; one
+    covers create passing Alma's own 400 text through; one covers update sending only changed
+    fields and refusing a main-mode prompt; one covers update's 404/503/400 wording; one covers
+    delete's exact DELETE and `removed:false`; and one covers the refresh after a successful
+    write. `tsc --noEmit` (including `@types/node`) reported **zero errors**.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting **0.39.0**; the
+    workbench entry loads its five files.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 32 startup checks passed**, with the routines
+    check extended. It proves 新建例程 sends exactly
+    `{name, scheduleType, schedule, prompt, enabled}`, the list and its heading count grow, a
+    failed create keeps the name, prompt and schedule and says 新建例程失败, editing prefills and
+    sends only `{id, name, schedule}`, a main routine's prompt is read-only and mentions Alma, and
+    the first **删除** click sends nothing while the second deletes exactly one job.
+  - The live browser smoke passed **all 28 checks** read-only, and its disposable workspace was
+    archived. It opened the real **例行** list and compared **4** jobs (**3** enabled) with Alma's
+    own `GET /api/cron/jobs`, including each job's prompt, then read the bridge calls back: no
+    `alma.routine.toggle`, `.run`, `.create`, `.update` or `.delete` was sent, and no delete was
+    armed.
+  - A real API round trip used one disposable
+    `orca-smoke-routine-2026-12-02-03af42`: create, read, edit the name, schedule and prompt, then
+    a second prompt-only edit that left `timezone`, `timeoutSeconds` and `sourceThreadId` intact,
+    then delete and a 404 read. The list returned to 4. All four real routines and their runs
+    compared identical to a snapshot taken before the work.
 
 ### 0.38.0 — deleting a conversation and the recycle bin
 
@@ -2502,7 +2570,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1` and `v0.38.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0` and `v0.39.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

@@ -181,8 +181,9 @@ export type AlmaOrchestration = {
   approvals: AlmaPersonalApproval[]
   runs: AlmaPersonalRun[]
 }
-// One of Alma's cron jobs (a scheduled agent). `payload` is deliberately absent: it holds the
-// person's own prompt text, which the panel never needs to draw.
+// One of Alma's cron jobs (a scheduled agent). Only an isolated job's prompt (`payload.agentTurn`)
+// travels with it, because the edit form prefills it; a main-mode job's payload holds the check-in's
+// thread and system event and never leaves the worker, so its `prompt` is empty.
 export type AlmaRoutine = {
   id: string
   name: string
@@ -194,6 +195,7 @@ export type AlmaRoutine = {
   lastRunAt: number | null
   lastResult: string
   runCount: number
+  prompt: string
 }
 // One past run of a routine. `error` carries Alma's own result label (such as `[Delivery Success]`
 // or `[Failed after 3 retries] …`), shown as-is.
@@ -760,11 +762,16 @@ export type AlmaRequests = {
   // Allow or decline an action a run is waiting on.
   'alma.personal.decide': { input: { id: string; approve: boolean }; output: { ok: boolean } }
 
-  // Alma's cron jobs: list them, switch one on or off, start one now, and read its past runs.
+  // Alma's cron jobs: list them, switch one on or off, start one now, read its past runs, and create,
+  // edit or delete one. A create is always an isolated agent run; an edit carries only the fields the
+  // person changed, and a main-mode job's payload is never written.
   'alma.routines': { input: Record<string, never>; output: AlmaRoutines }
   'alma.routine.toggle': { input: { id: string; enabled: boolean }; output: AlmaRoutine }
   'alma.routine.run': { input: { id: string }; output: { ok: true } }
   'alma.routine.runs': { input: { id: string; limit?: number }; output: AlmaRoutineRun[] }
+  'alma.routine.create': { input: { name: string; scheduleType: string; schedule: string; prompt: string; enabled?: boolean }; output: AlmaRoutine }
+  'alma.routine.update': { input: { id: string; name?: string; scheduleType?: string; schedule?: string; prompt?: string; enabled?: boolean }; output: AlmaRoutine }
+  'alma.routine.delete': { input: { id: string }; output: { id: string } }
 
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
   // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.
