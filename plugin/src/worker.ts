@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, stat } from 'node:fs/promises'
 import { homedir, platform } from 'node:os'
-import { basename, extname, isAbsolute, join } from 'node:path'
+import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
+  AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
@@ -1594,6 +1595,413 @@ function openInAlma(id: string): Promise<void> {
   })
 }
 
+// The plugin's own project-level approval rules.
+//
+// Alma's official `allow_always` grant is stored per thread and exact command/tool
+// (`bash:thread:<id>:command:<text>` in its runtime), so it cannot express "every thread in this
+// project". These rules are the plugin's policy instead, and deliberately narrower than Alma's:
+//
+//  * a rule belongs to one *service* (the normalized Alma address a person configured) and one
+//    project on that service. The same `workspaceId` on another service never inherits it, and a
+//    rule store written before service attribution existed is ignored rather than enabled;
+//  * the catalog is a closed set of fixed, read-only commands whose operand is the project's
+//    absolute path, taken from Alma's own workspace row and safely quoted. The approval payload has
+//    no trustworthy working directory, so the command itself pins the directory: `/bin/ls -la
+//    '<path>'` and `/bin/pwd && /bin/ls -la '<path>'`. Nothing that depends on cwd, no glob, no
+//    arbitrary prefix/suffix, no script, no write and no network command is offered;
+//  * the request is re-read from Alma's own pending list and matched by exact string equality on
+//    `metadata.command`, never a prefix, regex or shell parse. The frame is only a hint;
+//  * the request must come from a local turn (`metadata.source` absent, or `thread-send`, which is
+//    how Alma's own `alma thread send` / `alma thread spawn` starts work in another project
+//    thread), carry `type: 'warning'`, an explicit `riskLevel: 'medium'` and
+//    `mightModifyFiles: false` — the classification Alma's real analysis branch produces for these
+//    absolute-path reads when no tool model is configured. A missing or different risk, an
+//    external/channel/cron/dispatch/routed origin, or a write-classified command stays manual;
+//  * the project is Alma's `workspaceId` for the request's thread, read fresh from Alma, and the
+//    project's current `path` must still equal the path the rule was created for. Moving or
+//    changing the directory therefore invalidates the old rule;
+//  * a match posts `allow_once` for that one request. It never posts `allow_always`, never writes
+//    an Alma grant, and never changes Alma's settings;
+//  * the project's switch defaults to off, and every request without a provable service, thread,
+//    project, path, local origin, risk, bash source or exact catalog command is left to manual
+//    approval. Alma auto-approves in-session subagents itself, so they never reach this path.
+type ApprovalOperationSpec = {
+  id: string
+  label: string
+  description: string
+  // The path arrives already shell-quoted.
+  render: (quotedPath: string) => string
+}
+const approvalOperationSpecs: ApprovalOperationSpec[] = [
+  {
+    id: 'project-ls',
+    label: '列出项目根目录',
+    description: '用固定的 /bin/ls -la 列出项目根目录；操作数是 Alma 项目已验证的绝对路径，不依赖当前工作目录，也不读取项目外的文件。',
+    render: quotedPath => `/bin/ls -la ${quotedPath}`
+  },
+  {
+    id: 'project-pwd-ls',
+    label: '确认目录并列出项目根目录',
+    description: '先由 /bin/pwd 打印实际工作目录，再用固定的 /bin/ls -la 列出项目根目录；两段都只读，项目路径是绝对路径。',
+    render: quotedPath => `/bin/pwd && /bin/ls -la ${quotedPath}`
+  }
+]
+const approvalOperationById = new Map(approvalOperationSpecs.map(operation => [operation.id, operation]))
+// v3 stores the project path with each rule. v2 stored context-free commands (`pwd`) and cannot say
+// which directory a rule was for, so it is deliberately ignored rather than migrated; v1 is likewise
+// ignored because it had no service attribution.
+const approvalRuleStorageKey = 'alma.approval.rules.v3'
+const approvalRuleIdPattern = /^rule-[A-Za-z0-9-]{1,80}$/
+const approvalWorkspaceIdPattern = /^[A-Za-z0-9_-]{1,128}$/
+const reservedObjectKeys = new Set(['__proto__', 'constructor', 'prototype'])
+// The store is keyed by id; a reserved object key would replace a prototype instead of adding a row.
+const isApprovalWorkspaceId = (id: string) => approvalWorkspaceIdPattern.test(id) && !reservedObjectKeys.has(id)
+const approvalRuleLimit = approvalOperationSpecs.length
+// The catalog is POSIX shell. On Windows the operand quoting below would be wrong, so the feature is
+// not offered there rather than offering a command that cannot be made safe.
+const approvalShellSupported = platform() !== 'win32'
+
+// Alma's path is used as an operand, so it must be absolute, canonical, bounded and free of control
+// characters. A trailing slash is accepted and normalized; `..`, `.` segments, repeated separators or
+// a relative path are not, so a stored path cannot silently name another directory.
+const approvalPathPattern = /^\/[^\u0000-\u001f\u007f]*$/
+function normalizeApprovalPath(value: unknown): string | null {
+  // Do not trim: a leading or trailing space is part of a directory name. A trailing newline or any
+  // other control character is rejected by the pattern instead of being silently removed.
+  const raw = text(value)
+  if (!raw || raw.length > 4096 || !approvalPathPattern.test(raw) || !isAbsolute(raw)) return null
+  const normalized = resolve(raw)
+  if (normalized === '/' || normalized === '') return null
+  if (raw.replace(/\/+$/, '') !== normalized) return null
+  return normalized
+}
+// POSIX single-quote quoting: `'` becomes `'\''`. The result is one shell word for any path,
+// including spaces, quotes, `$`, `!`, `;`, `&` and backticks, and it is also what the exact command
+// match compares against.
+function quoteApprovalPath(path: string): string {
+  return `'${path.replace(/'/g, "'\\''")}'`
+}
+function publicApprovalOperation(operation: ApprovalOperationSpec, path: string): AlmaApprovalOperation {
+  return { id: operation.id, label: operation.label, command: operation.render(quoteApprovalPath(path)), description: operation.description, needsCwd: false }
+}
+
+type StoredApprovalRule = { id: string; operation: string; path: string; createdAt: number }
+type StoredApprovalProject = { enabled: boolean; rules: StoredApprovalRule[]; updatedAt: number | null }
+type StoredApprovalService = { projects: Record<string, StoredApprovalProject> }
+type StoredApprovalPolicy = { version: 3; services: Record<string, StoredApprovalService> }
+
+const emptyApprovalPolicy = (): StoredApprovalPolicy => ({ version: 3, services: {} })
+
+// The identity of one Alma service: lowercased scheme and host, a non-default port, and a path
+// prefix when the base URL has one. Two spellings of the same address (`http://host:23001` and
+// `http://host:23001/`) name one service; a different host, port or prefix never does.
+function serviceKey(base: string): string {
+  let url: URL
+  try {
+    url = new URL(base)
+  } catch {
+    throw new Error(`Alma API 地址无效：${base || '（空）'}`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`Alma API 地址无效：${base || '（空）'}`)
+  }
+  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`
+}
+
+function isServiceKey(value: string): boolean {
+  try {
+    return serviceKey(value) === value
+  } catch {
+    return false
+  }
+}
+
+// Keeps the dedupe sets from growing for the life of a long-running worker.
+function rememberBounded<T>(set: Set<T>, value: T, limit = 500): void {
+  set.add(value)
+  if (set.size <= limit) return
+  const first = set.values().next().value
+  if (first !== undefined) set.delete(first)
+}
+
+// The store is a local file a person can edit, so it is data, not policy: only a known operation id
+// and a canonical absolute path survive, and the command is always derived from the catalog above,
+// never read from storage. A rule whose path is missing or malformed is dropped, not repaired from
+// the current project, because that would silently move the rule to a different directory.
+function readApprovalPolicy(raw: unknown): StoredApprovalPolicy {
+  const policy = emptyApprovalPolicy()
+  if (!raw || typeof raw !== 'object') return policy
+  const value = raw as { version?: unknown; services?: unknown }
+  if (value.version !== 3 || !value.services || typeof value.services !== 'object' || Array.isArray(value.services)) return policy
+  for (const [service, entry] of Object.entries(value.services as Record<string, unknown>)) {
+    if (!isServiceKey(service) || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const projectsValue = (entry as { projects?: unknown }).projects
+    if (!projectsValue || typeof projectsValue !== 'object' || Array.isArray(projectsValue)) continue
+    const projects: Record<string, StoredApprovalProject> = {}
+    for (const [workspaceId, projectEntry] of Object.entries(projectsValue as Record<string, unknown>)) {
+      if (!isApprovalWorkspaceId(workspaceId) || !projectEntry || typeof projectEntry !== 'object' || Array.isArray(projectEntry)) continue
+      const project = projectEntry as { enabled?: unknown; rules?: unknown; updatedAt?: unknown }
+      const rules: StoredApprovalRule[] = []
+      const seen = new Set<string>()
+      for (const item of Array.isArray(project.rules) ? project.rules : []) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const row = item as { id?: unknown; operation?: unknown; path?: unknown; createdAt?: unknown }
+        const id = text(row.id).trim()
+        const operation = text(row.operation).trim()
+        const path = normalizeApprovalPath(row.path)
+        if (!approvalRuleIdPattern.test(id) || !approvalOperationById.has(operation) || !path || seen.has(operation)) continue
+        seen.add(operation)
+        const createdAt = Number(row.createdAt)
+        rules.push({ id, operation, path, createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.trunc(createdAt) : 0 })
+      }
+      const updatedAt = Number(project.updatedAt)
+      projects[workspaceId] = {
+        enabled: project.enabled === true,
+        rules: rules.slice(0, approvalRuleLimit),
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.trunc(updatedAt) : null
+      }
+    }
+    policy.services[service] = { projects }
+  }
+  return policy
+}
+
+async function loadApprovalPolicy(orca: OrcaWorkerApi): Promise<StoredApprovalPolicy> {
+  const raw = await orca.storage.get(approvalRuleStorageKey).catch(() => null)
+  return readApprovalPolicy(raw)
+}
+
+async function saveApprovalPolicy(orca: OrcaWorkerApi, policy: StoredApprovalPolicy): Promise<void> {
+  await orca.storage.set(approvalRuleStorageKey, json(policy))
+}
+
+// Writes are serialized: two panels editing the same project must not lose each other's rule.
+let approvalPolicyWrite: Promise<unknown> = Promise.resolve()
+function updateApprovalPolicy<T>(orca: OrcaWorkerApi, change: (policy: StoredApprovalPolicy) => T | Promise<T>): Promise<T> {
+  const run = approvalPolicyWrite.then(async () => {
+    const policy = await loadApprovalPolicy(orca)
+    const result = await change(policy)
+    await saveApprovalPolicy(orca, policy)
+    return result
+  })
+  approvalPolicyWrite = run.catch(() => {})
+  return run
+}
+
+function approvalProject(policy: StoredApprovalPolicy, service: string, workspaceId: string): StoredApprovalProject {
+  const row = policy.services[service] || { projects: {} }
+  policy.services[service] = row
+  const project = row.projects[workspaceId] || { enabled: false, rules: [], updatedAt: null }
+  row.projects[workspaceId] = project
+  return project
+}
+
+function newApprovalRuleId(policy: StoredApprovalPolicy, service: string, workspaceId: string): string {
+  const used = new Set((policy.services[service]?.projects[workspaceId]?.rules || []).map(rule => rule.id))
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const id = `rule-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    if (approvalRuleIdPattern.test(id) && !used.has(id)) return id
+  }
+  throw new Error('无法生成规则 ID')
+}
+
+function publicApprovalRules(service: string, workspace: { id: string; name: string; path: string }, policy: StoredApprovalPolicy): AlmaApprovalRules {
+  const project = policy.services[service]?.projects[workspace.id]
+  const rules: AlmaApprovalRule[] = []
+  for (const rule of project?.rules || []) {
+    const operation = approvalOperationById.get(rule.operation)
+    if (!operation) continue
+    rules.push({
+      id: rule.id,
+      operation: operation.id,
+      label: operation.label,
+      command: operation.render(quoteApprovalPath(rule.path)),
+      path: rule.path,
+      // The rule keeps the path it was created for. When Alma reports a different path the rule no
+      // longer authorizes anything and the panel says so; re-adding the operation refreshes the path.
+      pathMatches: rule.path === workspace.path,
+      createdAt: rule.createdAt
+    })
+  }
+  return {
+    service,
+    workspaceId: workspace.id,
+    workspaceName: workspace.name,
+    workspacePath: workspace.path,
+    enabled: project?.enabled === true,
+    rules,
+    operations: approvalOperationSpecs.map(operation => publicApprovalOperation(operation, workspace.path)),
+    updatedAt: project?.updatedAt ?? null
+  }
+}
+
+// Every rule write proves the project with Alma itself, so a stale or invented id cannot seed a rule.
+// The absolute path comes from Alma's workspace row, not from the panel, and it must be canonical and
+// usable as one shell operand.
+async function approvalWorkspace(base: string, workspaceId: string): Promise<{ id: string; name: string; path: string }> {
+  if (!approvalShellSupported) throw new Error('当前系统不支持固定 POSIX 命令规则')
+  const id = required(workspaceId, '项目 ').trim()
+  if (!isApprovalWorkspaceId(id)) throw new Error('项目 ID 无效')
+  const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(id)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('项目不存在或已被删除') : error
+  })
+  if (!workspace || typeof workspace !== 'object' || text(workspace.id).trim() !== id) throw new Error('项目不存在或已被删除')
+  const path = normalizeApprovalPath(workspace.path)
+  if (!path) throw new Error('项目没有可验证的绝对路径，不能使用固定路径规则')
+  return { id, name: text(workspace.name).trim() || path || id, path }
+}
+
+// A rule write names the service it was loaded from. If the setting moved to another Alma between
+// the read and the write, the write is refused instead of applying the old rules to the new service.
+function claimedService(value: unknown, base: string): string {
+  const current = serviceKey(base)
+  const raw = optional(value, '服务地址')
+  if (!raw) return current
+  let claimed: string
+  try {
+    claimed = serviceKey(raw)
+  } catch {
+    throw new Error('服务地址无效')
+  }
+  if (claimed !== current) throw new Error('Alma 服务地址已更改，请重新打开项目后再修改规则')
+  return current
+}
+
+// Alma records `metadata.source` only when a turn has a declared origin (channel, cron, dispatch,
+// routed, steering, …), so an absent origin is the local interactive case. `thread-send` is the
+// origin Alma's own `alma thread send` / `alma thread spawn` gives work started in another project
+// thread — the local development case this feature is for. Any other present value is self-declared
+// and is not trusted here, even one that sounds local.
+const localApprovalSources = new Set(['', 'thread-send'])
+// These commands are absolute-path reads. In this environment Alma's real analysis branch (no
+// configured tool model) returns exactly `needsPermission: true`, `riskLevel: 'medium'` and
+// `mightModifyFiles: false` for them; that is the classification a rule may cover. `safe`/`low` are
+// not accepted because Alma would not have asked for them, and `high`/unknown/write is never covered.
+const approvalRiskLevel = 'medium'
+
+type ApprovalCandidate = { requestId: string; threadId: string; command: string }
+
+// The only requests this feature may consider. Everything else is left to Alma's manual approval.
+// The command is only shape-checked here; matchApprovalRule renders the project's catalog command
+// from the verified path and requires exact equality.
+function approvalCandidate(request: any): ApprovalCandidate | null {
+  if (!request || typeof request !== 'object') return null
+  if (text(request.source).trim().toLowerCase() !== 'bash') return null
+  // `type`, the risk and the non-write flag are required: a missing value is not evidence of a
+  // read-only request.
+  if (request.type !== 'warning') return null
+  if (text(request.metadata?.riskLevel).trim().toLowerCase() !== approvalRiskLevel) return null
+  if (request.metadata?.mightModifyFiles !== false) return null
+  const origin = text(request.metadata?.source).trim().toLowerCase()
+  if (!localApprovalSources.has(origin)) return null
+  const requestId = text(request.requestId).trim()
+  const threadId = text(request.threadId).trim()
+  // No trimming or normalization on the command: only an exact rendered catalog command may match.
+  const command = text(request.metadata?.command)
+  if (!approvalIdPattern.test(requestId) || !threadIdPattern.test(threadId) || !command || command.length > 4096) return null
+  return { requestId, threadId, command }
+}
+
+// The frame is a hint; this is Alma's authoritative pending list. A request that is not waiting
+// there cannot be answered, so a forged or stale `show` frame has no effect.
+async function authoritativeApproval(base: string, requestId: string): Promise<any | null> {
+  const rows = await api<unknown>(base, '/api/handoff/tool-approvals').catch(() => null)
+  if (!Array.isArray(rows)) return null
+  return rows.find((row: any) => text(row?.requestId).trim() === requestId) ?? null
+}
+
+// The thread is read fresh from Alma. A missing thread, a thread without a workspace, or a cron
+// thread proves nothing and yields no match.
+async function approvalThread(base: string, threadId: string): Promise<any | null> {
+  const rows = await api<unknown>(base, `/api/threads?ids=${encodeURIComponent(threadId)}`).catch(() => null)
+  if (!Array.isArray(rows)) return null
+  const row = rows.find((item: any) => text(item?.id).trim() === threadId)
+  if (!row || row.metadata?.isCron === true) return null
+  return row
+}
+
+type ApprovalMatch = { service: string; workspaceId: string; path: string; rule: StoredApprovalRule; operation: ApprovalOperationSpec; command: string }
+
+// Exact equality only: the request is re-read from Alma, its thread and project are read fresh, the
+// project's current path must equal the path the rule was created for, and the command must equal the
+// catalog command rendered for that path. No prefix, regex, normalization or cwd inference is involved.
+async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any): Promise<ApprovalMatch | null> {
+  if (!approvalShellSupported) return null
+  const hinted = approvalCandidate(request)
+  if (!hinted) return null
+  const authoritative = await authoritativeApproval(base, hinted.requestId)
+  const candidate = authoritative ? approvalCandidate(authoritative) : null
+  if (!candidate) return null
+  const service = serviceKey(base)
+  const thread = await approvalThread(base, candidate.threadId)
+  if (!thread) return null
+  const workspaceId = text(thread.workspaceId).trim()
+  if (!isApprovalWorkspaceId(workspaceId)) return null
+  const workspace = await approvalWorkspace(base, workspaceId).catch(() => null)
+  if (!workspace) return null
+  const policy = await loadApprovalPolicy(orca)
+  const project = policy.services[service]?.projects[workspaceId]
+  if (!project?.enabled) return null
+  for (const rule of project.rules) {
+    const operation = approvalOperationById.get(rule.operation)
+    if (!operation) continue
+    // A rule is bound to the directory Alma reported when it was added. A moved project therefore
+    // invalidates the old rule; it must be re-added for the new path.
+    if (rule.path !== workspace.path) continue
+    const command = operation.render(quoteApprovalPath(rule.path))
+    if (command !== candidate.command) continue
+    return { service, workspaceId, path: workspace.path, rule, operation, command }
+  }
+  return null
+}
+
+// Re-read the rule immediately before answering: a revoke or disable that landed after matching wins,
+// and the request stays with the person. `isCurrent` refuses to answer for a service the person has
+// since switched away from. `allow_once` is the only action this feature ever posts.
+async function commitApprovalMatch(
+  orca: OrcaWorkerApi,
+  base: string,
+  match: ApprovalMatch,
+  requestId: string,
+  isCurrent: () => boolean
+): Promise<{ ok: boolean; error?: string }> {
+  if (!isCurrent() || serviceKey(base) !== match.service) return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
+  const policy = await loadApprovalPolicy(orca)
+  const project = policy.services[match.service]?.projects[match.workspaceId]
+  const rule = project?.enabled
+    ? project.rules.find(item => item.id === match.rule.id && item.operation === match.rule.operation)
+    : undefined
+  if (!rule) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+  if (rule.path !== match.path) return { ok: false, error: '规则绑定的项目路径已变化，保持人工批准' }
+  // The directory may have moved after matching; re-read Alma's current path so a rule never answers
+  // a request for a directory other than the one it was created for.
+  const workspace = await approvalWorkspace(base, match.workspaceId).catch(() => null)
+  if (!workspace || workspace.path !== match.path) return { ok: false, error: '项目路径已变化，保持人工批准' }
+  if (!isCurrent()) return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
+  // The setting may already point elsewhere before the next catalog refresh tears this socket down.
+  // Re-read it here so a request from the old service is never answered after the person switched.
+  try {
+    if (serviceKey(await baseUrl(orca)) !== match.service) {
+      return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
+    }
+  } catch (error) {
+    return { ok: false, error: errorText(error).slice(0, 200) }
+  }
+  try {
+    const result = await api<{ ok?: boolean }>(base, '/api/handoff/tool-approvals', 'POST', {
+      requestId,
+      response: { action: 'allow_once' }
+    })
+    if (result?.ok !== true) return { ok: false, error: 'Alma 未确认这次自动批准' }
+    return { ok: true }
+  } catch (error) {
+    // A conflict means the request is already settled (another window, Alma's timeout, or a revoke
+    // racing this post); the card must not stay and no second answer is possible.
+    if (conflict(error)) return { ok: true }
+    return { ok: false, error: errorText(error).slice(0, 200) }
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   disposePrevious?.()
   let socket: WebSocket | undefined
@@ -1623,7 +2031,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   const tracked = new Set<string>()
   const pendingApprovals = new Set<string>()
   const pendingQuestions = new Set<string>()
+  // Rule auto-approval bookkeeping. `autoDecided` stops a duplicate `show`/reconnect from answering
+  // the same request twice; `autoAttempts` caps retries; `settledApprovals` remembers requests Alma
+  // already settled so a late duplicate frame cannot redraw them; `autoResolved` avoids posting the
+  // same local resolution twice. Every key is service + request: two Alma instances can hand out the
+  // same id, and an answer or a dedupe entry must never cross a service switch.
+  const autoDecided = new Set<string>()
+  const autoInFlight = new Set<string>()
+  const autoAttempts = new Map<string, number>()
+  const settledApprovals = new Set<string>()
+  const autoResolved = new Set<string>()
   const threadEvents = new Map<string, ReturnType<typeof setTimeout>>()
+
+  const serviceRequestKey = (base: string, requestId: string) => `${serviceKey(base)}\u0000${requestId}`
+  // Before the first catalog load there is no old service to protect against; afterwards only the
+  // configured service may receive a callback.
+  const isCurrentService = (base: string) => !socketBase || serviceKey(socketBase) === serviceKey(base)
 
   function setStatus(text: string, tone: 'neutral' | 'accent' | 'danger', tooltip: string) {
     if (statusText === `${text}|${tooltip}`) return
@@ -1677,17 +2100,72 @@ export default function activate(orca: OrcaWorkerApi): void {
     })()
   }
 
+  // Try the project's rules for one request. A match posts exactly one `allow_once` and removes the
+  // card. Anything unprovable (no thread/project/command, non-bash, missing/high risk, unknown or
+  // external origin, no authoritative pending row, rule off or revoked) returns without posting, so
+  // Alma's normal manual approval remains.
+  async function maybeAutoApprove(base: string, request: any, approval: AlmaApproval) {
+    const requestId = approval.requestId
+    const key = serviceRequestKey(base, requestId)
+    if (stopped || !isCurrentService(base)) return
+    if (settledApprovals.has(key) || autoDecided.has(key) || autoInFlight.has(key)) return
+    if ((autoAttempts.get(key) || 0) >= 2) return
+    autoInFlight.add(key)
+    try {
+      const match = await matchApprovalRule(orca, base, request)
+      if (!match || stopped || !isCurrentService(base)) return
+      autoAttempts.set(key, (autoAttempts.get(key) || 0) + 1)
+      const result = await commitApprovalMatch(orca, base, match, requestId, () => isCurrentService(base))
+      if (result.ok) {
+        rememberBounded(autoDecided, key)
+        pendingApprovals.delete(requestId)
+        paintStatus()
+        if (stopped || !isCurrentService(base)) return
+        orca.panels.post('alma.approval.auto', json({
+          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
+          operation: match.operation.id, command: match.command, ok: true
+        }))
+        if (!autoResolved.has(key)) {
+          rememberBounded(autoResolved, key)
+          orca.panels.post('alma.approval.resolved', json({ requestId, approved: true, action: 'allow_once' }))
+        }
+      } else if (!stopped && isCurrentService(base)) {
+        orca.panels.post('alma.approval.auto', json({
+          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
+          operation: match.operation.id, command: match.command, ok: false,
+          error: result.error || '自动批准没有完成'
+        }))
+        orca.log(`approval rule ${match.rule.id} matched ${requestId} but was not applied: ${result.error || 'unknown'}`)
+      }
+    } catch (error) {
+      // A storage or Alma read failed: no match, so the card stays and the person decides.
+      orca.log(`approval rule check failed for ${requestId}: ${errorText(error).slice(0, 160)}`)
+    } finally {
+      autoInFlight.delete(key)
+    }
+  }
+
   // Requests already waiting when this socket connected (or reconnected) — the panel replaces its
-  // list with them, so an approval raised while the plugin was closed still appears.
+  // list with them, so an approval raised while the plugin was closed still appears. Rules are tried
+  // for each one that is still pending; a request settled earlier is not redrawn.
   function syncApprovals(base: string, current: WebSocket) {
     void (async () => {
       const rows = await api<unknown>(base, '/api/handoff/tool-approvals').catch(() => null)
-      if (stopped || approvals !== current || !Array.isArray(rows)) return
-      const list = rows.map(mapApproval).filter((approval): approval is AlmaApproval => approval !== null)
+      if (stopped || approvals !== current || !isCurrentService(base) || !Array.isArray(rows)) return
+      const visible = rows
+        .map(row => ({ raw: row, approval: mapApproval(row) }))
+        .filter((entry): entry is { raw: unknown; approval: AlmaApproval } =>
+          entry.approval !== null &&
+          !settledApprovals.has(serviceRequestKey(base, entry.approval.requestId)) &&
+          !autoDecided.has(serviceRequestKey(base, entry.approval.requestId)))
+      const list = visible.map(entry => entry.approval)
       pendingApprovals.clear()
       for (const approval of list) pendingApprovals.add(approval.requestId)
       paintStatus()
       orca.panels.post('alma.approval.list', json(list))
+      // A request raised while the socket was down is covered here, and a duplicate evaluation is
+      // stopped by `autoDecided`/`autoInFlight`/the attempt cap.
+      for (const entry of visible) void maybeAutoApprove(base, entry.raw, entry.approval)
     })()
   }
 
@@ -1705,13 +2183,22 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (frame?.type === 'show') {
           const approval = mapApproval(frame.request)
           if (!approval) return
+          const key = serviceRequestKey(base, approval.requestId)
+          // A duplicate frame for a request already drawn, auto-approved or settled must not notify
+          // again or start a second decision.
+          if (settledApprovals.has(key) || autoDecided.has(key)) return
+          if (pendingApprovals.has(approval.requestId)) return
           pendingApprovals.add(approval.requestId)
           paintStatus()
           orca.panels.post('alma.approval.show', json(approval))
           approvalNotification(approval)
+          void maybeAutoApprove(base, frame.request, approval)
         } else if (frame?.type === 'resolved') {
           const decision = mapApprovalDecision(frame.decision)
           if (!decision) return
+          const key = serviceRequestKey(base, decision.requestId)
+          rememberBounded(settledApprovals, key)
+          autoAttempts.delete(key)
           pendingApprovals.delete(decision.requestId)
           paintStatus()
           orca.panels.post('alma.approval.resolved', json(decision))
@@ -1791,6 +2278,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function connectThreadEvents(base: string) {
     if (socketBase !== base) {
+      // A different address is a different Alma: nothing already waiting belongs to the new service.
+      // Close the old sockets first so their late frames cannot be delivered, then drop every
+      // service-scoped approval/question fact and clear the panel's lists.
+      const switched = !!socketBase && serviceKey(socketBase) !== serviceKey(base)
       socket?.close()
       providers?.close()
       approvals?.close()
@@ -1802,6 +2293,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       questionReconnects = 0
       socketBase = base
       reconnects = 0
+      if (switched) {
+        pendingApprovals.clear()
+        pendingQuestions.clear()
+        autoDecided.clear()
+        autoInFlight.clear()
+        autoAttempts.clear()
+        settledApprovals.clear()
+        autoResolved.clear()
+        paintStatus()
+        if (!stopped) {
+          orca.panels.post('alma.approval.list', json([]))
+          orca.panels.post('alma.question.list', json([]))
+        }
+      }
     }
     const root = base.replace(/^http/, 'ws')
     if (!socket || socket.readyState > WebSocket.OPEN) {
@@ -2530,6 +3035,89 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (conflict(error)) throw new Error('该审批已处理或已过期')
       throw error
     }
+  })
+
+  // The plugin's own project-level rules. Every read and write proves the workspace with Alma first;
+  // `rule.add` accepts only a catalog id, so no command text can be invented over the bridge. State is
+  // scoped to the configured service; a write that names another service is refused, and a change is
+  // only broadcast while that service is still the configured one.
+  orca.panels.handle('alma.approval.rules', async ({ workspaceId, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    const workspace = await approvalWorkspace(base, workspaceId)
+    return publicApprovalRules(service, workspace, await loadApprovalPolicy(orca))
+  })
+  orca.panels.handle('alma.approval.rule.add', async ({ workspaceId, operation, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    if (!approvalShellSupported) throw new Error('当前系统不支持固定 POSIX 命令规则')
+    const workspace = await approvalWorkspace(base, workspaceId)
+    const operationId = required(operation, '操作 ').trim()
+    const chosen = approvalOperationById.get(operationId)
+    if (!chosen) throw new Error('不支持的操作；只能添加固定的只读项目命令')
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      const existing = project.rules.find(rule => rule.operation === chosen.id)
+      if (existing) {
+        // Re-adding an operation whose rule points at an old directory refreshes the rule to Alma's
+        // current verified path instead of leaving a dead rule that can never match.
+        if (existing.path !== workspace.path) {
+          existing.path = workspace.path
+          existing.createdAt = Date.now()
+        }
+      } else {
+        project.rules.push({ id: newApprovalRuleId(policy, service, workspace.id), operation: chosen.id, path: workspace.path, createdAt: Date.now() })
+      }
+      project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
+    return state
+  })
+  orca.panels.handle('alma.approval.rule.remove', async ({ workspaceId, ruleId, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    const workspace = await approvalWorkspace(base, workspaceId)
+    const id = required(ruleId, '规则 ').trim()
+    if (!approvalRuleIdPattern.test(id)) throw new Error('规则 ID 无效')
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      const before = project.rules.length
+      project.rules = project.rules.filter(rule => rule.id !== id)
+      if (project.rules.length !== before) project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
+    return state
+  })
+  orca.panels.handle('alma.approval.rules.enable', async ({ workspaceId, enabled, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    const workspace = await approvalWorkspace(base, workspaceId)
+    if (typeof enabled !== 'boolean') throw new Error('启用状态必须是布尔值')
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      project.enabled = enabled
+      project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
+    return state
+  })
+  orca.panels.handle('alma.approval.rules.clear', async ({ workspaceId, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    const workspace = await approvalWorkspace(base, workspaceId)
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      project.rules = []
+      // Revoking everything also turns the project's switch off: nothing is left to match.
+      project.enabled = false
+      project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
+    return state
   })
 
   orca.panels.handle('alma.questions', async () => {

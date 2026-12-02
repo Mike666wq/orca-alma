@@ -141,6 +141,7 @@
         <button type="button" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config">运行配置</button>
         <button type="button" role="tab" id="tab-agents" aria-selected="false" aria-controls="panel-agents">Alma Agent</button>
         <button type="button" role="tab" id="tab-plan" aria-selected="false" aria-controls="panel-plan">任务图</button>
+        <button type="button" role="tab" id="tab-rules" aria-selected="false" aria-controls="panel-rules">批准规则</button>
       </div>
       <div id="project-loading" class="project-loading" hidden>正在读取…</div>
       <section id="panel-card" class="project-panel" role="tabpanel" aria-labelledby="tab-card">
@@ -201,6 +202,25 @@
         <div id="plan-list" class="plan-list" role="list"></div>
         <p id="plan-stamp" class="project-stamp"></p>
         <div id="plan-error" class="dialog-error" role="alert" hidden></div>
+      </section>
+      <section id="panel-rules" class="project-panel" role="tabpanel" aria-labelledby="tab-rules" hidden>
+        <p id="rules-scope" class="rules-note rules-scope"></p>
+        <label class="rules-toggle">
+          <input type="checkbox" id="rules-enabled">
+          <span>启用本项目在当前 Alma 服务、当前目录上的自动批准规则</span>
+        </label>
+        <p class="rules-note">默认关闭。开启后，规则对本项目在当前服务上的<strong>所有开发线程</strong>生效（包括 <code>alma thread send</code> / <code>spawn</code> 发起的 thread-send 回合），不限于当前会话。规则绑定服务、项目和 Alma 报告的绝对目录；项目移动或路径变化后旧规则失效。切换 Alma 地址后，另一个服务上的同名项目不会继承这些规则。</p>
+        <div id="rules-error" class="dialog-error" role="alert" hidden></div>
+        <div class="project-field">
+          <span>已启用的规则</span>
+          <div id="rules-list" class="rules-list" role="list"></div>
+        </div>
+        <div id="rules-coverage" class="rules-coverage"></div>
+        <div class="project-field">
+          <span>可添加的固定只读命令</span>
+          <div id="rules-catalog" class="rules-list" role="list"></div>
+        </div>
+        <p class="rules-note">命令与验证：Alma 的审批请求不提供可信的工作目录，所以这里只提供固定参数的绝对路径命令：<code>/bin/ls -la '&lt;项目绝对路径&gt;'</code> 和 <code>/bin/pwd &amp;&amp; /bin/ls -la '&lt;项目绝对路径&gt;'</code>。路径来自 Alma 的项目行并做 POSIX 单引号转义，可原样复制给项目线程；没有任意前后缀、通配符、脚本、写入或网络命令。收到请求时，插件会重新向当前 Alma 核对：待批列表中确有此请求、线程所属项目与规则一致、Alma 当前目录仍等于规则绑定的目录、来源为本机交互或 thread-send、工具为 bash、类型为 warning、风险为 medium 且 <code>mightModifyFiles: false</code>、命令与渲染结果全文完全相同。缺任一项（含风险未知、高风险、写入类、外部渠道/cron）都保持人工批准。</p>
       </section>
       <div id="project-error" class="dialog-error" role="alert" hidden></div>
       <div class="dialog-actions">

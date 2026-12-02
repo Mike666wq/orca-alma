@@ -328,6 +328,39 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .plan-status[data-status="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .plan-status[data-status="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
 .plan-empty { padding: 8px; color: var(--muted); font-size: 11.5px; }
+
+/* Project approval rules: a closed catalog of read-only commands, off unless explicitly enabled. */
+.rules-toggle { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--ink); font-size: 12px; font-weight: 550; cursor: pointer; }
+.rules-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+.rules-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.rules-scope { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); }
+.rules-scope-value { font: 10.5px var(--orca-font-mono, monospace); overflow-wrap: anywhere; }
+.rules-list { display: grid; gap: 4px; }
+.rules-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.rules-row-text { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.rules-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rules-row-actions { flex: none; display: flex; gap: 4px; }
+.rules-label { font-size: 12px; font-weight: 550; }
+.rules-status { padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 600; letter-spacing: .02em; }
+.rules-status.covered { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.rules-status.idle { color: var(--muted); background: color-mix(in srgb, var(--muted) 12%, transparent); }
+.rules-status.stale { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.rules-command-line { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.rules-command { flex: 1; min-width: 0; color: var(--muted); font: 10.5px var(--orca-font-mono, monospace); overflow-wrap: anywhere; }
+.rules-path { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.rules-warning { color: var(--danger); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.rules-description { color: var(--muted); font-size: 10px; opacity: .85; }
+.rules-add, .rules-remove, .rules-copy, .rules-refresh { flex: none; padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11px; }
+.rules-copy { padding: 2px 7px; font-size: 10px; }
+.rules-add:hover:not(:disabled), .rules-remove:hover:not(:disabled), .rules-copy:hover:not(:disabled), .rules-refresh:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
+.rules-remove:hover:not(:disabled) { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); color: var(--danger); }
+.rules-row :is(button:disabled) { opacity: .5; cursor: default; }
+.rules-coverage { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); }
+.rules-coverage-block { display: grid; gap: 3px; }
+.rules-coverage-title { font-size: 11px; }
+.rules-coverage-list { margin: 0; padding-left: 16px; display: grid; gap: 2px; }
+.rules-coverage-list li { color: var(--muted); font: 10px var(--orca-font-mono, monospace); overflow-wrap: anywhere; }
+.rules-empty { padding: 8px; color: var(--muted); font-size: 11.5px; }
 /* Skills dialog: one list grouped by where the skill was discovered, and a read-only body view. */
 #skills-dialog { width: min(560px, calc(100% - 26px)); }
 .skills-tools { display: flex; align-items: center; gap: 6px; }

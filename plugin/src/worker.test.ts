@@ -71,7 +71,7 @@ const threads = [
 const ok = (body: unknown, status = 200): Route => ({ status, body })
 
 // `online: false` for the tests about Alma being unreachable; otherwise a failed load at activation is a bug in the test's routes.
-async function mount(routes: [RegExp, Handler][], settings: Record<string, unknown> = {}, options: { failSocket?: boolean; online?: boolean } = {}): Promise<Mounted> {
+async function mount(routes: [RegExp, Handler][], settings: Record<string, unknown> = {}, options: { failSocket?: boolean; online?: boolean; storage?: Record<string, any> } = {}): Promise<Mounted> {
   const calls: Call[] = []
   FakeSocket.instances = []
   FakeSocket.fail = !!options.failSocket
@@ -96,7 +96,7 @@ async function mount(routes: [RegExp, Handler][], settings: Record<string, unkno
     const responseBody = (result as { empty?: boolean }).empty ? null : payload as BodyInit
     return new Response(responseBody, { status: result.status ?? 200, headers: { 'content-type': contentType } })
   }) as typeof fetch
-  const host = mockHost({ settings: { baseUrl: base, ...settings } })
+  const host = mockHost({ settings: { baseUrl: base, ...settings }, ...(options.storage && { storage: options.storage }) })
   const worker = await mountWorker(main, { host })
   const entry = { worker, host, calls }
   mounted.push(entry)
@@ -684,6 +684,508 @@ test('alma.approval.respond posts the action Alma reads, and a settled request s
   assert.equal(await entry.worker.request('alma.approval.respond', { requestId: ' ', action: 'deny' }).catch((error: Error) => error.message), '审批 不能为空')
   assert.equal(entry.calls.length, before)
   assert.deepEqual(entry.worker.refusals, [])
+})
+
+// Project approval rules: the plugin's own closed catalog of fixed absolute-path reads, scoped to the
+// Alma service *and* project *and* the project directory Alma reported, matched against the request's
+// thread and exact command. None of these tests touch a running Alma.
+const approvalService = 'http://alma.test'
+const approvalPath = '/tmp/orca-smoke'
+const approvalOtherPath = '/tmp/archived'
+// The exact strings the worker renders for a project path; these are what the person copies into a
+// thread and what the approval's `metadata.command` must equal byte for byte.
+const approvalLs = (path = approvalPath) => `/bin/ls -la '${path.replace(/'/g, "'\\''")}'`
+const approvalPwdLs = (path = approvalPath) => `/bin/pwd && /bin/ls -la '${path.replace(/'/g, "'\\''")}'`
+const approvalRuleThreads = [
+  ...threads,
+  { id: 't3', title: 'Same project', workspaceId: 'w1', updatedAt: '2026-04-04T00:00:00.000Z' },
+  { id: 't4', title: 'Subagent', workspaceId: 'w1', updatedAt: '2026-04-04T00:00:00.000Z' },
+  { id: 't5', title: 'Other project', workspaceId: 'w2', updatedAt: '2026-04-04T00:00:00.000Z' }
+]
+// The pending list is mutable: every emitted `show` frame is also waiting in Alma, and a POST removes
+// it, as the real service does. The worker re-reads this list before doing anything. Workspace paths
+// are read from this mutable map so a test can move a project between reads.
+const approvalRuleRoutes = (
+  pending: any[] = [],
+  workspacePaths: Record<string, string | undefined> = { w1: approvalPath, w2: approvalOtherPath }
+): [RegExp, Handler][] => [
+  // `/api/threads?ids=` shares a pathname with the catalog list; branch on the query here, first.
+  [/^GET \/api\/threads$/, (body, url) => {
+    const ids = url.searchParams.get('ids')
+    return ok(ids ? approvalRuleThreads.filter(row => ids.split(',').includes(row.id)) : approvalRuleThreads)
+  }],
+  ...catalogRoutes(),
+  [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Orca Smoke', path: workspacePaths.w1 })],
+  [/^GET \/api\/workspaces\/w2$/, () => ok({ id: 'w2', name: 'Archived', path: workspacePaths.w2 })],
+  [/^GET \/api\/handoff\/tool-approvals$/, () => ok(pending)],
+  [/^POST \/api\/handoff\/tool-approvals$/, body => {
+    const index = pending.findIndex(row => row?.requestId === body?.requestId)
+    if (index >= 0) pending.splice(index, 1)
+    return ok({ ok: true })
+  }]
+]
+type ApprovalStoredRule = string | { operation: string; path?: string }
+// v3 stores the service, project and the absolute path each rule was created for. A project id alone
+// is never the key, and a rule without its own path cannot authorize anything.
+const approvalStorage = (
+  projects: Record<string, { enabled: boolean; rules: ApprovalStoredRule[] }>,
+  service = approvalService
+) => ({
+  'alma.approval.rules.v3': {
+    version: 3,
+    services: {
+      [service]: {
+        projects: Object.fromEntries(Object.entries(projects).map(([id, project]) => [id, {
+          enabled: project.enabled,
+          rules: project.rules.map((rule, index) => ({
+            id: `rule-${id}-${index}`,
+            operation: typeof rule === 'string' ? rule : rule.operation,
+            path: typeof rule === 'string' ? approvalPath : rule.path ?? approvalPath,
+            createdAt: 1
+          })),
+          updatedAt: 1
+        }]))
+      }
+    }
+  }
+})
+// Real local bash approvals carry no `metadata.source`; top-level `source` is the tool, and Alma's
+// analysis branch records `medium` plus an explicit non-write flag for absolute-path reads.
+const bashApproval = (requestId: string, threadId: string, command: string, metadata: Record<string, unknown> = {}) => ({
+  requestId, source: 'bash', title: 'Allow Bash Command?', message: `Execute command: ${command}`,
+  threadId, type: 'warning', metadata: { command, riskLevel: 'medium', mightModifyFiles: false, ...metadata }
+})
+// A frame is only a hint; the request must also be waiting in Alma's own list.
+const showApproval = (socket: FakeSocket, pending: any[], request: any) => {
+  pending.push(request)
+  socket.emitFrame({ type: 'show', request })
+}
+const approvalPosts = (entry: Mounted) => entry.calls
+  .filter(call => call.method === 'POST' && call.path === '/api/handoff/tool-approvals')
+  .map(call => call.body)
+
+test('project approval rules default off, offer only fixed absolute-path reads, and stay per project', async () => {
+  const entry = await mount(approvalRuleRoutes())
+  const initial = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(initial.enabled, false)
+  assert.equal(initial.service, approvalService)
+  assert.equal(initial.workspacePath, approvalPath)
+  assert.deepEqual(initial.rules, [])
+  // The catalog is exactly two fixed read-only commands. Both embed the project's verified absolute
+  // path; neither depends on cwd, and nothing takes a glob, a suffix, a script or a write.
+  assert.deepEqual(initial.operations.map(operation => [operation.id, operation.command, operation.needsCwd]), [
+    ['project-ls', `/bin/ls -la '${approvalPath}'`, false],
+    ['project-pwd-ls', `/bin/pwd && /bin/ls -la '${approvalPath}'`, false]
+  ])
+  assert.equal(await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'rm-rf' }).catch((error: Error) => error.message), '不支持的操作；只能添加固定的只读项目命令')
+  assert.equal(await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'pwd' }).catch((error: Error) => error.message), '不支持的操作；只能添加固定的只读项目命令')
+  const added = await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' })
+  assert.equal(added.enabled, false)
+  assert.deepEqual(added.rules.map(rule => [rule.operation, rule.command, rule.path, rule.pathMatches]), [
+    ['project-ls', `/bin/ls -la '${approvalPath}'`, approvalPath, true]
+  ])
+  // Adding the same catalog operation twice is a no-op, not a second rule.
+  const again = await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' })
+  assert.equal(again.rules.length, 1)
+  // Another project starts empty and renders its own path: rules never leak across projects.
+  const other = await entry.worker.request('alma.approval.rules', { workspaceId: 'w2' })
+  assert.deepEqual(other.rules, [])
+  assert.equal(other.workspacePath, approvalOtherPath)
+  assert.equal(other.operations[0].command, `/bin/ls -la '${approvalOtherPath}'`)
+  const enabled = await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true })
+  assert.equal(enabled.enabled, true)
+  const removed = await entry.worker.request('alma.approval.rule.remove', { workspaceId: 'w1', ruleId: added.rules[0].id })
+  assert.deepEqual(removed.rules, [])
+  assert.equal(removed.enabled, true)
+  await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' })
+  const cleared = await entry.worker.request('alma.approval.rules.clear', { workspaceId: 'w1' })
+  assert.deepEqual(cleared.rules, [])
+  assert.equal(cleared.enabled, false)
+  assert.equal(await entry.worker.request('alma.approval.rules', { workspaceId: 'w9' }).catch((error: Error) => error.message), '项目不存在或已被删除')
+  // Every write broadcasts the new state for other frames.
+  assert.equal(posts(entry, 'alma.approval.rules.changed').length, 6)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('a project without a verified absolute path cannot use rules', async () => {
+  const entry = await mount(approvalRuleRoutes([], { w1: undefined, w2: approvalOtherPath }))
+  assert.equal(
+    await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' }).catch((error: Error) => error.message),
+    '项目没有可验证的绝对路径，不能使用固定路径规则'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' }).catch((error: Error) => error.message),
+    '项目没有可验证的绝对路径，不能使用固定路径规则'
+  )
+  assert.deepEqual(approvalPosts(entry), [])
+})
+
+test('a project rule auto-approves the exact command in two in-project dev threads, including thread-send', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socket = approvalSocket()
+  // `alma thread send` / `alma thread spawn` mark the turn's metadata source as `thread-send`; two
+  // development threads in the same project are the case this feature exists for. The metadata below
+  // is the shape captured from a real installed Alma: no cwd, `medium`, `mightModifyFiles: false`,
+  // `isSubagent: false` and `basis: 'unchecked'` from the analysis fallback.
+  const real = { source: 'thread-send', isSubagent: false, basis: 'unchecked' }
+  showApproval(socket, pending, bashApproval('tool-approval-10-a', 't3', approvalLs(), real))
+  showApproval(socket, pending, bashApproval('tool-approval-10-b', 't4', approvalLs(), real))
+  // A local interactive turn (no metadata origin) is covered too.
+  showApproval(socket, pending, bashApproval('tool-approval-10-c', 't1', approvalLs()))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-10-a', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-10-b', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-10-c', response: { action: 'allow_once' } }
+  ])
+  assert.equal(posts(entry, 'alma.approval.auto').length, 3)
+  assert.equal(posts(entry, 'alma.approval.resolved').length, 3)
+  // The plugin answers only this one request; it never writes an Alma "always allow" grant.
+  assert.equal(entry.calls.some(call => JSON.stringify(call.body || '').includes('allow_always')), false)
+})
+
+test('panel save to one decision receipt: two real-format thread-send approvals in the same project', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending))
+  // The panel saves the rule and turns the project's switch on. No test storage is pre-seeded.
+  const saved = await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls', service: approvalService })
+  assert.deepEqual(saved.rules.map(rule => [rule.operation, rule.path, rule.pathMatches]), [['project-ls', approvalPath, true]])
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true, service: approvalService })
+  // This is the exact metadata shape observed from the installed Alma's real analysis branch for
+  // `/bin/ls -la '<project path>'` started by `alma thread spawn`: no cwd, medium, non-write,
+  // not a subagent, thread-send origin, analysis basis `unchecked`.
+  const metadata = {
+    isSubagent: false, source: 'thread-send', riskLevel: 'medium',
+    description: `Execute command: ${approvalLs()}`, mightModifyFiles: false, basis: 'unchecked'
+  }
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-22-a', 't3', approvalLs(), metadata))
+  showApproval(socket, pending, bashApproval('tool-approval-22-b', 't4', approvalLs(), metadata))
+  await sleep(15)
+  // Exactly one allow_once per request, nothing else, and one receipt per request.
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-22-a', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-22-b', response: { action: 'allow_once' } }
+  ])
+  assert.equal(posts(entry, 'alma.approval.auto').length, 2)
+  assert.equal(posts(entry, 'alma.approval.resolved').length, 2)
+  assert.equal(entry.calls.some(call => JSON.stringify(call.body || '').includes('allow_always')), false)
+  // A duplicate frame for an already-answered request posts nothing again.
+  socket.emitFrame({ type: 'show', request: bashApproval('tool-approval-22-a', 't3', approvalLs(), metadata) })
+  await sleep(10)
+  assert.equal(approvalPosts(entry).length, 2)
+})
+
+test('rules do not cross projects, do not use prefixes, and an off project stays manual', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] }, w2: { enabled: true, rules: [] } })
+  })
+  const socket = approvalSocket()
+  // w2 is enabled but owns no rule: w1's rule must not leak into w2.
+  showApproval(socket, pending, bashApproval('tool-approval-11-a', 't5', approvalLs()))
+  // A prefixed/suffixed shell string is not the exact catalog command.
+  showApproval(socket, pending, bashApproval('tool-approval-11-c', 't1', `${approvalLs()} && rm -rf /`))
+  // The thread has no workspace, so no project can be proven.
+  showApproval(socket, pending, bashApproval('tool-approval-11-d', 't2', approvalLs()))
+  // `ls` and git are not in the catalog at all, even when a pending request asks for them.
+  showApproval(socket, pending, bashApproval('tool-approval-11-f', 't1', 'ls -la'))
+  showApproval(socket, pending, bashApproval('tool-approval-11-g', 't1', 'git status'))
+  // The same tool against another directory is a different command.
+  showApproval(socket, pending, bashApproval('tool-approval-11-h', 't1', approvalLs('/tmp/elsewhere')))
+  // Unquoted path spelling is not the catalog command either.
+  showApproval(socket, pending, bashApproval('tool-approval-11-i', 't1', `/bin/ls -la ${approvalPath}`))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+  assert.equal(posts(entry, 'alma.approval.show').length, 7)
+  // The same command in the project that does own the rule is still answered.
+  showApproval(socket, pending, bashApproval('tool-approval-11-e', 't1', approvalLs()))
+  await sleep(10)
+  assert.deepEqual(approvalPosts(entry), [{ requestId: 'tool-approval-11-e', response: { action: 'allow_once' } }])
+})
+
+test('a project whose switch is off keeps manual approval even with a matching rule', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: false, rules: ['project-ls'] } })
+  })
+  showApproval(approvalSocket(), pending, bashApproval('tool-approval-11-off', 't1', approvalLs()))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.equal(posts(entry, 'alma.approval.show').length, 1)
+})
+
+test('disabling, removing and clearing a rule each stop auto-approval', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socket = approvalSocket()
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: false })
+  showApproval(socket, pending, bashApproval('tool-approval-12-a', 't1', approvalLs()))
+  await sleep(10)
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  await entry.worker.request('alma.approval.rule.remove', { workspaceId: 'w1', ruleId: state.rules[0].id })
+  showApproval(socket, pending, bashApproval('tool-approval-12-b', 't1', approvalLs()))
+  await sleep(10)
+  await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' })
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true })
+  await entry.worker.request('alma.approval.rules.clear', { workspaceId: 'w1' })
+  showApproval(socket, pending, bashApproval('tool-approval-12-c', 't1', approvalLs()))
+  await sleep(10)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+})
+
+test('a pending request found on connect is auto-approved once, and a duplicate frame is ignored', async () => {
+  const pending = [bashApproval('tool-approval-13-a', 't1', approvalLs())]
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  await sleep(15)
+  // The reconnect snapshot posts the list, then answers the pending request.
+  assert.equal(posts(entry, 'alma.approval.list').length, 1)
+  assert.deepEqual(approvalPosts(entry), [{ requestId: 'tool-approval-13-a', response: { action: 'allow_once' } }])
+  approvalSocket().emitFrame({ type: 'show', request: pending[0] ?? bashApproval('tool-approval-13-a', 't1', approvalLs()) })
+  await sleep(10)
+  assert.deepEqual(approvalPosts(entry), [{ requestId: 'tool-approval-13-a', response: { action: 'allow_once' } }])
+  assert.deepEqual(posts(entry, 'alma.approval.show'), [])
+})
+
+test('requests the plugin cannot prove are left to Alma manual approval', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socket = approvalSocket()
+  const base = bashApproval('tool-approval-14-a', 't1', approvalLs())
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-a', threadId: '' })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-b', metadata: {} })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-c', source: 'acp' })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-d', type: 'danger' })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-e', metadata: { command: approvalLs(), riskLevel: 'high', mightModifyFiles: false } })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-f', metadata: { command: approvalLs(), riskLevel: 'medium', mightModifyFiles: false, source: 'cron' } })
+  // An origin this plugin does not positively know as local is not trusted, even if it smells local.
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-h', metadata: { command: approvalLs(), riskLevel: 'medium', mightModifyFiles: false, source: 'window' } })
+  // A missing risk, a missing non-write flag, or an explicit write classification is not evidence of
+  // a read-only request.
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-i', metadata: { command: approvalLs(), mightModifyFiles: false } })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-k', metadata: { command: approvalLs(), riskLevel: 'medium' } })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-l', metadata: { command: approvalLs(), riskLevel: 'medium', mightModifyFiles: true } })
+  // `safe`/`low` would not have produced this prompt in Alma's analysis branch.
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-m', metadata: { command: approvalLs(), riskLevel: 'safe', mightModifyFiles: false } })
+  // The command must be byte-for-byte the rendered catalog entry, not a whitespace variant.
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-j', metadata: { command: `${approvalLs()} `, riskLevel: 'medium', mightModifyFiles: false } })
+  showApproval(socket, pending, { ...base, requestId: 'tool-approval-14-g', threadId: 't9' })
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+  assert.equal(posts(entry, 'alma.approval.show').length, 13)
+})
+
+test('a forged show frame is ignored: the request is re-read from Alma', async () => {
+  // Alma's pending row says an arbitrary ls; the frame pretends its metadata says the catalog command.
+  // Only the authoritative row may decide, so nothing is approved.
+  const authoritative = bashApproval('tool-approval-16-a', 't1', 'ls -la /')
+  const pending = [authoritative]
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  approvalSocket().emitFrame({ type: 'show', request: { ...authoritative, metadata: { command: approvalLs(), riskLevel: 'medium', mightModifyFiles: false } } })
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+})
+
+test('a tampered rule store keeps only known operations with canonical paths and derives the command', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: {
+      'alma.approval.rules.v3': {
+        version: 3,
+        services: {
+          [approvalService]: {
+            projects: {
+              w1: {
+                enabled: true,
+                rules: [
+                  { id: 'rule-fake-0', operation: 'rm-rf', path: approvalPath, createdAt: 1 },
+                  // The command in storage is never read; the catalog renders it from `path`.
+                  { id: 'rule-fake-1', operation: 'project-ls', path: approvalPath, createdAt: 1, command: 'rm -rf /' },
+                  // A non-canonical or relative path is dropped rather than repaired from the project.
+                  { id: 'rule-fake-2', operation: 'project-pwd-ls', path: '/tmp/../etc', createdAt: 1 },
+                  { id: 'rule-fake-3', operation: 'project-pwd-ls', path: 'tmp/relative', createdAt: 1 }
+                ],
+                updatedAt: 1
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.deepEqual(state.rules.map(rule => [rule.operation, rule.command, rule.path, rule.pathMatches]), [
+    ['project-ls', approvalLs(), approvalPath, true]
+  ])
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-15-a', 't1', 'rm -rf /'))
+  showApproval(socket, pending, bashApproval('tool-approval-15-b', 't1', approvalLs()))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [{ requestId: 'tool-approval-15-b', response: { action: 'allow_once' } }])
+})
+
+test('a legacy v1 or v2 rule store is not read and never auto-enables', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: {
+      'alma.approval.rules.v1': {
+        version: 1,
+        projects: { w1: { enabled: true, rules: [{ id: 'rule-old-0', operation: 'pwd', createdAt: 1 }], updatedAt: 1 } }
+      },
+      // v2 had no path, so it cannot say which directory its rule was for.
+      'alma.approval.rules.v2': {
+        version: 2,
+        services: {
+          [approvalService]: {
+            projects: { w1: { enabled: true, rules: [{ id: 'rule-old-1', operation: 'pwd', createdAt: 1 }], updatedAt: 1 } }
+          }
+        }
+      }
+    }
+  })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.enabled, false)
+  assert.deepEqual(state.rules, [])
+  showApproval(approvalSocket(), pending, bashApproval('tool-approval-17-a', 't1', 'pwd'))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+})
+
+test('moving the project path invalidates its rules until the operation is re-added', async () => {
+  const pending: any[] = []
+  const paths: Record<string, string | undefined> = { w1: approvalPath, w2: approvalOtherPath }
+  const entry = await mount(approvalRuleRoutes(pending, paths), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-18-a', 't1', approvalLs()))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+
+  // Alma now reports a different directory for the same project id.
+  paths.w1 = '/tmp/orca-moved'
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.workspacePath, '/tmp/orca-moved')
+  assert.equal(state.rules[0].path, approvalPath)
+  assert.equal(state.rules[0].pathMatches, false)
+  // Neither the old command nor the new directory's command is answered by the old rule.
+  showApproval(socket, pending, bashApproval('tool-approval-18-b', 't1', approvalLs()))
+  showApproval(socket, pending, bashApproval('tool-approval-18-c', 't1', approvalLs('/tmp/orca-moved')))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+
+  // Re-adding the operation refreshes the rule to the path Alma reports now.
+  const refreshed = await entry.worker.request('alma.approval.rule.add', { workspaceId: 'w1', operation: 'project-ls' })
+  assert.equal(refreshed.rules[0].path, '/tmp/orca-moved')
+  assert.equal(refreshed.rules[0].pathMatches, true)
+  showApproval(socket, pending, bashApproval('tool-approval-18-d', 't1', approvalLs('/tmp/orca-moved')))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 2)
+})
+
+test('a project path with shell metacharacters is quoted as one operand', async () => {
+  const special = "/tmp/orca's $HOME; `id` & (x)"
+  const quoted = `'/tmp/orca'\\''s $HOME; \`id\` & (x)'`
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending, { w1: special, w2: approvalOtherPath }), {}, {
+    storage: approvalStorage({ w1: { enabled: true, rules: [{ operation: 'project-ls', path: special }] } })
+  })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.workspacePath, special)
+  assert.equal(state.rules[0].command, `/bin/ls -la ${quoted}`)
+  assert.equal(state.operations[0].command, `/bin/ls -la ${quoted}`)
+  const socket = approvalSocket()
+  // The unquoted spelling and a command that only shares the prefix are not the catalog command.
+  showApproval(socket, pending, bashApproval('tool-approval-19-a', 't1', `/bin/ls -la ${special}`))
+  showApproval(socket, pending, bashApproval('tool-approval-19-b', 't1', `/bin/ls -la ${quoted} && id`))
+  showApproval(socket, pending, bashApproval('tool-approval-19-c', 't1', `/bin/ls -la ${quoted}`))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [{ requestId: 'tool-approval-19-c', response: { action: 'allow_once' } }])
+})
+
+test('a path with a trailing space is preserved, while a control character is refused', async () => {
+  const spaced = '/tmp/orca-smoke '
+  const entry = await mount(approvalRuleRoutes([], { w1: spaced, w2: approvalOtherPath }))
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.workspacePath, spaced)
+  assert.equal(state.operations[0].command, `/bin/ls -la '${spaced}'`)
+  const bad = await mount(approvalRuleRoutes([], { w1: '/tmp/bad\npath', w2: approvalOtherPath }))
+  assert.equal(
+    await bad.worker.request('alma.approval.rules', { workspaceId: 'w1' }).catch((error: Error) => error.message),
+    '项目没有可验证的绝对路径，不能使用固定路径规则'
+  )
+})
+
+test('two Alma services with the same project id never share rules, approvals or callbacks', async () => {
+  const serviceB = 'http://other.test'
+  const pendingA: any[] = []
+  const pendingB: any[] = []
+  const settle = (list: any[], body: any) => {
+    const index = list.findIndex(row => row?.requestId === body?.requestId)
+    if (index >= 0) list.splice(index, 1)
+  }
+  const routes: [RegExp, Handler][] = [
+    [/^GET \/api\/threads$/, (body, url) => {
+      const ids = url.searchParams.get('ids')
+      return ok(ids ? approvalRuleThreads.filter(row => ids.split(',').includes(row.id)) : approvalRuleThreads)
+    }],
+    [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Orca Smoke', path: approvalPath })],
+    [/^GET \/api\/handoff\/tool-approvals$/, (body, url) => ok(url.host === 'other.test' ? pendingB : pendingA)],
+    [/^POST \/api\/handoff\/tool-approvals$/, (body, url) => {
+      settle(url.host === 'other.test' ? pendingB : pendingA, body)
+      return ok({ ok: true })
+    }]
+  ]
+  // Only service A has the project's rule. B is a different Alma with the same `w1` id.
+  const entry = await mount(routes, {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socketA = FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/handoff/tool-approvals').at(-1)!
+  showApproval(socketA, pendingA, bashApproval('tool-approval-20-a', 't1', approvalLs()))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+
+  // Switch the configured address. The same project id on B must show no inherited rule.
+  entry.host.respond('settings.get', { settings: { baseUrl: serviceB } })
+  await entry.worker.request('alma.catalog')
+  await sleep(10)
+  const stateB = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(stateB.service, serviceB)
+  assert.equal(stateB.enabled, false)
+  assert.deepEqual(stateB.rules, [])
+  // A write still naming the old service is refused, so a late panel cannot seed or enable B's rules.
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true, service: approvalService })
+      .catch((error: Error) => error.message),
+    'Alma 服务地址已更改，请重新打开项目后再修改规则'
+  )
+  // The old service's callback is not sent anywhere after the switch, and B has no rule to match.
+  const answered = approvalPosts(entry).length
+  socketA.emitFrame({ type: 'show', request: bashApproval('tool-approval-20-b', 't1', approvalLs()) })
+  const socketB = FakeSocket.instances.filter(item => item.url === 'ws://other.test/ws/handoff/tool-approvals').at(-1)!
+  showApproval(socketB, pendingB, bashApproval('tool-approval-20-c', 't1', approvalLs()))
+  await sleep(20)
+  assert.equal(approvalPosts(entry).length, answered)
+  // The switched socket is the new service's, not the closed original one.
+  assert.notEqual(socketA, socketB)
+})
+
+test('the old service is not answered once the address setting changes, even before a refresh', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, { storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls'] } }) })
+  const socketA = approvalSocket()
+  // The setting moves to another Alma, but no catalog refresh has torn the old socket down yet.
+  entry.host.respond('settings.get', { settings: { baseUrl: 'http://other.test' } })
+  showApproval(socketA, pending, bashApproval('tool-approval-21-a', 't1', approvalLs()))
+  await sleep(20)
+  assert.deepEqual(approvalPosts(entry), [])
+  // The panel is told the rule could not be applied, so the request stays with the person.
+  const auto = posts(entry, 'alma.approval.auto').map(line => JSON.parse(line))
+  assert.equal(auto.length, 1)
+  assert.equal(auto[0].ok, false)
 })
 
 test('alma.questions maps pending user questions, skipping ones that cannot be answered', async () => {

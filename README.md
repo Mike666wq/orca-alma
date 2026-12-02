@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.31.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.32.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -271,6 +271,77 @@ fires for each new request.
 
 The card is a decision surface, not a policy editor: Alma still decides *whether* to ask, and
 its settings and grants remain the source of truth.
+
+#### Project approval rules
+
+The project dialog's **批准规则** tab adds the plugin's own allowlist for two fixed, read-only
+commands whose operand is the project's verified absolute path:
+
+- `/bin/ls -la '<project path>'`
+- `/bin/pwd && /bin/ls -la '<project path>'`
+
+The path comes from Alma's own workspace row, must be canonical and absolute, and is quoted as a
+single POSIX shell word (a `'` becomes `'\''`). The panel shows the full command and a **复制**
+button, so the same command can be sent to a project thread as-is. Nothing that depends on the
+working directory, no arbitrary prefix or suffix, no glob, no script, no write and no network
+command is offered. Git in particular is never offered: it may execute repo-configured hooks or
+external helpers.
+
+Rules are scoped to the **normalized Alma service address, the project and the directory**. They
+are stored in the plugin's own `storage` under `alma.approval.rules.v3` as
+`services[scheme://host[:port][/prefix]].projects[workspaceId]`, with each rule recording the
+absolute `path` it was created for. The same `workspaceId` on another Alma instance never inherits
+them, and stores written before path binding existed (`v2`, context-free `pwd`; `v1`, workspace id
+only) are ignored rather than migrated or enabled. If Alma reports a different path for the project
+(moved or changed directory), the old rule is shown as **路径已变化**, matches nothing, and must be
+re-added; re-adding the operation refreshes the rule to the current path. Rules are not Alma grants,
+and the feature never writes `allow_always`, changes Alma settings or extends Alma's permissions.
+
+When a request arrives on `/ws/handoff/tool-approvals` (or is found by the reconnect snapshot),
+the frame is treated only as a hint. The worker may answer it only when **all** of these hold:
+
+- the request is re-read from Alma's own pending list (`GET /api/handoff/tool-approvals`); a
+  forged, stale or already-settled frame has no effect;
+- its source is `bash`, its type is exactly `warning`, Alma records an explicit
+  `riskLevel` of `medium`, and `metadata.mightModifyFiles` is exactly `false`. These are the
+  values Alma's analysis branch produces for the absolute-path reads above when no tool model is
+  configured; a missing value, `safe`/`low`, `high`/`danger` or a write-classified request is not
+  covered;
+- its `metadata.source` is absent (local interactive) or exactly `thread-send`, the origin Alma's
+  own `alma thread send` / `alma thread spawn` gives work started in another project thread.
+  Any other present value — channel, cron, heartbeat, dispatch, routed, steering, … — is
+  self-declared and is not trusted here;
+- it carries a valid `requestId`, `threadId` and `metadata.command`;
+- Alma's `/api/threads?ids=` proves that thread's `workspaceId`, that project has rules enabled on
+  the current service, and the project's current path still equals the path stored on the rule.
+  The worker then renders the catalog command for that path and requires **exact string equality**
+  with the request's command (no prefix, suffix, whitespace normalization, regex or shell parsing);
+- a fresh read of the policy and of Alma's workspace path immediately before answering still finds
+  the same rule enabled on the same service and the same directory — a revoke, disable, clear, path
+  change or Alma address switch that landed after matching wins and leaves the request to the
+  person.
+
+A match posts exactly one `{action: 'allow_once'}` and removes the card; the worker announces
+`alma.approval.auto` and `alma.approval.resolved`. Duplicate `show` frames are answered once,
+the attempt count is capped, and a settled request is never redrawn. Anything unprovable — a
+missing thread, a thread with no workspace, a command outside the catalog, an ACP/script/channel
+request, a missing/`safe`/`high` risk, a missing non-write flag, a non-`warning` type, an unknown
+origin or a changed path — falls back to Alma's original manual approval. The panel separates
+**会被自动覆盖** (enabled, current path, local/thread-send, medium non-write, exact command) from
+**仍然需要人工处理** (everything else) so the person can see which routine request will be answered
+and which will still ask.
+
+Ephemeral bookkeeping (pending lists, dedupe, attempts) is keyed by service + request. When the
+configured address changes, the worker closes the old sockets first, clears that state, posts
+empty lists, and refuses to commit a match or accept the old service's late callback against the
+new one. Rule reads and writes name the service the panel loaded; a write still naming the old
+address is refused rather than applied to the new service.
+
+The tab explains, before the switch, the exact service and project (rules apply to **all threads**
+in that project on that service), the exact operation and its command, and the directory
+requirement (only commands that do not depend on a working directory are offered). Changes
+broadcast `alma.approval.rules.changed` only for the current service; the panel ignores a state
+belonging to another service.
 
 ### Answering Alma's questions
 
@@ -546,7 +617,8 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
   and an optional description (20000 at most). It posts `POST /api/boards/:id/cards` with
   `{title, body?, column:'todo'}` (`alma.board.add`). An empty title is refused before anything
   leaves the panel, and the new card is drawn at once while the boards reload for fresh counts.
-  A card is only ever added to To do, so adding never starts an agent.
+  Adding itself only creates the card in To do and starts no agent from the panel; whether Alma's
+  board later dispatches that card is Alma's own scheduling.
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
@@ -622,7 +694,9 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   reports is shown under the form. The option numbers and wording are the screen's own.
 - **跟随**: a chat with an agent can be handed to Alma's personal agent. Write what the chat is
   doing and what counts as done, then press **跟随**; it posts `POST /api/herdr/follow` with
-  `{pane, task}` (`alma.herdr.follow`). While Alma is watching, the form is replaced by
+  `{pane, task}` (`alma.herdr.follow`). The request carries no `thread_id`: it asks Alma's
+  personal agent to watch that chat, and the panel reads only `followed`, so whether and where
+  Alma reports back is Alma's own behaviour. While Alma is watching, the form is replaced by
   **取消跟随**, which posts `{pane, stop:true}` and only stops the watching — the chat stays open.
   A chat the roster already marks `跟随中` opens with **取消跟随** instead of the form. An empty
   task is refused in the panel (`先写下这个会话在做什么、什么算完成`), and the text is trimmed
@@ -905,21 +979,98 @@ ALMA_SMOKE_DEPS="$PWD/.local/smoke/node_modules" ALMA_SMOKE_SHOTS="$PWD/.local/s
 
 The harness uses local Chrome on macOS by default. Use `ALMA_SMOKE_CHROME` to select a
 browser executable and `ALMA_SMOKE_BASE` to select the Alma API address. Each run creates
-an isolated project in Alma and prints its project and thread IDs. Screenshots can contain
-local project names and should stay on the development machine.
+an isolated project in Alma and prints its project and thread IDs. When the run ends — normally,
+on failure or on Ctrl-C — it archives that one workspace, so the project does not stay in the
+default project list; Alma keeps the row and its threads, and the disposable `/tmp` folder is
+left in place. Screenshots can contain local project names and should stay on the development
+machine.
 
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
+### 0.32.0 — project-level approval rules
+
+- The project dialog has a fifth tab, **批准规则**. It enables, lists, adds and revokes the
+  plugin's own rules for the current Alma project. The switch is off by default; rules are
+  persisted under the plugin's `storage` keyed by the normalized Alma service address, Alma's
+  `workspaceId` **and** the project's verified absolute directory, so a new thread, a subagent
+  thread or a `thread-send` turn in the same project on the same service reuses them, another
+  project never does, and the same project id on another Alma instance never inherits them. A
+  legacy `v1` (workspace id only) or `v2` (no path) store is ignored and never auto-enables.
+- The catalog contains two fixed, read-only commands whose operand is the project's absolute
+  path: `/bin/ls -la '<path>'` and `/bin/pwd && /bin/ls -la '<path>'`. The path comes from
+  Alma's workspace row, must be canonical and absolute, and is POSIX single-quote escaped. The
+  panel displays and copies the exact command for use in a thread. Nothing that depends on the
+  working directory, no arbitrary prefix/suffix, glob, script, write or network command is
+  offered; git is never offered because it may execute repo-configured hooks or helpers. The
+  worker matches the request's `metadata.command` by exact string equality — no prefix, regex,
+  normalization or shell parsing — after proving the project from the request thread's
+  `workspaceId` with `/api/threads?ids=` and re-reading the request from Alma's own pending list.
+- The request must be positively verified before it can be answered: `source: bash`, `type:
+  warning`, an explicit `riskLevel: medium`, `mightModifyFiles: false`, and a local origin
+  (absent, or `thread-send` from `alma thread send` / `spawn`). These are the values Alma's real
+  analysis branch returns for the absolute-path reads when no tool model is configured. A missing
+  value, `safe`/`low`, `high`/`danger`, a write-classified request, an unknown/external origin, a
+  forged/stale frame or a non-`warning` type stays manual.
+- Rules bind the directory Alma reported when they were created. If Alma later reports a different
+  path for the project, the rule is shown as **路径已变化**, matches nothing, and must be re-added;
+  re-adding the operation refreshes the stored path. The panel separates **会被自动覆盖** from
+  **仍然需要人工处理** so the person can see which routine request will be answered and which will
+  still ask.
+- A match answers exactly one `allow_once`; the feature never posts `allow_always`, never writes
+  an Alma grant, never changes Alma settings and never extends Alma's permissions. The policy and
+  Alma's workspace path are re-read immediately before answering, so a revoke, disable, clear, path
+  change or Alma address switch that races the request wins and leaves it to the person.
+- Pending lists, dedupe sets and retry counts are keyed by service + request. Switching the Alma
+  address closes the old sockets, clears that state, posts empty approval/question lists, and
+  refuses to send the original service's callback to the new one. Rule writes carry the service
+  they were loaded from; a write naming the old address is refused.
+- The tab explains the service, project and verified directory before enabling, and separates
+  **会被自动覆盖** from **仍然需要人工处理**. Active rules show the full command with a **复制**
+  button, the bound directory, and a **路径已变化** warning with **更新路径** when Alma reports a
+  different directory. The catalog shows the same copyable commands. Writes broadcast
+  `alma.approval.rules.changed` for the current service only; the panel ignores a state belonging to
+  another service. An auto-approval posts `alma.approval.auto` so the card leaves and the exact
+  command is named in the feedback line.
+- Verified 2026-12-02 from this tree: 119 plugin tests passed, seventeen of them about project
+  approval rules. They cover default-off CRUD and catalog/path validation; a project without an
+  absolute path; two in-project dev threads and `thread-send`; a panel save → a real-format
+  approval frame → one `allow_once` receipt flow, with the pending request and the receipt
+  simulated by the mock host and fake `fetch`/WebSocket; cross-project isolation, prefix/suffix,
+  unquoted and other-directory commands, and no-workspace fallbacks; a project whose switch is
+  off; disable/remove/clear revocation; reconnect snapshot and duplicate frames; missing
+  thread/command/risk/non-write flag, `safe`/`low`, `danger`/high, non-bash and unknown/external
+  origins; a tampered store with non-canonical paths; a legacy `v1`/`v2` store ignored; a moved
+  project path invalidating its rules until re-added; a path containing `'`, `$`, backticks, `;`,
+  `&` and spaces quoted as one operand (a trailing space preserved, a control character refused);
+  and two Alma services with the same project id sharing neither rules nor callbacks.
+  TypeScript reported zero errors. `orca plugin validate` and `orca plugin check` were valid with
+  no errors or warnings, reporting 0.32.0. All twenty-five startup checks passed, including the
+  rules panel: the service+project+path scope note, the two fixed absolute-path commands with
+  copy buttons, covered/manual separation, add/enable/revoke carrying the service, a
+  foreign-service broadcast ignored, and auto-approval feedback naming the command. Nine isolated
+  mock checks exercised the smoke's archive cleanup: only this run's own
+  `orca-smoke-<date>-<run>` name and matching `/tmp` folder may be archived, anything else is
+  refused, an already-archived row and the read-back are handled, and one run archives once even
+  when `finally` and a signal both ask. The contract was also observed against the installed Alma
+  (0.4.1333). A development thread requested an absolute directory listing (shown here with the
+  example path `/bin/ls -la '/example/project'`). Alma reported `source: bash`, `type: warning`,
+  `riskLevel: medium`, `mightModifyFiles: false`, `metadata.source: thread-send`, `isSubagent: false`
+  and `basis: unchecked`. The payload omitted the working directory. The probe ended with a denial.
+  Automated allow receipts were verified using simulated pending requests. The separate live
+  browser smoke passed all 26 checks, and the test workspace was confirmed archived and absent
+  from the default workspace list.
+
 ### 0.31.0 — following a chat with Alma's personal agent
 
 - A chat with an agent now offers **跟随**: write what it is doing and what counts as done, then
   press **跟随**. It posts `POST /api/herdr/follow` with `{pane, task}` through the new
-  `alma.herdr.follow`; Alma's personal agent then watches the chat until that is done and reports
-  back in Alma. While it watches, the dialog shows **取消跟随** instead of the form; that posts
-  `{pane, stop:true}` and only stops the watching, leaving the chat open. A chat the roster
-  already marks `跟随中` opens with **取消跟随**.
+  `alma.herdr.follow`. The request carries only the pane and the task, no `thread_id`, so it asks
+  Alma's personal agent to watch that chat; the worker reads only `followed` and does not promise
+  that Alma reports back, or where. While it watches, the dialog shows **取消跟随** instead of the
+  form; that posts `{pane, stop:true}` and only stops the watching, leaving the chat open. A chat
+  the roster already marks `跟随中` opens with **取消跟随**.
 - An empty task is refused in the panel (`先写下这个会话在做什么、什么算完成`), and the text is
   trimmed (20000 characters at most). The worker reads a 502 as
   `Herdr 离线，无法跟随这个会话`, shows Alma's own refusal when it sends one, and reads an answer
@@ -999,8 +1150,8 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 - An expanded board now ends with **＋ 加卡片**. A title and an optional description are posted as
   `POST /api/boards/:id/cards` with `{title, body?, column:'todo'}` through the new
   `alma.board.add` request; an empty title is refused in the panel, the new card is drawn in To do
-  at once, and the boards reload for fresh counts. Adding never starts an agent, because the card
-  always lands in To do.
+  at once, and the boards reload for fresh counts. Adding itself starts no agent because the card
+  lands in To do; Alma's board may still dispatch a To do card on its own later.
 - The worker trims the title (200 characters at most) and the description (20000 at most), drops
   an empty description rather than sending it, and maps Alma's answer back into the card the panel
   draws. A deleted board reads `看板不存在或已被删除`, an unreadable answer reads

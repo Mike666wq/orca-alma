@@ -474,6 +474,65 @@ export type AlmaApprovalDecision = {
   reason?: string
 }
 
+// A project-level rule this plugin keeps itself. Alma's own `allow_always` grant is scoped to one
+// thread and one exact command/tool, so it cannot express "this project's threads". The plugin's rule
+// set is a closed catalog of fixed, read-only commands whose operand is the project's verified
+// absolute path: no prefix, regex or free-form shell text is ever matched, and a match answers
+// `allow_once` for that one request (never `allow_always`, so Alma's grants and settings are
+// untouched). `service` is the normalized Alma address the rule was created against and
+// `workspaceId` is Alma's own project id for the thread; together they select the rule set. The
+// path is never inferred from the thread or from the approval payload: it comes from Alma's
+// workspace row, is embedded in the command as a safely quoted operand, and is re-read before every
+// answer, so moving or changing the project directory invalidates the old rule.
+export type AlmaApprovalOperation = {
+  id: string
+  label: string
+  // The full command with the project's current verified absolute path already quoted for the shell.
+  command: string
+  description: string
+  // True when the operation's meaning depends on the working directory. All current operations carry
+  // an absolute path operand, so this is false; it stays so an operation that needs a cwd can be
+  // shown as unavailable instead of silently offered.
+  needsCwd: boolean
+}
+
+export type AlmaApprovalRule = {
+  id: string
+  operation: string
+  label: string
+  command: string
+  // The absolute project path the rule was created for, and whether Alma still reports that path.
+  // A rule whose path no longer matches is displayed but never matched.
+  path: string
+  pathMatches: boolean
+  createdAt: number
+}
+
+export type AlmaApprovalRules = {
+  // Normalized service address (`scheme://host[:port][/prefix]`) this state belongs to.
+  service: string
+  workspaceId: string
+  workspaceName: string
+  // Alma's current verified absolute path for the project; every operation command embeds it.
+  workspacePath: string
+  enabled: boolean
+  rules: AlmaApprovalRule[]
+  operations: AlmaApprovalOperation[]
+  updatedAt: number | null
+}
+
+// Posted when a pending request matched a rule: `ok` says whether Alma accepted the one-time allow.
+export type AlmaApprovalAuto = {
+  service: string
+  requestId: string
+  workspaceId: string
+  ruleId: string
+  operation: string
+  command: string
+  ok: boolean
+  error?: string
+}
+
 // One `AskUserQuestion` request: Alma holds the turn until the user picks options and/or types a
 // custom answer. `answers` in a response line up with `questions` by index.
 export type AlmaQuestionOption = { label: string; description?: string }
@@ -624,6 +683,15 @@ export type AlmaRequests = {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }
     output: { ok: boolean }
   }
+  // The plugin's own project-level approval rules. Every write proves the workspace with Alma first.
+  // `rule.add` takes one id from the fixed catalog; no command text crosses the bridge. Every call may
+  // carry the normalized `service` the panel loaded the state from; a write naming a service that is
+  // no longer configured is refused rather than applied to the new one.
+  'alma.approval.rules': { input: { workspaceId: string; service?: string }; output: AlmaApprovalRules }
+  'alma.approval.rule.add': { input: { workspaceId: string; operation: string; service?: string }; output: AlmaApprovalRules }
+  'alma.approval.rule.remove': { input: { workspaceId: string; ruleId: string; service?: string }; output: AlmaApprovalRules }
+  'alma.approval.rules.enable': { input: { workspaceId: string; enabled: boolean; service?: string }; output: AlmaApprovalRules }
+  'alma.approval.rules.clear': { input: { workspaceId: string; service?: string }; output: AlmaApprovalRules }
   'alma.questions': { input: Record<string, never>; output: AlmaQuestionRequest[] }
   'alma.question.respond': {
     input: { requestId: string; action: AlmaQuestionAction; answers?: AlmaQuestionAnswer[] }
@@ -641,6 +709,8 @@ export type AlmaEvents = {
   'alma.approval.show': AlmaApproval
   'alma.approval.resolved': AlmaApprovalDecision
   'alma.approval.list': AlmaApproval[]
+  'alma.approval.auto': AlmaApprovalAuto
+  'alma.approval.rules.changed': AlmaApprovalRules
   'alma.question.show': AlmaQuestionRequest
   'alma.question.resolved': AlmaQuestionDecision
   'alma.question.list': AlmaQuestionRequest[]

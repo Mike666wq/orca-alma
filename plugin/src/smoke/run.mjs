@@ -16,22 +16,26 @@
 //              ALMA_SMOKE_CHROME Chrome executable (default /Applications/Google Chrome.app/Contents/MacOS/Google Chrome)
 //              ALMA_SMOKE_BASE   Alma API (default http://127.0.0.1:23001)
 //              ALMA_SMOKE_SHOTS  screenshots (default /tmp/alma-orca-ui-shots)
-// The run leaves the project it created (name and folder printed at the end); remove it in Alma when done.
+// Whatever happens, the run archives the one project it created in `finally` — the row stays in Alma
+// (archivedAt only, reversible) and its /tmp folder is left alone. The archive is refused unless this
+// run's id, `orca-smoke-<date>-<run>` name and matching `/tmp/alma-smoke-<date>-<run>` folder all
+// match the row Alma returns, so a failed run can never archive a real project. The `<run>` suffix is
+// random, so two runs started in the same second still own different rows. See `./workspace.mjs`.
 // Not a dependency of the plugin; nothing in src/smoke is loaded by the panel or the worker.
 import { createRequire } from 'node:module'
 import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startSmokeServer } from './server.mjs'
+import { archiveRunWorkspace, singleFlight, smokeWorkspaceIdentity } from './workspace.mjs'
 
 const deps = process.env.ALMA_SMOKE_DEPS || '/tmp/alma-orca-ui-deps/node_modules'
 const chrome = process.env.ALMA_SMOKE_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 const baseUrl = process.env.ALMA_SMOKE_BASE || 'http://127.0.0.1:23001'
 const shotsDir = process.env.ALMA_SMOKE_SHOTS || '/tmp/alma-orca-ui-shots'
 const pluginDir = fileURLToPath(new URL('../..', import.meta.url))
-const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '')
-const projectName = `orca-smoke-${stamp}`
-const projectDir = `/tmp/alma-smoke-${stamp}`
+// A readable date plus a random per-run suffix: unique even when two runs start in the same second.
+const { tag, name: projectName, dir: projectDir } = smokeWorkspaceIdentity()
 const noTools = 'Do not use any tools, and do not read or write any files.'
 const prompts = {
   first: `Reply with exactly the text ORCA-SMOKE-OK-1 and nothing else. ${noTools}`,
@@ -55,8 +59,11 @@ const { chromium } = require(join(deps, 'playwright'))
 
 const report = {
   projectName, projectDir, projectId: null, threads: {}, requestedModel: null, sends: [], fallbacks: [],
-  replies: {}, toolParts: 0, steps: [], pageErrors: [], consoleErrors: [], httpErrors: [], refusals: 0, nonJsonPosts: 0
+  replies: {}, toolParts: 0, steps: [], pageErrors: [], consoleErrors: [], httpErrors: [], refusals: 0, nonJsonPosts: 0,
+  cleanup: null
 }
+// Whether this run got as far as asking the panel to create its project; only then can a row exist.
+let createAttempted = false
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
 const step = async (name, fn, { soft = false } = {}) => {
   const started = Date.now()
@@ -140,6 +147,55 @@ const sendRecord = async (entry, expectedThread) => {
   return record
 }
 
+// Archive the one workspace this run created, whatever happened above. Only this run's own row can
+// qualify: the id is recorded the moment Alma creates it, and both this run's unique name and its
+// /tmp folder are checked against the row Alma returns before the PUT. Nothing is deleted.
+const archiveThisRun = async () => {
+  const started = Date.now()
+  try {
+    if (!report.projectId && !createAttempted) {
+      report.cleanup = { ok: true, archived: false, reason: 'no workspace was created' }
+      console.log('cleanup: no workspace was created')
+      return
+    }
+    // Without an id (the create step threw before recording one) the row is found by this run's own
+    // unique name and folder — a read, never a write, and only for the row that matches both.
+    const record = await archiveRunWorkspace({ baseUrl, id: report.projectId, name: projectName, dir: projectDir })
+    if (!record) {
+      report.cleanup = { ok: true, archived: false, reason: 'no workspace was created' }
+      console.log('cleanup: no workspace was created')
+      return
+    }
+    report.projectId = record.workspaceId
+    report.cleanup = { ok: true, archived: true, ms: Date.now() - started, ...record }
+    console.log(`cleanup: archived ${projectName} (${report.projectId})${record.alreadyArchived ? ' — already archived' : ''}${record.verified ? ' — read back' : ''}`)
+  } catch (error) {
+    report.cleanup = { ok: false, archived: false, ms: Date.now() - started, error: error.message }
+    console.log(`FAIL  cleanup — ${error.message}`)
+  }
+}
+
+// Single-flight: `finally` and a signal can both ask for cleanup, but one run owns one workspace and
+// must archive it exactly once. Both await the same promise, so a second request never starts a
+// second PUT (and a signal arriving mid-cleanup cannot race it).
+const cleanupWorkspace = singleFlight(archiveThisRun)
+
+// A run stopped by hand is still a run that created a project, so Ctrl-C archives it before exiting
+// rather than leaving a row behind. `cleanupWorkspace` is single-flight, so the handler and the
+// `finally` path share one archive call however they interleave.
+let stopping = false
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.once(signal, () => {
+    if (stopping) return
+    stopping = true
+    void cleanupWorkspace().then(async () => {
+      await browser.close().catch(() => {})
+      await smoke.close().catch(() => {})
+      process.exit(code)
+    })
+  })
+}
+
 try {
   await step('panel comes online through the real worker', async () => {
     await page.goto(origin)
@@ -155,14 +211,17 @@ try {
     await page.fill('#edit-name', projectName)
     await page.fill('#edit-path', projectDir)
     const id = await mark()
+    createAttempted = true
     await page.click('#apply-edit')
     await waitText('#project-name', projectName)
     await page.waitForSelector('#edit-dialog', { state: 'hidden' })
     const created = (await since('alma.project.create', id))[0]
     assert(created?.ok, `alma.project.create failed: ${created?.error}`)
+    // Record the id the moment Alma created it: the `finally` cleanup may only archive this row.
+    report.projectId = typeof created.result?.id === 'string' ? created.result.id : null
+    assert(report.projectId, `alma.project.create returned no id: ${JSON.stringify(created.result)}`)
     assert(created.result.name === projectName && created.result.path === projectDir, `created ${JSON.stringify(created.result)}`)
     assert(sameKeys(created.input, ['name', 'path']), `alma.project.create input keys ${Object.keys(created.input)}`)
-    report.projectId = created.result.id
     assert((await stat(projectDir)).isDirectory(), 'folder not created')
     return { id: report.projectId, path: projectDir }
   })
@@ -485,7 +544,7 @@ try {
   })
 
   await step('prompt library creates, inserts, edits and deletes a prompt through Alma', async () => {
-    const name = `orca-smoke-${stamp}`
+    const name = `orca-smoke-${tag}`
     const editedName = `${name}-edited`
     const content = 'ORCA-PROMPT-OK\n第二行'
     const listAlma = async () => (await (await fetch(`${baseUrl}/api/prompts`)).json())
@@ -1001,10 +1060,19 @@ try {
   report.aborted = error.message
   await shot('99-aborted').catch(() => {})
 } finally {
-  await browser.close().catch(() => {})
-  await smoke.close().catch(() => {})
+  // On a signal the handler owns the cleanup and the exit; this path must not race it.
+  if (!stopping) {
+    await cleanupWorkspace()
+    await browser.close().catch(() => {})
+    await smoke.close().catch(() => {})
+  }
 }
 
-console.log('\n' + JSON.stringify(report, null, 2))
-console.log(`\nDisposable project: ${report.projectName} (${report.projectDir}) id=${report.projectId}; threads ${JSON.stringify(report.threads)}`)
-process.exit(report.steps.some(item => !item.ok) || report.aborted ? 1 : 0)
+if (!stopping) {
+  console.log('\n' + JSON.stringify(report, null, 2))
+  console.log(`\nDisposable project: ${report.projectName} (${report.projectDir}) id=${report.projectId}; threads ${JSON.stringify(report.threads)}`)
+  console.log(report.cleanup?.archived
+    ? `Archived in Alma: ${report.cleanup.workspaceId} at ${report.cleanup.archivedAt} (reversible; folder kept)`
+    : `Not archived: ${report.cleanup?.reason || report.cleanup?.error || 'unknown'}`)
+  process.exit(report.steps.some(item => !item.ok) || report.aborted || report.cleanup?.ok === false ? 1 : 0)
+}

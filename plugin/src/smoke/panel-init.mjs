@@ -49,10 +49,34 @@ const shim = mode => `(() => {
   window.__smoke = {
     calls, storage,
     pushCatalog: (threads = [], workspaces = []) => { for (const fn of listeners.get('alma.catalog.changed') || []) fn({ threads, workspaces }) },
+    pushEvent: (name, payload) => { for (const fn of listeners.get(name) || []) fn(payload) },
     hadSettings: () => calls.some(([kind]) => kind === 'settings'),
     askedForDocument: () => calls.some(([kind]) => kind === 'document'),
     requests: () => calls.filter(([kind]) => kind === 'request').map(([, name, input]) => [name, input])
   }
+  ${mode === 'project' ? `
+  // The project's approval rules as the worker stores them: one service, one project, one verified
+  // absolute path. The two commands are the fixed catalog rendered for that path.
+  const approvalRules = { enabled: false, rules: [] }
+  const approvalService = 'http://127.0.0.1:23001'
+  const approvalPath = '/tmp/smoke-project'
+  const approvalCommand = \`/bin/ls -la '\${approvalPath}'\`
+  const approvalPwdCommand = \`/bin/pwd && /bin/ls -la '\${approvalPath}'\`
+  const rulesState = () => ({
+    service: approvalService, workspaceId: 'w1', workspaceName: 'Smoke project', workspacePath: approvalPath,
+    enabled: approvalRules.enabled,
+    rules: approvalRules.rules.map(rule => ({
+      id: rule.id, operation: rule.operation, label: rule.operation === 'project-pwd-ls' ? '确认目录并列出项目根目录' : '列出项目根目录',
+      command: rule.operation === 'project-pwd-ls' ? approvalPwdCommand : approvalCommand,
+      path: approvalPath, pathMatches: true, createdAt: 1
+    })),
+    operations: [
+      { id: 'project-ls', label: '列出项目根目录', command: approvalCommand, description: '固定的 /bin/ls -la，操作数是项目绝对路径。', needsCwd: false },
+      { id: 'project-pwd-ls', label: '确认目录并列出项目根目录', command: approvalPwdCommand, description: '先 /bin/pwd，再固定的 /bin/ls -la；两段都只读。', needsCwd: false }
+    ],
+    updatedAt: 1
+  })
+  ` : ''}
   window.orca = {
     api: { major: 1, minor: 6 }, locale: 'zh-CN', on: () => ({ dispose() {} }),
     plugin: {
@@ -112,6 +136,27 @@ const shim = mode => `(() => {
         ${mode === 'project' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.approval.rules') return rulesState()
+        if (name === 'alma.approval.rule.add') {
+          if (!['project-ls', 'project-pwd-ls'].includes(input?.operation) || !input?.service) throw new Error('smoke: unexpected rule add')
+          if (!approvalRules.rules.some(rule => rule.operation === input.operation)) approvalRules.rules.push({ id: 'rule-smoke-1', operation: input.operation })
+          return rulesState()
+        }
+        if (name === 'alma.approval.rule.remove') {
+          if (!input?.service) throw new Error('smoke: rule remove without a service')
+          approvalRules.rules = approvalRules.rules.filter(rule => rule.id !== input?.ruleId)
+          return rulesState()
+        }
+        if (name === 'alma.approval.rules.enable') {
+          if (typeof input?.enabled !== 'boolean' || !input?.service) throw new Error('smoke: unexpected rules enable')
+          approvalRules.enabled = input.enabled
+          return rulesState()
+        }
+        if (name === 'alma.approval.rules.clear') {
+          approvalRules.enabled = false
+          approvalRules.rules = []
+          return rulesState()
+        }
         if (name === 'alma.project.info') return {
           id: input?.workspaceId, name: 'Smoke project', path: '/tmp/smoke-project',
           card: { brief: '一个烟雾测试项目', focus: '验证项目卡片', resume: [{ uri: 'alma://skill/dev', label: 'dev', note: '先读文档' }], updatedAt: 1700000000000 },
@@ -1134,6 +1179,135 @@ async function checkProject() {
     await page.close()
   }
 }
+
+// The approval rules tab: the service+project+path scope is stated, only the two fixed absolute-path
+// reads are offered with copyable commands, add/enable/revoke carry the service, a broadcast from
+// another service is ignored, the panel separates covered from manual cases, and the auto-approval
+// feedback names the exact command.
+async function checkRules() {
+  const label = 'approval rules'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const approvalCommand = `/bin/ls -la '/tmp/smoke-project'`
+  const approvalPwdCommand = `/bin/pwd && /bin/ls -la '/tmp/smoke-project'`
+  try {
+    await page.goto(`${origin}/chat.html?mode=project`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.click('#hide-explorer')
+    await page.click('#project-info')
+    await page.click('#tab-rules')
+    const loaded = await page.waitForFunction(() => {
+      const scope = document.querySelector('#rules-scope')?.textContent || ''
+      return document.querySelector('#project-dialog')?.open && scope.includes('127.0.0.1:23001') && scope.includes('w1') && scope.includes('/tmp/smoke-project')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) {
+      fail('the scope note did not name the service, project and verified path')
+      return
+    }
+    if (await page.isChecked('#rules-enabled')) {
+      fail('rules were enabled without the person turning them on')
+      return
+    }
+    // The catalog holds exactly the two fixed absolute-path reads; git and arbitrary commands are
+    // never offered, and the full command is visible and copyable for use in a thread.
+    const catalog = await page.textContent('#rules-catalog')
+    if (!catalog.includes(approvalCommand) || !catalog.includes(approvalPwdCommand) || catalog.includes('git')) {
+      fail(`unexpected catalog ${JSON.stringify(catalog)}`)
+      return
+    }
+    if (await page.locator('.rules-add').count() !== 2 || await page.locator('.rules-copy').count() !== 2) {
+      fail('the catalog did not show two operations with copyable commands')
+      return
+    }
+    const beforeCoverage = await page.textContent('#rules-coverage')
+    if (!beforeCoverage.includes('当前没有自动覆盖') || !beforeCoverage.includes('仍然需要人工处理')) {
+      fail(`the panel did not separate covered from manual cases ${JSON.stringify(beforeCoverage)}`)
+      return
+    }
+    await page.click('.rules-add')
+    const added = await page.waitForFunction(command => {
+      const rows = document.querySelector('#rules-list')?.textContent || ''
+      return rows.includes(command) && rows.includes('已添加') && (window.__smoke.requests() || []).some(([name, input]) =>
+        name === 'alma.approval.rule.add' && input?.workspaceId === 'w1' && input?.operation === 'project-ls' &&
+        input?.service === 'http://127.0.0.1:23001')
+    }, approvalCommand, { timeout: 5000 }).then(() => true, () => false)
+    if (!added) {
+      fail('adding the fixed project command did not post the service-scoped rule')
+      return
+    }
+    await page.check('#rules-enabled')
+    const enabled = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.approval.rules.enable' && input?.enabled === true && input?.service === 'http://127.0.0.1:23001')
+    , null, { timeout: 5000 }).then(() => true, () => false)
+    if (!enabled) {
+      fail('enabling did not post the service-scoped enable')
+      return
+    }
+    const covered = await page.waitForFunction(() => {
+      const rows = document.querySelector('#rules-list')?.textContent || ''
+      return rows.includes('自动覆盖')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!covered) {
+      fail('the enabled rule was not marked as automatically covered')
+      return
+    }
+    const afterCoverage = await page.textContent('#rules-coverage')
+    if (!afterCoverage.includes('会被自动覆盖') || !afterCoverage.includes('thread-send') || !afterCoverage.includes('mightModifyFiles')) {
+      fail(`the coverage note did not state the exact covered case ${JSON.stringify(afterCoverage)}`)
+      return
+    }
+    // A state broadcast for another Alma service must not be drawn over this project's rules.
+    await page.evaluate(() => window.__smoke.pushEvent('alma.approval.rules.changed', {
+      service: 'http://other.test', workspaceId: 'w1', workspaceName: 'Foreign copy', workspacePath: '/tmp/foreign', enabled: false,
+      rules: [], operations: [], updatedAt: 2
+    }))
+    const stillMine = await page.evaluate(command => {
+      const scope = document.querySelector('#rules-scope')?.textContent || ''
+      const rows = document.querySelector('#rules-list')?.textContent || ''
+      return scope.includes('127.0.0.1:23001') && !scope.includes('other.test') && rows.includes(command)
+    }, approvalCommand)
+    if (!stillMine) {
+      fail('a broadcast from another service replaced the rules shown')
+      return
+    }
+    // The auto-approval feedback names the exact command that was answered.
+    await page.evaluate(command => window.__smoke.pushEvent('alma.approval.auto', {
+      service: 'http://127.0.0.1:23001', requestId: 'tool-approval-smoke', workspaceId: 'w1',
+      ruleId: 'rule-smoke-1', operation: 'project-ls', command, ok: true
+    }), approvalCommand)
+    const feedback = await page.waitForFunction(command =>
+      (document.querySelector('#feedback')?.textContent || '').includes(`已按项目规则自动批准：${command}`),
+    approvalCommand, { timeout: 5000 }).then(() => true, () => false)
+    if (!feedback) {
+      fail('the auto-approval feedback did not name the exact command')
+      return
+    }
+    await page.click('.rules-remove')
+    const removed = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.approval.rule.remove' && input?.ruleId === 'rule-smoke-1' && input?.service === 'http://127.0.0.1:23001')
+    , null, { timeout: 5000 }).then(() => true, () => false)
+    if (!removed) {
+      fail('revoking did not post the service-scoped rule id')
+      return
+    }
+    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, and auto feedback names the command`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 
 // The task graph tab: progress, title, tasks and blocks with their statuses, the feedback line and
 // the empty state, all read-only. The refresh must ask for the plan again and 保存 must stay hidden.
@@ -2164,6 +2338,7 @@ try {
   await checkMessages()
   await checkAttachments()
   await checkProject()
+  await checkRules()
   await checkPlan()
   await checkSkills()
   await checkContext()

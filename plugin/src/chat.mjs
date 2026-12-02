@@ -39,7 +39,7 @@ const state = {
   attach: {},
   // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
   // being edited (kept in the frame, written only on 保存).
-  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', error: '' },
+  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', rules: null, rulesLoading: false, rulesError: '', rulesBusy: '', error: '' },
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
@@ -435,13 +435,13 @@ const currentProjectId = () => state.project || selectedThread()?.workspaceId ||
 
 function setProjectTab(tab) {
   state.projectDialog.tab = tab
-  for (const name of ['card', 'config', 'agents', 'plan']) {
+  for (const name of ['card', 'config', 'agents', 'plan', 'rules']) {
     const chosen = name === tab
     $(`tab-${name}`).setAttribute('aria-selected', String(chosen))
     $(`panel-${name}`).hidden = !chosen
   }
-  // The task graph is read-only, so it has nothing to save.
-  $('project-save').hidden = tab === 'agents' || tab === 'plan'
+  // The task graph and approval rules are their own controls; they have nothing for 保存 to write.
+  $('project-save').hidden = tab === 'agents' || tab === 'plan' || tab === 'rules'
 }
 
 function setProjectError(message = '') {
@@ -587,6 +587,7 @@ async function loadProjectDialog(id) {
   }
   if (dialogState.id === id && dialogState.tab === 'agents' && !dialogState.agents) void loadProjectAgents()
   if (dialogState.id === id && dialogState.tab === 'plan' && !dialogState.plan) void loadPlan(id)
+  if (dialogState.id === id && dialogState.tab === 'rules' && !dialogState.rules) void loadRules(id)
 }
 
 async function loadProjectAgents() {
@@ -712,6 +713,192 @@ async function loadPlan(id) {
   }
 }
 
+async function copyRuleCommand(command) {
+  try {
+    await navigator.clipboard.writeText(command)
+    showFeedback('已复制完整命令')
+  } catch {
+    showFeedback('复制失败，请手动选择命令文本', true)
+  }
+}
+
+// Approval rules: the plugin's own, service+project+directory-scoped allowlist for two fixed,
+// read-only commands whose operand is the project's verified absolute path. Every row is a rule the
+// worker can prove belongs to this project and this directory on the configured Alma address; nothing
+// here changes Alma's own permissions, and each auto-approval only answers the single request it
+// matched. The panel also says, in plain words, what is covered and what still needs a person.
+function renderRules() {
+  const dialogState = state.projectDialog
+  const rules = dialogState.rules
+  const busy = Boolean(dialogState.rulesBusy)
+  const scope = $('rules-scope')
+  if (scope) {
+    scope.replaceChildren()
+    if (rules) {
+      scope.append(
+        document.createTextNode('当前服务 '),
+        make('code', rules.service, 'rules-scope-value'),
+        document.createTextNode(' · 项目 '),
+        document.createTextNode(`${rules.workspaceName}（${rules.workspaceId}）`),
+        document.createTextNode(' · 已验证目录 '),
+        make('code', rules.workspacePath, 'rules-scope-value rules-path-value'),
+        document.createTextNode('。规则只绑定此服务与此目录；项目移动或路径变化后旧规则失效，需重新添加。')
+      )
+    }
+  }
+  const toggle = $('rules-enabled')
+  toggle.checked = Boolean(rules && rules.enabled)
+  toggle.disabled = !rules || busy
+  const error = $('rules-error')
+  error.textContent = dialogState.rulesError
+  error.hidden = !dialogState.rulesError
+  const list = $('rules-list')
+  const catalog = $('rules-catalog')
+  const coverage = $('rules-coverage')
+  if (!rules) {
+    const text = dialogState.rulesLoading ? '正在读取批准规则…' : ''
+    list.replaceChildren(...(text ? [make('div', text, 'rules-empty')] : []))
+    catalog.replaceChildren()
+    if (coverage) coverage.replaceChildren()
+    return
+  }
+  const commandLine = command => {
+    const line = make('div', '', 'rules-command-line')
+    line.append(make('code', command, 'rules-command'))
+    const copy = make('button', '复制', 'rules-copy')
+    copy.type = 'button'
+    copy.dataset.command = command
+    copy.title = '复制完整命令，可直接发给项目线程'
+    line.append(copy)
+    return line
+  }
+  const rows = rules.rules.map(rule => {
+    const row = make('div', '', 'rules-row')
+    const text = make('div', '', 'rules-row-text')
+    const head = make('div', '', 'rules-row-head')
+    head.append(make('span', rule.label, 'rules-label'))
+    const covered = rules.enabled && rule.pathMatches
+    head.append(make('span', rule.pathMatches ? (rules.enabled ? '自动覆盖' : '已添加') : '路径已变化', `rules-status ${covered ? 'covered' : rule.pathMatches ? 'idle' : 'stale'}`))
+    text.append(head, commandLine(rule.command), make('span', `绑定目录 ${rule.path}`, 'rules-path'))
+    if (!rule.pathMatches) {
+      text.append(make('span', `Alma 当前报告 ${rules.workspacePath}；此规则不会匹配任何请求，请更新路径或撤销后重新添加。`, 'rules-warning'))
+    }
+    const actions = make('div', '', 'rules-row-actions')
+    if (!rule.pathMatches) {
+      const refresh = make('button', '更新路径', 'rules-refresh')
+      refresh.type = 'button'
+      refresh.dataset.operation = rule.operation
+      refresh.disabled = busy
+      actions.append(refresh)
+    }
+    const remove = make('button', '撤销', 'rules-remove')
+    remove.type = 'button'
+    remove.dataset.ruleId = rule.id
+    remove.disabled = busy
+    actions.append(remove)
+    row.append(text, actions)
+    return row
+  })
+  list.replaceChildren(...(rows.length ? rows : [make('div', '还没有规则。', 'rules-empty')]))
+  const used = new Map(rules.rules.map(rule => [rule.operation, rule]))
+  catalog.replaceChildren(...rules.operations.map(operation => {
+    const row = make('div', '', 'rules-row')
+    const text = make('div', '', 'rules-row-text')
+    const head = make('div', '', 'rules-row-head')
+    head.append(make('span', operation.label, 'rules-label'))
+    const existing = used.get(operation.id)
+    if (existing) head.append(make('span', existing.pathMatches ? '已添加' : '需更新路径', `rules-status ${existing.pathMatches ? 'idle' : 'stale'}`))
+    text.append(head, commandLine(operation.command))
+    if (operation.description) text.append(make('span', operation.description, 'rules-description'))
+    const actions = make('div', '', 'rules-row-actions')
+    // Every catalog operation embeds the verified absolute path. Nothing whose meaning depends on an
+    // unprovable working directory is offered.
+    const label = operation.needsCwd ? '需目录' : existing ? (existing.pathMatches ? '已添加' : '更新路径') : '添加'
+    const add = make('button', label, 'rules-add')
+    add.type = 'button'
+    add.dataset.operation = operation.id
+    add.disabled = Boolean(existing?.pathMatches) || busy || operation.needsCwd
+    actions.append(add)
+    row.append(text, actions)
+    return row
+  }))
+  if (!coverage) return
+  const active = rules.rules.filter(rule => rule.pathMatches)
+  const covered = make('div', '', 'rules-coverage-block')
+  covered.append(make('strong', rules.enabled && active.length ? '会被自动覆盖' : '当前没有自动覆盖', 'rules-coverage-title'))
+  if (!rules.enabled) {
+    covered.append(make('p', '总开关已关闭：即使命令与下面的规则完全一致，所有审批仍会留给你。', 'rules-note'))
+  } else if (!active.length) {
+    covered.append(make('p', '还没有绑定当前目录的规则：所有审批都会留给你。', 'rules-note'))
+  } else {
+    covered.append(make('p', '仅当请求来自本机交互或 thread-send（alma thread send / spawn），Alma 把它分类为 medium 且 mightModifyFiles: false，并且命令与下列全文完全一致时，插件才会代为 allow_once：', 'rules-note'))
+    const ul = make('ul', '', 'rules-coverage-list')
+    for (const rule of active) ul.append(make('li', rule.command, 'rules-command'))
+    covered.append(ul)
+  }
+  const manual = make('div', '', 'rules-coverage-block')
+  manual.append(make('strong', '仍然需要人工处理', 'rules-coverage-title'))
+  manual.append(make('p', '其他命令（ls/cat/git、任意前缀或后缀、脚本、写入、网络）、其他项目或其他 Alma 服务、外部渠道 / cron / dispatch / routed 来源、高风险或写入类请求、路径已变化的规则，以及总开关关闭时的全部请求。', 'rules-note'))
+  coverage.replaceChildren(covered, manual)
+}
+
+async function loadRules(id) {
+  const dialogState = state.projectDialog
+  if (!id) return
+  dialogState.rulesLoading = true
+  dialogState.rulesError = ''
+  renderRules()
+  try {
+    // Name the service the dialog currently shows. If Alma's address was switched while the dialog
+    // was open, the worker refuses instead of returning another service's rules for the same id.
+    const rules = await call('alma.approval.rules', {
+      workspaceId: id,
+      ...(dialogState.rules?.service ? { service: dialogState.rules.service } : {})
+    })
+    if (dialogState.id !== id) return
+    dialogState.rules = rules
+  } catch (error) {
+    if (dialogState.id !== id) return
+    dialogState.rulesError = errorText(error)
+  } finally {
+    if (dialogState.id === id) {
+      dialogState.rulesLoading = false
+      renderRules()
+    }
+  }
+}
+
+async function writeRules(request, input, feedback) {
+  const dialogState = state.projectDialog
+  const id = dialogState.id
+  if (!id || dialogState.rulesBusy) return
+  if (!dialogState.rules?.service) {
+    dialogState.rulesError = '规则尚未加载，请先刷新后再修改'
+    renderRules()
+    return
+  }
+  dialogState.rulesBusy = request
+  dialogState.rulesError = ''
+  renderRules()
+  try {
+    const rules = await call(request, { ...input, workspaceId: id, service: dialogState.rules.service })
+    if (dialogState.id !== id) return
+    dialogState.rules = rules
+    showFeedback(feedback)
+  } catch (error) {
+    if (dialogState.id === id) dialogState.rulesError = errorText(error)
+  } finally {
+    if (dialogState.id === id) {
+      dialogState.rulesBusy = ''
+      renderRules()
+    }
+  }
+}
+
+const addRule = operation => writeRules('alma.approval.rule.add', { operation }, '已添加批准规则')
+const removeRule = ruleId => writeRules('alma.approval.rule.remove', { ruleId }, '已撤销批准规则')
+const toggleRulesEnabled = enabled => writeRules('alma.approval.rules.enable', { enabled }, enabled ? '已启用批准规则' : '已关闭批准规则')
+
 function openProjectDialog(tab = 'card') {
   const id = currentProjectId()
   toggleThreadMenu(false)
@@ -728,6 +915,10 @@ function openProjectDialog(tab = 'card') {
   dialogState.plan = changed ? null : dialogState.plan
   dialogState.planLoading = false
   dialogState.planError = ''
+  dialogState.rules = changed ? null : dialogState.rules
+  dialogState.rulesLoading = false
+  dialogState.rulesError = ''
+  dialogState.rulesBusy = ''
   dialogState.saving = false
   if (changed) {
     $('project-title').textContent = projectFor(id)?.name || '项目'
@@ -739,6 +930,7 @@ function openProjectDialog(tab = 'card') {
     $('config-stamp').textContent = ''
     renderProjectAgents()
     renderPlan()
+    renderRules()
   }
   setProjectTab(tab)
   setProjectError()
@@ -748,12 +940,18 @@ function openProjectDialog(tab = 'card') {
   if (!dialogState.info || changed) void loadProjectDialog(id)
   else if (tab === 'agents' && !dialogState.agents) void loadProjectAgents()
   else if (tab === 'plan' && !dialogState.plan) void loadPlan(id)
+  else if (tab === 'rules') {
+    if (!dialogState.rules) void loadRules(id)
+    else renderRules()
+  }
   else if (tab === 'card') $('card-brief').focus()
 }
 
 async function saveProjectDialog() {
   const dialogState = state.projectDialog
   if (!dialogState.id || dialogState.saving) return
+  // Agents, task plan and approval rules are read or changed in place; there is nothing to save.
+  if (dialogState.tab !== 'card' && dialogState.tab !== 'config') return
   dialogState.saving = $('project-save').disabled = $('project-refresh').disabled = true
   setProjectError()
   try {
@@ -4486,6 +4684,33 @@ $('tab-plan').onclick = () => {
   if (!state.projectDialog.plan) void loadPlan(state.projectDialog.id)
   else renderPlan()
 }
+$('tab-rules').onclick = () => {
+  setProjectTab('rules')
+  if (!state.projectDialog.rules) void loadRules(state.projectDialog.id)
+  else renderRules()
+}
+$('rules-enabled').onchange = event => void toggleRulesEnabled(event.target.checked)
+const copyRule = event => {
+  const copy = event.target.closest('.rules-copy')
+  if (!copy) return false
+  void copyRuleCommand(copy.dataset.command || '')
+  return true
+}
+$('rules-list').onclick = event => {
+  if (copyRule(event)) return
+  const refresh = event.target.closest('.rules-refresh')
+  if (refresh && !refresh.disabled) {
+    void addRule(refresh.dataset.operation)
+    return
+  }
+  const remove = event.target.closest('.rules-remove')
+  if (remove && !remove.disabled) void removeRule(remove.dataset.ruleId)
+}
+$('rules-catalog').onclick = event => {
+  if (copyRule(event)) return
+  const add = event.target.closest('.rules-add')
+  if (add && !add.disabled) void addRule(add.dataset.operation)
+}
 $('resume-add').onclick = addResume
 $('resume-uri').onkeydown = event => {
   if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addResume() }
@@ -4500,7 +4725,11 @@ $('project-refresh').onclick = () => {
   state.projectDialog.agentsError = ''
   state.projectDialog.plan = null
   state.projectDialog.planError = ''
+  state.projectDialog.rules = null
+  state.projectDialog.rulesError = ''
+  state.projectDialog.rulesBusy = ''
   if (state.projectDialog.tab === 'plan') renderPlan()
+  if (state.projectDialog.tab === 'rules') renderRules()
   void loadProjectDialog(id)
 }
 $('project-form').onsubmit = event => { event.preventDefault(); void saveProjectDialog() }
@@ -4595,6 +4824,26 @@ host.plugin.on('alma.approval.resolved', decision => {
   if (state.approvals.delete(decision.requestId)) renderApprovals()
 })
 host.plugin.on('alma.approval.list', list => applyApprovalList(list))
+// Rules can also change from another frame of the same panel; the worker broadcasts the new state.
+// A broadcast belongs to one service, so a state for a different service than the dialog is showing
+// is ignored rather than drawn over the current project's rules.
+host.plugin.on('alma.approval.rules.changed', rules => {
+  const dialogState = state.projectDialog
+  if (!rules?.workspaceId || dialogState.id !== rules.workspaceId) return
+  if (dialogState.rules?.service && dialogState.rules.service !== rules.service) return
+  dialogState.rules = rules
+  dialogState.rulesError = ''
+  renderRules()
+})
+// A request answered by a project rule leaves the pending list; say which rule acted and why not.
+host.plugin.on('alma.approval.auto', result => {
+  if (!result?.requestId) return
+  if (state.approvals.delete(result.requestId)) renderApprovals()
+  showFeedback(
+    result.ok ? `已按项目规则自动批准：${result.command}` : `项目规则未能自动批准：${result.error || '未知原因'}`,
+    !result.ok
+  )
+})
 // Questions work the same way: `alma.question.list` is the socket's snapshot, so a frame opened after
 // the request was raised still draws it.
 host.plugin.on('alma.question.show', request => {
