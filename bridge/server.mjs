@@ -44,6 +44,34 @@ function pushFlag(argv, flag, val) {
   else argv.push(flag, String(val));
 }
 
+/** One Alma CLI run, formatted the way a failed tool call reports it. */
+function failureText(argv, res, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  let text = res.out.trim();
+  if (res.timedOut) text += `\n\n[timed out after ${timeoutMs} ms]`;
+  return `alma ${argv.join(" ")} exited ${res.code}\n--- stdout ---\n${text || "(empty)"}\n--- stderr ---\n${res.err.trim() || "(empty)"}`;
+}
+
+/** The id printed by `alma thread create`, e.g. ✅ Created thread: <id> "<title>". */
+function parseCreatedThreadId(out) {
+  const m = String(out).match(/Created thread:\s*(\S+)/);
+  return m ? m[1] : "";
+}
+
+/**
+ * The workspace id printed by `alma project current`: normally
+ * "<id>  <name>  <path>"; for a temporary workspace the id appears in
+ * "(uncategorized — temporary workspace <id>)". An uncategorized thread
+ * with no workspace yields no id, matching `thread spawn`'s inheritance.
+ */
+function parseCurrentProjectId(out) {
+  const s = String(out).trim();
+  const m =
+    s.match(/^([A-Za-z0-9_-]+)\s/) ||
+    s.match(/temporary workspace ([A-Za-z0-9_-]+)/) ||
+    s.match(/^\(workspace ([A-Za-z0-9_-]+) not found\)$/);
+  return m ? m[1] : "";
+}
+
 /** Run the alma binary. argv is passed verbatim (never through a shell). */
 function runAlma(argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
@@ -97,6 +125,9 @@ function runAlma(argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     });
 
     try {
+      // The child may exit before reading stdin; without this listener that
+      // would crash the bridge with an unhandled EPIPE.
+      child.stdin.on("error", () => {});
       if (stdin !== undefined && stdin !== null) child.stdin.write(String(stdin));
       child.stdin.end();
     } catch {}
@@ -178,21 +209,104 @@ const TOOLS = [
   ),
   tool(
     "alma_thread_spawn",
-    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. This is the main way to start an Alma agent working on a task.",
+    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. With model, the thread is created first and its first turn is sent with exactly that model; if the send fails, the error carries the already-created thread id so the same thread can be retried instead of spawning a duplicate. This is the main way to start an Alma agent working on a task.",
     {
       type: "object",
       properties: {
         title: S("Short title for the new thread."),
         prompt: S("The task/prompt for the Alma thread to work on."),
         project: S("Optional project id to create the thread in."),
+        model: S("Optional provider:model for the first turn, e.g. 'magpie:mint/auto/deepseek-v4.1-flash'. Omit to keep Alma's default behavior."),
       },
       required: ["title", "prompt"],
     },
-    (a) => {
-      const argv = ["thread", "spawn"];
-      pushFlag(argv, "--project", a.project);
-      argv.push(a.title, a.prompt);
-      return { argv, timeoutMs: 120_000 };
+    async (a) => {
+      if (typeof a.title !== "string" || typeof a.prompt !== "string") {
+        return {
+          isError: true,
+          text: "Invalid arguments: title and prompt must both be strings. No thread was created and no message was sent.",
+        };
+      }
+
+      // Omitted means Alma's default. Anything explicitly provided must be a
+      // non-empty string; never let a bad value silently select the default.
+      if (a.model !== undefined && (typeof a.model !== "string" || !a.model.trim())) {
+        return {
+          isError: true,
+          text:
+            "Invalid model: expected a non-empty provider:model string. " +
+            "No thread was created and no message was sent. Omit `model` to use Alma's default behavior.",
+        };
+      }
+      const model = a.model === undefined ? "" : a.model.trim();
+
+      // The prompt goes on stdin in both paths so flag-like text ("--file",
+      // "--model") is sent as text and never parsed as a CLI option.
+      if (!model) {
+        const argv = ["thread", "spawn"];
+        pushFlag(argv, "--project", a.project);
+        argv.push("--file", "-", a.title);
+        return { argv, stdin: a.prompt, timeoutMs: 120_000 };
+      }
+
+      // Create first, then send with the model. `alma thread spawn --model` does
+      // the same two steps internally but prints the id only after the send, so a
+      // failed send would leave an unrecoverable thread. Here the id survives.
+      //
+      // `thread create` does not inherit $ALMA_THREAD_ID's workspace the way
+      // `thread spawn` does, so resolve it explicitly when project is omitted.
+      let project = a.project;
+      if (!project && process.env.ALMA_THREAD_ID) {
+        const cur = await runAlma(["project", "current"], { timeoutMs: 15_000 });
+        if (cur.code === 0) project = parseCurrentProjectId(cur.out);
+        // On any lookup failure, create without a project, as spawn does.
+      }
+
+      const createArgv = ["thread", "create"];
+      pushFlag(createArgv, "--project", project);
+      createArgv.push(a.title);
+      const created = await runAlma(createArgv, { timeoutMs: 60_000 });
+      if (created.code !== 0) {
+        return {
+          isError: true,
+          text:
+            "No message was sent. The create request may have reached Alma before the CLI failed, " +
+            "so a thread may exist; inspect recent threads before retrying.\n" +
+            failureText(createArgv, created, 60_000),
+        };
+      }
+
+      const threadId = parseCreatedThreadId(created.out);
+      if (!threadId) {
+        return {
+          isError: true,
+          text:
+            "A thread may have been created, but its id could not be read from `alma thread create`; no message was sent. " +
+            "Inspect recent threads in Alma before retrying.\n" +
+            `--- stdout ---\n${created.out.trim() || "(empty)"}\n--- stderr ---\n${created.err.trim() || "(empty)"}`,
+        };
+      }
+
+      const sendArgv = ["thread", "send", threadId, "--model", model, "--file", "-"];
+      const sent = await runAlma(sendArgv, { stdin: a.prompt, timeoutMs: 120_000 });
+      if (sent.code !== 0) {
+        const timing = sent.timedOut ? "The send did not finish within 120 s. " : "";
+        const recovery =
+          "Delivery is unknown: the request may have reached Alma even though the CLI exited nonzero. " +
+          "Do not spawn another thread for this task. Inspect this thread first with alma_thread_messages " +
+          "(or alma_thread_wait) to see whether the prompt was recorded; only if it is absent, retry the " +
+          `same thread with alma_thread_send { "thread_id": "${threadId}", "model": "${model}", "prompt": ... }. ` +
+          "The bridge will not retry automatically.";
+        return {
+          isError: true,
+          text:
+            `Thread ${threadId} was created, but its first message was not confirmed with ${model}.\n` +
+            `${timing}${recovery}\n${failureText(sendArgv, sent, 120_000)}`,
+        };
+      }
+
+      // The id stays the first line; the send line names the model Alma resolved.
+      return { text: `${threadId}\n${sent.out.trim()}` };
     }
   ),
   tool(
@@ -751,6 +865,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     spec = await def.handler(args);
   } catch (e) {
     return { isError: true, content: [{ type: "text", text: `Bad arguments: ${String(e?.message || e)}` }] };
+  }
+
+  // A handler may answer directly when it needs more than one Alma call.
+  if (spec && typeof spec.text === "string") {
+    return spec.isError
+      ? { isError: true, content: [{ type: "text", text: spec.text }] }
+      : { content: [{ type: "text", text: spec.text || "(no output)" }] };
   }
 
   if (!spec || !Array.isArray(spec.argv) || spec.argv.some((x) => typeof x !== "string")) {

@@ -60,6 +60,7 @@ const { chromium } = require(join(deps, 'playwright'))
 
 const report = {
   projectName, projectDir, projectId: null, threads: {}, requestedModel: null, sends: [], fallbacks: [],
+  board: null,
   replies: {}, toolParts: 0, steps: [], pageErrors: [], consoleErrors: [], httpErrors: [], refusals: 0, nonJsonPosts: 0,
   cleanup: null
 }
@@ -854,12 +855,106 @@ try {
       assert((await since('alma.board.cards', cardsMark)).length === 1, 'collapsing asked Alma for the cards again')
     }
     await shot('08g-boards')
-    // The step only reads: the new card buttons are never clicked, and no board write goes out.
-    const boardWrites = (await state()).requests.filter(entry => entry.id > boardsMark && /^alma\.board\.(move|run|add|send|remove|edit)$/.test(entry.name))
+    // The step only reads: the new card and board buttons are never clicked, and no board write goes out.
+    const boardWrites = (await state()).requests.filter(entry => entry.id > boardsMark && /^alma\.board\.(move|run|add|send|remove|edit|create|rename|delete)$/.test(entry.name))
     assert(boardWrites.length === 0, 'the board step sent a write')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
     return { boards: expected.length, cards: expected.length ? 'expanded' : 'empty' }
+  })
+
+  // One board created for this run's disposable project, renamed and deleted through the panel. It
+  // is empty by construction and created with parallel 0, so no card or chat is ever started. A
+  // failure removes only this run's board, and only after checking its folder and empty card list.
+  let createdBoardId = null
+  const removeOwnBoard = async () => {
+    if (!createdBoardId) return
+    const detail = await fetch(`${baseUrl}/api/boards/${encodeURIComponent(createdBoardId)}`)
+      .then(response => (response.ok ? response.json() : null)).catch(() => null)
+    const folder = String(detail?.board?.cwd ?? '').replace(/^\/private\/tmp\//, '/tmp/')
+    if (folder === projectDir && (detail?.cards || []).length === 0) {
+      await fetch(`${baseUrl}/api/boards/${encodeURIComponent(createdBoardId)}`, { method: 'DELETE' })
+      console.log(`cleanup: deleted this run's smoke board ${createdBoardId}`)
+    }
+    createdBoardId = null
+  }
+  await step('a board is created for the disposable project, renamed and deleted through the panel', async () => {
+    try {
+      assert((await text('#project-name')).trim() === projectName, `the current project is ${(await text('#project-name')).trim()}`)
+      const listed = await (await fetch(`${baseUrl}/api/boards`)).json()
+      const beforeIds = (Array.isArray(listed?.boards) ? listed.boards : []).map(board => board.id)
+      const boardName = `${projectName} 看板`
+      const renamedTo = `${projectName} 改名`
+      await page.click('#open-orchestration')
+      await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open, null, { timeout: 10000 })
+      await page.waitForSelector('.board-create-open', { state: 'visible', timeout: 10000 })
+      // The form names the project folder the board will run in; an empty name never leaves the panel.
+      const target = (await page.textContent('.board-target')) || ''
+      assert(target.includes(projectName) && target.includes(projectDir), `create target ${JSON.stringify(target)}`)
+      await page.click('.board-create-open')
+      await page.waitForSelector('.board-create-form', { state: 'visible', timeout: 5000 })
+      await page.click('.board-create-submit')
+      assert(((await page.textContent('.board-create-form .dialog-error')) || '').includes('先写下看板名称'), 'an empty board name was accepted')
+      const emptyMark = await mark()
+      assert((await since('alma.board.create', emptyMark)).length === 0, 'an empty board name reached the worker')
+      await page.fill('.board-create-name', boardName)
+      const createMark = await mark()
+      await page.click('.board-create-submit')
+      const created = await settled('alma.board.create', createMark)
+      assert(created?.ok, `alma.board.create failed: ${created?.error}`)
+      assert(created.input.name === boardName && created.input.cwd === projectDir, `create sent ${JSON.stringify(created.input)}`)
+      createdBoardId = created.result.id
+      assert(created.result.parallel === 0, `the new board runs parallel ${created.result.parallel}`)
+      const detail = await (await fetch(`${baseUrl}/api/boards/${encodeURIComponent(createdBoardId)}`)).json()
+      const detailFolder = String(detail.board?.cwd ?? '').replace(/^\/private\/tmp\//, '/tmp/')
+      assert(detailFolder === projectDir, `the new board runs in ${detail.board?.cwd}`)
+      assert((detail.cards || []).length === 0, 'the new board is not empty')
+      await page.waitForFunction(name => [...document.querySelectorAll('#boards-list .board-name')].some(node => node.textContent === name), boardName, { timeout: 10000 })
+      // Rename sends only the id and new name. Alma's save can re-run auto-start, but parallel 0
+      // means there is nothing to start, and the panel says so in the form.
+      const boardRow = page.locator('#boards-list .board-item', { hasText: boardName })
+      await boardRow.locator('.board-rename-open').click()
+      await page.waitForSelector('.board-rename-form', { state: 'visible', timeout: 5000 })
+      assert((await page.inputValue('.board-rename-name')) === boardName, 'the rename form did not prefill the name')
+      assert(((await page.textContent('.board-rename-form .project-hint')) || '').includes('并发为 0'), 'the rename form does not say this board starts nothing')
+      const renameMark = await mark()
+      await page.fill('.board-rename-name', renamedTo)
+      await page.click('.board-rename-submit')
+      const renamed = await settled('alma.board.rename', renameMark)
+      assert(renamed?.ok, `alma.board.rename failed: ${renamed?.error}`)
+      assert(renamed.input.boardId === createdBoardId && renamed.input.name === renamedTo, `rename sent ${JSON.stringify(renamed.input)}`)
+      const renamedDetail = await (await fetch(`${baseUrl}/api/boards/${encodeURIComponent(createdBoardId)}`)).json()
+      assert(renamedDetail.board?.name === renamedTo, `Alma kept the name ${renamedDetail.board?.name}`)
+      assert(renamedDetail.board?.parallel === 0, `the rename changed parallel to ${renamedDetail.board?.parallel}`)
+      await page.waitForFunction(name => [...document.querySelectorAll('#boards-list .board-name')].some(node => node.textContent === name), renamedTo, { timeout: 10000 })
+      // Delete takes two clicks: the first draws the consequences and sends nothing; the second
+      // deletes the empty board. No card or chat exists to be affected.
+      const renamedRow = page.locator('#boards-list .board-item', { hasText: renamedTo })
+      await renamedRow.locator('.board-delete-open').click()
+      const warning = (await renamedRow.locator('.board-delete-text').textContent()) || ''
+      for (const part of [renamedTo, '卡片', '附件', '运行中的聊天', '不能撤销']) assert(warning.includes(part), `the delete warning misses ${part}`)
+      const deleteMark = await mark()
+      assert((await since('alma.board.delete', deleteMark)).length === 0, 'the first click deleted the board')
+      await page.click('.board-delete-submit')
+      const deleted = await settled('alma.board.delete', deleteMark)
+      assert(deleted?.ok, `alma.board.delete failed: ${deleted?.error}`)
+      assert(deleted.input.boardId === createdBoardId, `delete sent ${JSON.stringify(deleted.input)}`)
+      const gone = await fetch(`${baseUrl}/api/boards/${encodeURIComponent(createdBoardId)}`)
+      assert(gone.status === 404, `Alma still answers ${gone.status} for the deleted board`)
+      await page.waitForFunction(name => ![...document.querySelectorAll('#boards-list .board-name')].some(node => node.textContent === name), renamedTo, { timeout: 10000 })
+      const after = await (await fetch(`${baseUrl}/api/boards`)).json()
+      const afterIds = (Array.isArray(after?.boards) ? after.boards : []).map(board => board.id)
+      assert(beforeIds.every(id => afterIds.includes(id)), 'a board that existed before this step is gone')
+      report.board = { id: createdBoardId, name: renamedTo, cwd: projectDir, deleted: true, existingBefore: beforeIds.length }
+      createdBoardId = null
+      await shot('08h-board-writes')
+      await page.click('#close-orchestration')
+      await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })
+      return report.board
+    } catch (error) {
+      await removeOwnBoard().catch(() => {})
+      throw error
+    }
   })
 
   await step('herdr workspaces, chats and one visible screen match Alma, read-only', async () => {
@@ -895,34 +990,29 @@ try {
           .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
           .replace(/\r/g, '')
           .replace(/\s+$/, '')
-        const readPane = async () => {
-          const paneRead = await (await fetch(`${baseUrl}/api/herdr/rpc`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ method: 'pane.read', params: { pane_id: panes[0].pane_id, source: 'visible' } })
-          })).json()
-          return clean(paneRead?.result?.read?.text)
-        }
-        const expectedScreen = await readPane()
         const screenMark = await mark()
         await page.locator('#herdr-workspaces .herdr-chat-view').first().click()
         const screenCall = await settled('alma.herdr.read', screenMark)
         assert(screenCall?.ok, `alma.herdr.read failed: ${screenCall?.error}`)
+        assert(screenCall.input?.paneId === panes[0].pane_id, `the screen was read from ${JSON.stringify(screenCall.input)}`)
+        // Compare the dialog with the exact payload that drew it. Reading the pane again before and
+        // after the click takes two snapshots of a screen a live agent keeps rewriting, and the
+        // worker's text is capped at 20000 characters, so the earlier separate read could be longer
+        // or newer than what the dialog shows even when both are correct.
+        const expectedScreen = clean(screenCall.result?.text)
         await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
         assert((await page.textContent('#herdr-screen-title')) === (panes[0].tab || ''), 'the screen dialog does not name the chat')
+        // The click opens the dialog before the read lands; wait until this read's text is drawn
+        // (or, for an empty read, until its explanation replaces the loading line).
+        await page.waitForFunction(expected => {
+          const node = document.querySelector('#herdr-screen-text')
+          if (!node) return false
+          return expected ? node.textContent === expected : node.textContent.includes('没有可显示的屏幕内容')
+        }, expectedScreen, { timeout: 5000 })
         const shown = (await page.textContent('#herdr-screen-text')) || ''
         assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
-        // A live agent rewrites its screen while the dialog reads it, so two API reads of the same
-        // pane can differ. Compare exactly only when the screen stayed still across the read; an
-        // active screen is reported rather than turned into a false mismatch.
-        const afterScreen = await readPane()
-        const screenChanged = expectedScreen !== afterScreen
-        if (!screenChanged) {
-          if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
-          else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
-        } else if (!shown.includes('没有可显示的屏幕内容')) {
-          assert(shown.trim().length > 0, 'a changing screen was drawn empty')
-        }
+        if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
+        else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
         // The key row is drawn from local state only; this run only checks that it is visible and
         // never clicks it, because a key would type into the person's real terminal.
         assert(await page.locator('#herdr-keys').isVisible(), 'the key row is missing')

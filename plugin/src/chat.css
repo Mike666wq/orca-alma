@@ -757,6 +757,29 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .board-add-form .herdr-form-actions, .board-send-form .herdr-form-actions, .board-edit-form .herdr-form-actions { justify-content: flex-end; }
 .board-add-submit, .board-send-submit, .board-edit-submit { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .board-add-submit:disabled, .board-send-submit:disabled, .board-edit-submit:disabled { opacity: .55; }
+/* Board writes: a create form above the list, and a rename/delete pair on each row. A delete takes
+   two clicks; the armed row draws what goes with the board before the second click can send. */
+.boards-create { display: grid; gap: 3px; margin-bottom: 3px; }
+.board-create { display: grid; gap: 2px; }
+.board-create-open { justify-self: start; padding: 2px 9px; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-size: 10.5px; }
+.board-create-open:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.board-create-open:disabled { opacity: .5; }
+.board-target { overflow-wrap: anywhere; }
+.board-head { display: flex; align-items: flex-start; gap: 2px; }
+.board-head .board-row { flex: 1 1 auto; width: auto; min-width: 0; }
+.board-actions { flex: none; display: flex; align-items: center; gap: 3px; padding-top: 5px; }
+.board-rename-open, .board-delete-open { padding: 0 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.board-rename-open:hover:not(:disabled), .board-delete-open:hover:not(:disabled) { color: var(--accent); }
+.board-delete-open.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.board-actions button:disabled { opacity: .5; }
+.board-create-form, .board-rename-form, .board-delete-confirm { display: grid; gap: 4px; margin: 2px 6px 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.board-create-form input, .board-rename-form input { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font: inherit; font-size: 11px; }
+.board-create-form .herdr-form-actions, .board-rename-form .herdr-form-actions, .board-delete-confirm .herdr-form-actions { justify-content: flex-end; }
+.board-create-submit, .board-rename-submit { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.board-create-submit:disabled, .board-rename-submit:disabled, .board-delete-submit:disabled { opacity: .55; }
+.board-delete-confirm { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+.board-delete-text { color: var(--ink); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.board-delete-submit { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-weight: 600; }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

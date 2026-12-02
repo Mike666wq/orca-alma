@@ -18,6 +18,13 @@ derived from `os.homedir()`, line 24).
   through Codex's app-server (ephemeral read-only thread, no model turn) succeeds, while an
   earlier `codex exec` smoke test timed out; Claude Code had earlier exercised
   `alma_thread_list` through the installed copy. No Orca bot has used the server.
+- 2026-12-03: a newly opened agent that Orca launched used the bridge registered locally on
+  that machine (an independent registration, not the plugin's `mcpServers` contribution) to
+  call `alma_thread_spawn` into a named workspace, with Mint DeepSeek V4.1 Flash fixed in its
+  first request; the spawn receipt matched, and `alma_thread_wait` and
+  `alma_thread_messages` on that same thread returned the marker. Per-message metadata has
+  no `model` field, and the development host's default is the same model, so this does not
+  independently prove the model was forced rather than defaulted; no other model was tried.
 
 No tool that writes, deletes, executes or installs was called. No destructive tool was
 called. Nothing here is a penetration test; it is a map of what each tool can reach.
@@ -26,7 +33,7 @@ called. Nothing here is a penetration test; it is a map of what each tool can re
 
 | # | Severity | Area | Finding |
 |---|---|---|---|
-| 1 | High | availability | A child that exits before reading a **large** stdin payload crashes the whole bridge (`EPIPE`). |
+| 1 | High | availability | A child that exits before reading a **large** stdin payload crashed the whole bridge (`EPIPE`). **Fixed in 0.41.0.** |
 | 2 | High | policy | None of the 75 tools carries MCP `annotations`; clients cannot tell read-only from destructive. |
 | 3 | High | policy | `alma_run` reaches **every** `alma` subcommand, including ones the typed surface deliberately omits. |
 | 4 | High | policy | Several typed tools make Alma execute code, launch agents, read arbitrary paths or install third-party code. |
@@ -39,29 +46,31 @@ called. Nothing here is a penetration test; it is a map of what each tool can re
 
 ## Findings
 
-### 1. `EPIPE` crash on large stdin — `server.mjs:99-102`
+### 1. `EPIPE` crash on large stdin — fixed in 0.41.0
 
-`child.stdin.write(…)` is wrapped in `try/catch`, but the stream emits its failure
-asynchronously as an `error` event on `child.stdin`, which has no listener. When the child
-exits before reading a payload larger than the pipe buffer, the pending write fails with
-`EPIPE` and the exception is uncaught: the bridge process dies and every client connected to
-it loses the server for that session.
+`child.stdin.write(…)` was wrapped in `try/catch`, but the stream emits its failure
+asynchronously as an `error` event on `child.stdin`, which had no listener. When the child
+exited before reading a payload larger than the pipe buffer, the pending write failed with
+`EPIPE` and the exception was uncaught: the bridge process died and every client connected
+to it lost the server for that session.
 
-Reproduced with a verbatim copy of `runAlma` against the real binary and a harmless argv that
-exits without reading stdin (`alma thread rename`, a usage error):
+Reproduced with a verbatim copy of `runAlma` against the real binary and a harmless argv
+that exits without reading stdin (`alma thread rename`, a usage error):
 
 | stdin bytes | result |
 |---|---|
 | 10 · 60 000 · 65 536 | clean: `code: 1`, usage text on stderr |
 | 65 537 · 100 000 | `UNCAUGHT EXCEPTION: EPIPE`, process exit 99 |
 
-So small prompts are safe today; a long one is not. Affected: every tool that sends stdin —
-`alma_agent_create` (prompt), `alma_plan_set` (JSON), `alma_plan_submit` / `alma_plan_resolve`
-(report), `alma_run` (`stdin`) — whenever Alma rejects the call before reading stdin (a
-duplicate agent name, an invalid plan, a missing workspace).
+Affected every tool that sends stdin — `alma_agent_create` (prompt), `alma_plan_set`
+(JSON), `alma_plan_submit` / `alma_plan_resolve` (report), `alma_run` (`stdin`) — whenever
+Alma rejected the call before reading stdin (a duplicate agent name, an invalid plan, a
+missing workspace).
 
-Suggested fix (one line, not applied): `child.stdin.on("error", () => {});` before the
-write. The `close` handler already reports the child's exit code and stderr.
+Fixed in 0.41.0 with `child.stdin.on("error", () => {});` before the write; the `close`
+handler still reports the child's exit code and stderr. A bridge test sends a 100 000-byte
+prompt to a fake `alma` that exits without reading it, then checks that `tools/list` still
+answers.
 
 ### 2. No MCP annotations — `server.mjs:120-127, 736-738`
 
@@ -152,27 +161,28 @@ actually made.
 | Group | Shape | Live | Notes |
 |---|---|---|---|
 | status | 4/4 | `alma_health`, `alma_models` (both passes) | `alma_status`, `alma_providers` not called |
-| threads | 11/11 | `alma_thread_list` (Claude Code, earlier, via the installed copy) | `spawn`/`send`/`wait`/`delete`… not called |
-| agents | 3/3 | — | `create` uses stdin (finding 1) |
+| threads | 11/11 | `alma_thread_list` (Claude Code, earlier, via the installed copy); `spawn`, `wait`, `messages` (Orca-launched agent, 2026-12-03, independent local registration) | `send`/`delete`… not called |
+| agents | 3/3 | — | `create` sends its prompt on stdin |
 | swarm | 9/9 | — | herdr-chat-bound (finding 6) |
 | herdr | 12/12 | — | execution surface (finding 4) |
-| plan | 10/10 | — | `set`/`submit`/`resolve` use stdin (finding 1) |
+| plan | 10/10 | — | `set`/`submit`/`resolve` send stdin |
 | projects | 9/9 | — | |
 | memory | 4/4 | — | |
 | skills | 4/4 | — | `install` pulls third-party code |
 | Alma tools | 2/2 | — | `alma_tool_call` unbounded |
 | refs / boards / delivery | 6/6 | — | `send_file`/`send_photo` read arbitrary paths |
 | passthrough | 1/1 | — | whole CLI (finding 3) |
-| **Total** | **75/75** | **3 distinct tools** | 72 never called in this pass |
+| **Total** | **75/75** | **6 distinct tools** | 69 never called in this pass |
 
-Not exercised at all: any Orca-launched agent using the server through the plugin's
-`mcpServers` contribution; `orca bot tools add` (no bot on the host); the Claude Code and
-Codex registration commands as written in [README.md](README.md); concurrent calls; a client
-disconnecting mid-call.
+Not exercised at all: the plugin's `mcpServers` contribution — the Orca-launched agent above
+used an independent local registration instead; `orca bot tools add` (no bot on the host);
+the Claude Code and Codex registration commands as written in [README.md](README.md);
+concurrent calls; a client disconnecting mid-call.
 
-## Suggested order of work (none applied)
+## Suggested order of work (finding 1 applied in 0.41.0; the rest not applied)
 
-1. Finding 1 — one line, removes a whole-server crash.
+1. Finding 1 — applied in 0.41.0: the stdin `error` listener, plus a 100 000-byte regression
+   test.
 2. Findings 2 and 10 — annotations and consistent labels; small, mechanical, and what
    permission-aware clients need.
 3. Findings 3 and 5 — decide whether `alma_run` stays, and under what description.

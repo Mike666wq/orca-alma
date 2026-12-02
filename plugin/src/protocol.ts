@@ -313,6 +313,9 @@ export type AlmaBoardCardRun = { card: AlmaBoardCard; error: string | null }
 export type AlmaBoardCardSend = { card: AlmaBoardCard; error: string | null }
 // A deleted card; its chat stays open in herdr.
 export type AlmaBoardCardRemove = { cardId: string }
+// A deleted board. Its cards and attachment files go with it; the herdr chats those cards started
+// are left running.
+export type AlmaBoardRemove = { boardId: string }
 // An Alma swarm: a herdr chat where one coordinator and several worker agents talk over a shared
 // board. `counts` is Alma's own tally of the members by state. The panel reads swarms and may post
 // one message as the person; adding, ending or killing a swarm belongs to Alma's own swarm surface.
@@ -826,6 +829,15 @@ export type AlmaRequests = {
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
   // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.
   'alma.boards': { input: Record<string, never>; output: AlmaBoards }
+  // A new board for the panel's current project. `cwd` is that project's folder, never a herdr
+  // workspace: Alma opens or reuses a herdr workspace in that folder when a card starts. The board
+  // is created with parallel 0, so it never starts its To-do cards by itself.
+  'alma.board.create': { input: { name: string; cwd?: string }; output: AlmaBoard }
+  // A rename sends only the name. Alma re-runs its auto-start after any board save, so a board with
+  // parallel > 0 and herdr online can start its To-do cards from this write.
+  'alma.board.rename': { input: { boardId: string; name: string }; output: AlmaBoard }
+  // Deleting a board deletes its cards and attachment files. Its herdr chats are left running.
+  'alma.board.delete': { input: { boardId: string }; output: AlmaBoardRemove }
   'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
   'alma.board.move': { input: { cardId: string; column: string }; output: AlmaBoardCard }
   'alma.board.run': { input: { cardId: string }; output: AlmaBoardCardRun }

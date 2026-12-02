@@ -79,10 +79,16 @@ const state = {
     // empty id for a new routine. `routineRemove` is the row whose delete is armed by a first click.
     // The form's values live in its own inputs, so a failed save keeps exactly what was typed.
     routineEditing: null, routineFormError: '', routineSaving: false, routineRemove: '',
-    // Boards are read-only and change slowly, so they load on open and on refresh only. `boardCards`
-    // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
-    // board keeps its cards, so reopening it never asks Alma again.
+    // Boards change slowly, so they load on open and on refresh only. `boardCards` caches one
+    // board's cards by id, and `boardOpen` says which of them is expanded: collapsing a board keeps
+    // its cards, so reopening it never asks Alma again. A new board is tied to the project chosen
+    // when its form opened (`boardCreateProject/Path`), so switching projects cannot retarget it.
+    // `boardRename`/`boardDelete` hold one board id at a time; a delete is armed by the first click
+    // and explains its consequences before the second.
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
+    boardCreateOpen: false, boardCreateName: '', boardCreateProject: '', boardCreatePath: '', boardCreateError: '', boardCreateBusy: false,
+    boardRename: '', boardRenameName: '', boardRenameError: '', boardRenameBusy: false,
+    boardDelete: '', boardDeleteError: '', boardDeleteBusy: false,
     boardCardBusy: '', boardCardConfirm: '', boardCardRemove: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
     boardSend: '', boardSendText: '', boardSendError: '', boardSendBusy: false,
     // The one card whose inline edit form is open, its draft, and whether it is saving. Collapsing a
@@ -2326,6 +2332,10 @@ let orchestrationQueued = false
 let confirmStopTimer = 0
 let boardConfirmTimer = 0
 let boardRemoveTimer = 0
+let boardDeleteTimer = 0
+// Bumped whenever the dialog drops its board drafts. An in-flight create, rename or delete captures
+// the value it started under and leaves the new dialog's form alone when it settles after a reopen.
+let boardWritesEpoch = 0
 let herdrCloseTimer = 0
 let herdrKeyTimer = 0
 let herdrRunTimer = 0
@@ -3308,6 +3318,345 @@ async function requestRemoveBoardCard(card, board) {
   }
 }
 
+// Opening or closing the dialog drops every board draft, arm and error. The writes themselves are
+// keyed by board id, so nothing here can carry a pending rename or delete onto another board.
+function resetBoardWrites() {
+  const dialogState = state.orchestrationDialog
+  // This bump is what retires every request started under the old dialog: their catch/finally must
+  // not clear a draft, flip a busy flag or show an error in the form drawn after this reset.
+  boardWritesEpoch += 1
+  clearTimeout(boardDeleteTimer)
+  dialogState.boardCreateOpen = false
+  dialogState.boardCreateName = ''
+  dialogState.boardCreateProject = ''
+  dialogState.boardCreatePath = ''
+  dialogState.boardCreateError = ''
+  dialogState.boardCreateBusy = false
+  dialogState.boardRename = ''
+  dialogState.boardRenameName = ''
+  dialogState.boardRenameError = ''
+  dialogState.boardRenameBusy = false
+  dialogState.boardDelete = ''
+  dialogState.boardDeleteError = ''
+  dialogState.boardDeleteBusy = false
+}
+
+function resetBoardCreate() {
+  const dialogState = state.orchestrationDialog
+  dialogState.boardCreateOpen = false
+  dialogState.boardCreateName = ''
+  dialogState.boardCreateProject = ''
+  dialogState.boardCreatePath = ''
+  dialogState.boardCreateError = ''
+  dialogState.boardCreateBusy = false
+}
+
+// A new board is tied to the project that was current when its form opened. `workspace` on an Alma
+// board is a herdr workspace, not an Alma project, so the panel sends the project's folder as `cwd`
+// instead; Alma opens or reuses a herdr workspace there when a card starts. The worker creates the
+// board with parallel 0, so nothing starts until the person runs a card.
+function boardCreateBox() {
+  const dialogState = state.orchestrationDialog
+  const project = currentProject()
+  if (!dialogState.boardCreateOpen) {
+    const box = make('div', '', 'board-create')
+    const open = button('＋ 新建看板', 'board-create-open', () => openBoardCreate())
+    open.dataset.focusKey = 'board-create-name'
+    open.disabled = !project
+    open.setAttribute('aria-label', project ? `在项目 ${project.name} 中新建看板` : '新建看板（先选择一个项目）')
+    box.append(open)
+    box.append(project
+      ? make('div', `新看板在「${project.name}」的目录里运行：${project.path}`, 'project-hint board-target')
+      : make('div', '先选择一个项目；新看板会在那个项目的目录里运行。', 'project-hint'))
+    return box
+  }
+  const form = make('form', '', 'board-create-form')
+  const input = make('input', '', 'board-create-name')
+  input.type = 'text'
+  input.maxLength = 200
+  input.placeholder = '看板名称'
+  input.setAttribute('aria-label', '新看板名称')
+  input.value = dialogState.boardCreateName
+  input.disabled = dialogState.boardCreateBusy
+  input.dataset.focusKey = 'board-create-name'
+  input.oninput = () => { dialogState.boardCreateName = input.value }
+  const target = dialogState.boardCreatePath
+    ? `运行目录：${dialogState.boardCreatePath}`
+    : '没有记录运行目录；这个看板只能在 Alma 里设置工作区或目录后才能运行卡片。'
+  const error = make('div', dialogState.boardCreateError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardCreateError
+  const hint = make('div', '新看板不会自动运行待办卡片；添加卡片后按「运行」再启动。', 'project-hint')
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', 'board-create-cancel', () => {
+    resetBoardCreate()
+    renderBoards()
+  })
+  cancel.disabled = dialogState.boardCreateBusy
+  const submit = button(dialogState.boardCreateBusy ? '创建中…' : '创建', 'board-create-submit', () => void createBoard())
+  submit.type = 'button'
+  submit.disabled = dialogState.boardCreateBusy
+  actions.append(cancel, submit)
+  form.append(input, make('div', target, 'project-hint'), error, hint, actions)
+  form.onsubmit = event => { event.preventDefault(); void createBoard() }
+  return form
+}
+
+function openBoardCreate() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCreateBusy) return
+  const project = currentProject()
+  if (!project) {
+    dialogState.boardError = '先选择一个项目，新看板会在它的目录里运行'
+    renderBoards()
+    return
+  }
+  dialogState.boardCreateOpen = true
+  dialogState.boardCreateName = ''
+  dialogState.boardCreateProject = project.id
+  dialogState.boardCreatePath = project.path || ''
+  dialogState.boardCreateError = ''
+  renderBoards()
+}
+
+async function createBoard() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardCreateBusy) return
+  const name = dialogState.boardCreateName.trim()
+  const project = state.catalog.workspaces.find(item => item.id === dialogState.boardCreateProject)
+  dialogState.boardCreateError = ''
+  if (!name) {
+    dialogState.boardCreateError = '先写下看板名称'
+    renderBoards()
+    return
+  }
+  // The form was opened for one project, and this panel must still be on it. Checking only the
+  // captured project's folder is not enough: with two projects in the catalog, A's row still has
+  // its old path after the person switches to B, and the board would land in A.
+  if (!project || (project.path || '') !== dialogState.boardCreatePath || currentProject()?.id !== dialogState.boardCreateProject) {
+    dialogState.boardCreateError = '项目已切换，请重新打开新建看板'
+    renderBoards()
+    return
+  }
+  dialogState.boardCreateBusy = true
+  const epoch = boardWritesEpoch
+  renderBoards()
+  try {
+    const board = await call('alma.board.create', { name, ...(dialogState.boardCreatePath && { cwd: dialogState.boardCreatePath }) })
+    // The dialog was reopened while Alma was answering: refresh the list, but the reopen already
+    // dropped this draft and whatever is typed now belongs to a newer form.
+    if (epoch !== boardWritesEpoch) {
+      void loadBoards({ quiet: true })
+      return
+    }
+    resetBoardCreate()
+    showFeedback(`已创建看板「${board.name}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    if (epoch !== boardWritesEpoch) return
+    // Keep the form and the typed name; only a save Alma accepted clears them.
+    dialogState.boardCreateError = `创建看板失败：${errorText(error)}`
+  } finally {
+    if (epoch === boardWritesEpoch) {
+      dialogState.boardCreateBusy = false
+      renderBoards()
+    }
+  }
+}
+
+function openBoardRename(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardRenameBusy || dialogState.boardDeleteBusy || dialogState.boardCardBusy) return
+  dialogState.boardRename = board.id
+  dialogState.boardRenameName = board.name
+  dialogState.boardRenameError = ''
+  dialogState.boardDelete = ''
+  dialogState.boardDeleteError = ''
+  clearTimeout(boardDeleteTimer)
+  renderBoards()
+}
+
+function boardRenameBox(board) {
+  const dialogState = state.orchestrationDialog
+  const form = make('form', '', 'board-rename-form')
+  const input = make('input', '', 'board-rename-name')
+  input.type = 'text'
+  input.maxLength = 200
+  input.placeholder = '看板名称'
+  input.setAttribute('aria-label', `重命名看板 ${board.name}`)
+  input.value = dialogState.boardRenameName
+  input.disabled = dialogState.boardRenameBusy
+  input.dataset.focusKey = `board-rename-name:${board.id}`
+  input.oninput = () => { dialogState.boardRenameName = input.value }
+  // Alma re-runs its auto-start after any board save. A name-only PATCH therefore can start To-do
+  // cards on a board that runs them automatically, and that spends agent quota.
+  const hint = make('div', board.parallel > 0
+    ? `这个看板并发为 ${board.parallel}：Alma 保存看板时会重新调度待办卡片，改名可能立刻启动它们（消耗 agent 额度）。`
+    : '这个看板并发为 0，改名不会自动启动卡片。', 'project-hint')
+  const error = make('div', dialogState.boardRenameError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardRenameError
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', 'board-rename-cancel', () => {
+    dialogState.boardRename = ''
+    dialogState.boardRenameName = ''
+    dialogState.boardRenameError = ''
+    renderBoards()
+  })
+  cancel.disabled = dialogState.boardRenameBusy
+  const submit = button(dialogState.boardRenameBusy ? '保存中…' : '保存', 'board-rename-submit', () => void saveBoardRename(board))
+  submit.type = 'button'
+  submit.disabled = dialogState.boardRenameBusy
+  actions.append(cancel, submit)
+  form.append(input, hint, error, actions)
+  form.onsubmit = event => { event.preventDefault(); void saveBoardRename(board) }
+  return form
+}
+
+async function saveBoardRename(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardRenameBusy) return
+  const name = dialogState.boardRenameName.trim()
+  dialogState.boardRenameError = ''
+  if (!name) {
+    dialogState.boardRenameError = '先写下看板名称'
+    renderBoards()
+    return
+  }
+  // Saving the same name would still be a PATCH, and Alma's auto-start runs after every save. A
+  // no-op rename must not be able to launch cards.
+  if (name === board.name) {
+    dialogState.boardRenameError = '名称没有变化'
+    renderBoards()
+    return
+  }
+  const boardId = board.id
+  dialogState.boardRenameBusy = true
+  dialogState.boardCardBusy = boardId
+  const epoch = boardWritesEpoch
+  renderBoards()
+  try {
+    const updated = await call('alma.board.rename', { boardId, name })
+    // A reopen during the request already dropped this form; refreshing the list is all that is
+    // still useful, and the new form keeps its own board and draft.
+    if (epoch !== boardWritesEpoch) {
+      void loadBoards({ quiet: true })
+      return
+    }
+    if (updated.id !== boardId) throw new Error('Alma 返回了另一块看板')
+    if (dialogState.boards) dialogState.boards = { boards: dialogState.boards.boards.map(item => (item.id === updated.id ? updated : item)) }
+    dialogState.boardRename = ''
+    dialogState.boardRenameName = ''
+    dialogState.boardRenameError = ''
+    showFeedback(`已把看板改名为「${updated.name}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    if (epoch !== boardWritesEpoch) return
+    // Only this board's form shows the reason; a panel that moved on must not open another's form.
+    if (dialogState.boardRename === boardId) dialogState.boardRenameError = `改名失败：${errorText(error)}`
+  } finally {
+    if (epoch === boardWritesEpoch) {
+      dialogState.boardRenameBusy = false
+      dialogState.boardCardBusy = ''
+      renderBoards()
+    }
+  }
+}
+
+function boardDeleteBox(board) {
+  const dialogState = state.orchestrationDialog
+  const counts = board.counts || { todo: 0, doing: 0, review: 0, done: 0 }
+  const total = counts.todo + counts.doing + counts.review + counts.done
+  const box = make('div', '', 'board-delete-confirm')
+  box.setAttribute('role', 'alert')
+  box.append(make('div',
+    `删除看板「${board.name}」会同时删除它的 ${total} 张卡片和看板附件（含缩略图）；运行中的聊天不会被关闭，会继续运行。此操作不能撤销。`,
+    'board-delete-text'))
+  if (total) {
+    box.append(make('div', `待办 ${counts.todo} · 进行 ${counts.doing} · 评审 ${counts.review} · 完成 ${counts.done}`, 'project-hint'))
+  }
+  const error = make('div', dialogState.boardDeleteError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardDeleteError
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', 'board-delete-cancel', () => {
+    clearTimeout(boardDeleteTimer)
+    dialogState.boardDelete = ''
+    dialogState.boardDeleteError = ''
+    renderBoards()
+  })
+  cancel.disabled = dialogState.boardDeleteBusy
+  const submit = button(dialogState.boardDeleteBusy ? '删除中…' : `确认删除「${board.name}」`, 'board-delete-submit', () => void deleteBoard(board))
+  submit.type = 'button'
+  submit.disabled = dialogState.boardDeleteBusy
+  actions.append(cancel, submit)
+  box.append(error, actions)
+  return box
+}
+
+// A board delete takes two clicks, like a card's: the first only arms it and draws what it affects;
+// the second deletes. Only one board can be armed, so switching rows cannot delete the wrong one.
+function requestRemoveBoard(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardDeleteBusy || dialogState.boardCardBusy) return
+  if (dialogState.boardDelete !== board.id) {
+    dialogState.boardDelete = board.id
+    dialogState.boardDeleteError = ''
+    dialogState.boardRename = ''
+    dialogState.boardRenameName = ''
+    dialogState.boardRenameError = ''
+    renderBoards()
+    clearTimeout(boardDeleteTimer)
+    boardDeleteTimer = setTimeout(() => {
+      if (state.orchestrationDialog.boardDelete !== board.id) return
+      state.orchestrationDialog.boardDelete = ''
+      state.orchestrationDialog.boardDeleteError = ''
+      renderBoards()
+    }, 6000)
+    return
+  }
+  void deleteBoard(board)
+}
+
+async function deleteBoard(board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardDeleteBusy) return
+  const boardId = board.id
+  clearTimeout(boardDeleteTimer)
+  dialogState.boardDeleteBusy = true
+  dialogState.boardDeleteError = ''
+  const epoch = boardWritesEpoch
+  renderBoards()
+  try {
+    await call('alma.board.delete', { boardId })
+    // A reopen during the request already reset this arm; only the list refresh is still useful.
+    if (epoch !== boardWritesEpoch) {
+      void loadBoards({ quiet: true })
+      return
+    }
+    if (dialogState.boards) dialogState.boards = { boards: dialogState.boards.boards.filter(item => item.id !== boardId) }
+    delete dialogState.boardCards[boardId]
+    delete dialogState.boardOpen[boardId]
+    if (dialogState.boardRename === boardId) {
+      dialogState.boardRename = ''
+      dialogState.boardRenameName = ''
+      dialogState.boardRenameError = ''
+    }
+    dialogState.boardDelete = ''
+    dialogState.boardDeleteError = ''
+    showFeedback(`已删除看板「${board.name}」`)
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    if (epoch !== boardWritesEpoch) return
+    dialogState.boardDeleteError = `删除看板失败：${errorText(error)}`
+  } finally {
+    if (epoch === boardWritesEpoch) {
+      dialogState.boardDeleteBusy = false
+      renderBoards()
+    }
+  }
+}
+
 function boardRow(board) {
   const dialogState = state.orchestrationDialog
   const open = !!dialogState.boardOpen[board.id]
@@ -3329,7 +3678,23 @@ function boardRow(board) {
   }
   if (board.counts.needsYou > 0) counts.append(make('span', `需要你 ${board.counts.needsYou}`, 'board-needs'))
   row.append(main, counts)
-  item.append(row)
+  const actions = make('div', '', 'board-actions')
+  const rename = button('改名', 'board-rename-open', () => openBoardRename(board))
+  rename.dataset.focusKey = `board-rename-open:${board.id}`
+  rename.disabled = !!dialogState.boardRenameBusy || !!dialogState.boardDeleteBusy || !!dialogState.boardCardBusy
+  rename.setAttribute('aria-label', `重命名看板 ${board.name}`)
+  const armed = dialogState.boardDelete === board.id
+  const remove = button(armed ? '确认删除' : '删除', 'board-delete-open', () => void requestRemoveBoard(board))
+  if (armed) remove.classList.add('confirm')
+  remove.disabled = !!dialogState.boardDeleteBusy || !!dialogState.boardCardBusy
+  remove.setAttribute('aria-label', armed ? `确认删除看板 ${board.name}` : `删除看板 ${board.name}`)
+  actions.append(rename, remove)
+  const head = make('div', '', 'board-head')
+  head.append(row, actions)
+  item.dataset.boardId = board.id
+  item.append(head)
+  if (dialogState.boardRename === board.id) item.append(boardRenameBox(board))
+  if (armed) item.append(boardDeleteBox(board))
   if (open) item.append(boardCardsBox(board))
   return item
 }
@@ -3341,11 +3706,13 @@ function renderBoards() {
   $('boards-heading').textContent = data ? `看板 · ${data.boards.length}` : '看板'
   $('boards-error').textContent = dialogState.boardError
   $('boards-error').hidden = !dialogState.boardError
+  const create = $('boards-create')
+  if (create) create.replaceChildren(boardCreateBox())
   const children = []
   if (!data) {
     children.push(make('div', dialogState.boardLoading ? '正在读取…' : '', 'nav-empty'))
   } else if (!data.boards.length) {
-    children.push(make('div', 'Alma 里还没有看板。在 Alma 中创建后这里会显示。', 'nav-empty'))
+    children.push(make('div', 'Alma 里还没有看板。用上面的「新建看板」创建一个。', 'nav-empty'))
   } else {
     children.push(...data.boards.map(boardRow))
   }
@@ -3364,6 +3731,21 @@ async function loadBoards({ quiet = false } = {}) {
   }
   try {
     dialogState.boards = await call('alma.boards')
+    // A board renamed or deleted elsewhere must not leave this panel's form armed at a stale id.
+    const ids = new Set(dialogState.boards.boards.map(board => board.id))
+    if (dialogState.boardRename && !ids.has(dialogState.boardRename)) {
+      clearTimeout(boardDeleteTimer)
+      dialogState.boardRename = ''
+      dialogState.boardRenameName = ''
+      dialogState.boardRenameError = ''
+      dialogState.boardRenameBusy = false
+    }
+    if (dialogState.boardDelete && !ids.has(dialogState.boardDelete)) {
+      clearTimeout(boardDeleteTimer)
+      dialogState.boardDelete = ''
+      dialogState.boardDeleteError = ''
+      dialogState.boardDeleteBusy = false
+    }
     dialogState.boardError = ''
   } catch (error) {
     dialogState.boardError = `读取看板失败：${errorText(error)}`
@@ -4584,6 +4966,7 @@ function openOrchestrationDialog() {
   dialogState.boardAddError = ''
   dialogState.boardAddBusy = false
   resetBoardEdit()
+  resetBoardWrites()
   dialogState.swarmError = ''
   dialogState.swarmOpen = {}
   dialogState.swarmDetails = {}
@@ -6363,6 +6746,7 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.boardAddError = ''
   state.orchestrationDialog.boardAddBusy = false
   resetBoardEdit()
+  resetBoardWrites()
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.swarmOpen = {}
   state.orchestrationDialog.swarmDetails = {}

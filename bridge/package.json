@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "MCP server exposing Alma's agent capabilities to Orca/Claude/Codex",
+  "scripts": {
+    "test": "node --test server.test.mjs"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"
   }

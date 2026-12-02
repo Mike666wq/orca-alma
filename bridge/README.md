@@ -18,6 +18,7 @@ are destructive or execute code, and none carries MCP annotations.
 ```
 bridge/
   server.mjs          the MCP server (one file, no build step)
+  server.test.mjs     targeted spawn tests over stdio with a fake alma
   package.json        depends on @modelcontextprotocol/sdk
   package-lock.json   pinned; `npm ci` installs exactly this
   node_modules/       created by npm ci; never committed
@@ -48,6 +49,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 `75` means the server starts and answers. It does not mean Alma is reachable; a real call
 such as `alma_health` does.
 
+Targeted `alma_thread_spawn` tests start the same stdio server with a fake `alma`
+executable, so they contact no model and create no thread:
+
+```bash
+(cd bridge && npm test)    # 16 tests: argv, stdin, inheritance, failures, no retry
+```
+
 ## Registering with a client (optional, and yours to run)
 
 Nothing in this repository registers the bridge anywhere. These are the commands each
@@ -55,8 +63,12 @@ client documents for a stdio server; `<checkout>` is this repository's path on y
 The `add` commands below were not exercised in this packaging pass. The existing Claude
 Code and Codex registrations on the development host use a separately installed copy of the
 bridge. Claude Code called `alma_thread_list`, and Codex's app-server made a direct
-`mcpServer/tool/call` for `alma_health` in an ephemeral read-only thread. The project copy
-was tested independently over stdio. No Orca bot was available for a tool call.
+`mcpServer/tool/call` for `alma_health` in an ephemeral read-only thread. A newly opened
+agent that Orca launched then used the bridge registered locally on that machine to call
+`alma_thread_spawn` into a named workspace, with Mint DeepSeek V4.1 Flash fixed in its first
+request; the spawn receipt matched, and `alma_thread_wait` and `alma_thread_messages` on the
+same thread returned the marker. The project copy was tested independently over stdio. No
+Orca bot was available for a tool call.
 
 | Client | Command |
 |---|---|
@@ -70,6 +82,12 @@ manifest: the plugin's tracked manifest has no `mcpServers` entry because the en
 absolute path, so the build script writes it into an ignored copy. The server Orca launches
 from the app does not see your shell profile; set `ALMA_BIN`/`ALMA_API_URL` while building
 and the script records them in the entry's `env`.
+
+Updating the panel is not updating these registrations. When the installed panel contributes
+no `mcpServers` entry of its own, upgrading it leaves an independently registered bridge
+untouched, and that registration keeps launching whatever `server.mjs` it names. Point it at
+the actual current `bridge/server.mjs` (or reinstall the package it uses) and start a new
+session: a running MCP server keeps the code it started with.
 
 ## Tool map
 
@@ -93,10 +111,42 @@ and the script records them in the entry's `env`.
 Delegate and collect:
 
 ```
-alma_thread_spawn   { title, prompt }                       → thread id
+alma_thread_spawn   { title, prompt, project, model }        → thread id, then the send line
 alma_thread_wait    { thread_ids: [id], timeout: "30m" }
 alma_thread_messages{ thread_id: id, limit: 20, full: true }
 ```
+
+`project` and `model` are both optional. Without `model`, the tool runs the same single
+`alma thread spawn [--project id] <title>` call it always did. With `provider:model` (for
+example `magpie:mint/auto/deepseek-v4.1-flash`), it runs `alma thread create` and then
+`alma thread send <id> --model <model> --file -`: the first turn runs with exactly the
+requested model, never Alma's default. The output is the thread id on the first line, then
+the send line that names that model. In both paths the prompt is written to the CLI's stdin
+(`--file -`), so text that looks like a CLI option is still sent as text. The send line and
+the thread record name the model Alma resolved, but per-message metadata carries no `model`
+field, so `alma_thread_messages` alone cannot tell a forced model from a default one — and
+where the development host's default is the same model, the send line cannot distinguish
+them either. Only Mint DeepSeek V4.1 Flash was exercised; no switch to another model was
+tested.
+
+`model` is checked before anything runs. An explicitly supplied empty, whitespace-only or
+non-string value is an error, not a quiet fallback to Alma's default; omit the field to use
+the default.
+
+When `project` is omitted, the two-step path resolves the caller's workspace from
+`$ALMA_THREAD_ID` with `alma project current` and passes it to `thread create`, matching
+what `alma thread spawn` inherits (including a temporary workspace). If that lookup fails,
+the thread is created without a project — again what spawn does.
+
+The two steps are deliberate. Alma's CLI accepts `--model` on `thread spawn` (its help does
+not list it) but prints the id only after the send, so a failed send would leave a thread
+the caller cannot name. Here a failed send returns the id it already created and a recovery
+instruction: delivery is unknown (the CLI exits nonzero for a lost response as well as an
+HTTP error), so inspect `alma_thread_messages` / `alma_thread_wait` first, and retry that
+same thread with `alma_thread_send` (same id, same model) only if the prompt is absent.
+Never spawn another thread for the task. A failed create may also have reached Alma, so
+inspect recent threads before retrying; an unreadable create id sends nothing and asks for
+the same inspection. The bridge never retries and never falls back to a different model.
 
 Swarm: the first `alma_swarm_add` makes the caller coordinator; workers report with
 `alma_swarm_post "@coordinator [done] ..."`. Per `alma swarm help`, swarm commands must run
@@ -118,7 +168,9 @@ Launch a real coding agent in herdr: `alma_herdr_new { cwd, agent: "claude", tas
 - The `alma` child inherits the bridge's whole environment, so when the client was itself
   started by Alma, `$ALMA_THREAD_ID` is visible to the CLI and tools that pass no explicit
   target (`alma_send_file`, `alma_send_photo`, `alma_project_switch`'s "move this
-  conversation") act on that thread.
+  conversation") act on that thread. `alma_thread_spawn` also uses it: without `model` the
+  CLI spawn inherits the workspace, and with `model` the bridge resolves that workspace
+  before `thread create` so both paths land in the same project.
 - Tools run under the client's permission model; the bridge adds no prompts. In a client
   running without prompts, destructive tools (`alma_thread_delete`, `alma_agent_delete`,
   `alma_memory_delete`, `alma_swarm_kill`, `alma_herdr_close`, `alma_plan_reset`,

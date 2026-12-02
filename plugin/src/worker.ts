@@ -6,7 +6,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
-  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
+  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost, AlmaSwarmPostResult,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
@@ -70,9 +70,12 @@ async function baseUrl(orca: OrcaWorkerApi): Promise<string> {
 
 class AlmaError extends Error {
   readonly status: number
-  constructor(message: string, status = 0) {
+  // Alma's own error code (`exists`, `not_found`, `bad_request`, …) when its body carries one.
+  readonly code: string
+  constructor(message: string, status = 0, code = '') {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
@@ -95,12 +98,25 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object,
   if (text) {
     try { result = parseLoose(text) } catch { result = null }
   }
+  // Alma's errors are `{error:{code,message}}`; older routes, and a few hand-written ones, answer
+  // `{error:"text"}` or `{message:"text"}`. All three read the same way here.
   const detail = (candidate: unknown): string => {
     if (!candidate || typeof candidate !== 'object') return ''
     const { error, message } = candidate as { error?: unknown; message?: unknown }
+    if (error && typeof error === 'object') {
+      const nested = (error as { message?: unknown }).message
+      if (typeof nested === 'string') return nested
+    }
     return typeof error === 'string' ? error : typeof message === 'string' ? message : ''
   }
-  if (!response.ok) throw new AlmaError(detail(result) || `Alma HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`, response.status)
+  const code = (candidate: unknown): string => {
+    if (!candidate || typeof candidate !== 'object') return ''
+    const error = (candidate as { error?: unknown }).error
+    if (!error || typeof error !== 'object') return ''
+    const value = (error as { code?: unknown }).code
+    return typeof value === 'string' ? value : ''
+  }
+  if (!response.ok) throw new AlmaError(detail(result) || `Alma HTTP ${response.status}${text ? `：${text.slice(0, 200)}` : ''}`, response.status, code(result))
   // DELETE answers 204 with no body: that is success, not an unreadable reply.
   if (result === null && response.status !== 204) throw new Error('Alma API 返回了无法读取的响应')
   return result as T
@@ -1277,6 +1293,70 @@ function mapBoard(item: any): AlmaBoard | null {
     updatedAt: boardText(item.updatedAt),
     counts: mapBoardCounts(item.counts)
   }
+}
+
+// A board's own writes. `workspace` is a herdr workspace label, not an Alma project id; the panel
+// ties a new board to the current project through `cwd` instead, so Alma opens or reuses a herdr
+// workspace in that folder when a card starts. `parallel: 0` keeps a panel-created board from
+// starting its To-do cards by itself.
+const boardNameLimit = 200
+
+function boardName(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('看板名称必须是文本')
+  const name = value.trim()
+  if (!name) throw new Error('看板名称不能为空')
+  if (name.length > boardNameLimit) throw new Error('看板名称太长了')
+  return name
+}
+
+// A board write's failures get names the panel can show: a duplicate is Alma's `exists`, a board
+// deleted elsewhere is a 404, and a bad setting is Alma's own 400.
+function boardWriteFailure(error: unknown, name: string): never {
+  if (!(error instanceof AlmaError)) throw error
+  if (error.status === 404) throw new Error('看板不存在或已被删除')
+  if (error.code === 'exists') throw new Error(`已有同名看板${name ? `「${name}」` : ''}`)
+  if (error.status === 400) {
+    const reason = error.message.trim()
+    if (/a board needs a name/i.test(reason)) throw new Error('看板名称不能为空')
+    if (/parallel/i.test(reason)) throw new Error('自动并发必须是 0 到 20 的整数')
+    if (/agent/i.test(reason)) throw new Error('agent 只能是 claude、codex 或 pi')
+    // A 400 whose body carried no text has no reason to quote back.
+    throw new Error(reason && !/^Alma HTTP 400/.test(reason) ? reason : 'Alma 认为这个看板设置无效')
+  }
+  throw error
+}
+
+async function createAlmaBoard(base: string, input: { name?: unknown; cwd?: unknown }): Promise<AlmaBoard> {
+  const name = boardName(input?.name)
+  const cwd = optional(input?.cwd, '项目目录 ')?.trim()
+  const body: { name: string; parallel: number; cwd?: string } = { name, parallel: 0 }
+  if (cwd) body.cwd = cwd
+  const result = await api<any>(base, '/api/boards', 'POST', json(body)).catch((error: unknown) => boardWriteFailure(error, name))
+  const board = mapBoard(result?.board)
+  if (!board) throw new Error('Alma 返回的看板无法读取')
+  return board
+}
+
+// Only the name is sent. The response must name the board that was asked for: a stale request must
+// never make the panel relabel a different row.
+async function renameAlmaBoard(base: string, input: { boardId?: unknown; name?: unknown }): Promise<AlmaBoard> {
+  const id = required(input?.boardId, '看板 ID ').trim()
+  const name = boardName(input?.name)
+  const result = await api<any>(base, `/api/boards/${encodeURIComponent(id)}`, 'PATCH', json({ name })).catch((error: unknown) => boardWriteFailure(error, name))
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法重命名这个看板')
+  const board = mapBoard(result?.board)
+  if (!board || board.id !== id) throw new Error('Alma 返回的看板无法读取')
+  return board
+}
+
+// Deleting a board removes its cards and their attachment files. Alma does not close the herdr chats
+// those cards started, so this write leaves running sessions alone.
+async function removeAlmaBoard(base: string, boardId: unknown): Promise<AlmaBoardRemove> {
+  const id = required(boardId, '看板 ID ').trim()
+  const result = await api<any>(base, `/api/boards/${encodeURIComponent(id)}`, 'DELETE').catch((error: unknown) => boardWriteFailure(error, ''))
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法删除这个看板')
+  if (result?.ok !== true) throw new Error('Alma 返回的删除结果无法读取')
+  return { boardId: id }
 }
 
 async function getBoards(base: string): Promise<AlmaBoards> {
@@ -3756,6 +3836,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.boards', async () => {
     const base = await baseUrl(orca)
     return getBoards(base)
+  })
+  orca.panels.handle('alma.board.create', async input => {
+    const base = await baseUrl(orca)
+    return createAlmaBoard(base, input)
+  })
+  orca.panels.handle('alma.board.rename', async input => {
+    const base = await baseUrl(orca)
+    return renameAlmaBoard(base, input)
+  })
+  orca.panels.handle('alma.board.delete', async ({ boardId }) => {
+    const base = await baseUrl(orca)
+    return removeAlmaBoard(base, boardId)
   })
   orca.panels.handle('alma.board.cards', async ({ boardId }) => {
     const base = await baseUrl(orca)

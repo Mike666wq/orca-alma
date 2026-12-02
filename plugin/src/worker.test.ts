@@ -3178,6 +3178,110 @@ test('alma.board.edit refuses an empty or long edit and names a missing card, Al
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.board.create sends a trimmed name with the project folder and parallel 0', async () => {
+  const bodies: any[] = []
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/boards$/, body => {
+      bodies.push(body)
+      return ok({ board: { id: 'b9', name: '新看板', parallel: 0, follow: false, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-03T00:00:00Z', counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 } } }, 201)
+    }]
+  ])
+  const board = await entry.worker.request('alma.board.create', { name: '  新看板  ', cwd: '  /tmp/project  ' })
+  assert.deepEqual(bodies, [{ name: '新看板', parallel: 0, cwd: '/tmp/project' }])
+  assert.deepEqual(board, {
+    id: 'b9', name: '新看板', parallel: 0, follow: false, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-03T00:00:00Z',
+    counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 }
+  })
+
+  // Without a folder the body carries no cwd at all, and Alma still gets parallel 0.
+  const bare = await mount([...catalogRoutes(), [/^POST \/api\/boards$/, body => { bodies.push(body); return ok({ board: { id: 'b10', name: '无目录' } }) }]])
+  const noFolder = await bare.worker.request('alma.board.create', { name: '无目录' })
+  assert.deepEqual(bodies[1], { name: '无目录', parallel: 0 })
+  assert.equal(noFolder.parallel, 0)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.create names a bad name, a duplicate, Alma\'s 400 and an unreadable board', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.create', { name: '  ' }).catch((error: Error) => error.message), '看板名称不能为空')
+  assert.equal(await entry.worker.request('alma.board.create', { name: 'x'.repeat(201) }).catch((error: Error) => error.message), '看板名称太长了')
+  assert.equal(await entry.worker.request('alma.board.create', bad<{ name: string }>({ name: 7 })).catch((error: Error) => error.message), '看板名称必须是文本')
+  assert.equal(await entry.worker.request('alma.board.create', bad<{ name: string; cwd: string }>({ name: '看板', cwd: 7 })).catch((error: Error) => error.message), '项目目录 必须是文本')
+
+  const duplicate = await mount([...catalogRoutes(), [/^POST \/api\/boards$/, () => ({ status: 400, body: { error: { code: 'exists', message: 'there is already a board "发布"' } } })]])
+  assert.equal(await duplicate.worker.request('alma.board.create', { name: '发布' }).catch((error: Error) => error.message), '已有同名看板「发布」')
+
+  // Alma's own 400 explanation is kept; a bare 400 gets a Chinese one.
+  const invalid = await mount([...catalogRoutes(), [/^POST \/api\/boards$/, () => ({ status: 400, body: { error: { code: 'bad_request', message: ' cwd must be a folder ' } } })]])
+  assert.equal(await invalid.worker.request('alma.board.create', { name: '看板' }).catch((error: Error) => error.message), 'cwd must be a folder')
+  const bare = await mount([...catalogRoutes(), [/^POST \/api\/boards$/, () => ({ status: 400, body: {} })]])
+  assert.equal(await bare.worker.request('alma.board.create', { name: '看板' }).catch((error: Error) => error.message), 'Alma 认为这个看板设置无效')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/boards$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.create', { name: '看板' }).catch((error: Error) => error.message), 'Alma 返回的看板无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.rename sends only the new name and maps the board Alma returns', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^PATCH \/api\/boards\/b1$/, body => {
+      seen = body
+      return ok({ board: { id: 'b1', name: '新名字', parallel: 0, counts: { todo: 1 } } })
+    }]
+  ])
+  const board = await entry.worker.request('alma.board.rename', { boardId: ' b1 ', name: '  新名字  ' })
+  assert.deepEqual(seen, { name: '新名字' })
+  assert.equal(board.id, 'b1')
+  assert.equal(board.name, '新名字')
+  assert.deepEqual(entry.calls.filter(call => call.method === 'PATCH').map(call => call.path), ['/api/boards/b1'])
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.rename names a missing board, a duplicate and an unreadable or mismatched answer', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.rename', { boardId: '  ', name: 'x' }).catch((error: Error) => error.message), '看板 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.board.rename', { boardId: 'b1', name: '  ' }).catch((error: Error) => error.message), '看板名称不能为空')
+  assert.equal(await entry.worker.request('alma.board.rename', { boardId: 'b1', name: 'x'.repeat(201) }).catch((error: Error) => error.message), '看板名称太长了')
+
+  const gone = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/gone$/, () => ({ status: 404, body: { error: 'Board not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.rename', { boardId: 'gone', name: '新名字' }).catch((error: Error) => error.message), '看板不存在或已被删除')
+
+  const duplicate = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/b1$/, () => ({ status: 400, body: { error: { code: 'exists', message: 'there is already a board "发布"' } } })]])
+  assert.equal(await duplicate.worker.request('alma.board.rename', { boardId: 'b1', name: '发布' }).catch((error: Error) => error.message), '已有同名看板「发布」')
+
+  // A 200 carrying an error object is Alma refusing the rename; one without the requested board is unreadable.
+  const refused = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/b1$/, () => ok({ error: { code: 'bad_request', message: ' the board is running ' } })]])
+  assert.equal(await refused.worker.request('alma.board.rename', { boardId: 'b1', name: '新名字' }).catch((error: Error) => error.message), 'the board is running')
+
+  const other = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/b1$/, () => ok({ board: { id: 'b2', name: '新名字' } })]])
+  assert.equal(await other.worker.request('alma.board.rename', { boardId: 'b1', name: '新名字' }).catch((error: Error) => error.message), 'Alma 返回的看板无法读取')
+
+  const silent = await mount([...catalogRoutes(), [/^PATCH \/api\/boards\/b1$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.rename', { boardId: 'b1', name: '新名字' }).catch((error: Error) => error.message), 'Alma 返回的看板无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.delete removes exactly the named board and refuses a missing or unreadable answer', async () => {
+  const entry = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/b1$/, () => ok({ ok: true })]])
+  assert.deepEqual(await entry.worker.request('alma.board.delete', { boardId: ' b1 ' }), { boardId: 'b1' })
+  assert.deepEqual(entry.calls.filter(call => call.method === 'DELETE').map(call => call.path), ['/api/boards/b1'])
+
+  assert.equal(await entry.worker.request('alma.board.delete', { boardId: ' ' }).catch((error: Error) => error.message), '看板 ID 不能为空')
+
+  const gone = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/gone$/, () => ({ status: 404, body: { error: 'Board not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.delete', { boardId: 'gone' }).catch((error: Error) => error.message), '看板不存在或已被删除')
+
+  const refused = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/b1$/, () => ok({ error: { code: 'bad_request', message: ' the board has running cards ' } })]])
+  assert.equal(await refused.worker.request('alma.board.delete', { boardId: 'b1' }).catch((error: Error) => error.message), 'the board has running cards')
+
+  const silent = await mount([...catalogRoutes(), [/^DELETE \/api\/boards\/b1$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.delete', { boardId: 'b1' }).catch((error: Error) => error.message), 'Alma 返回的删除结果无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
   const entry = await mount([
     ...catalogRoutes(),

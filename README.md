@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.40.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.41.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -46,7 +46,7 @@ contain Alma; it only talks to it.
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. **新建例程** adds one with a name, prompt, schedule and enabled switch; **编辑** reuses that form prefilled; **删除** takes two clicks. See [Routines](#routines). |
-| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
+| Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, board-level **＋ 新建看板** for the current project (parallel 0), **改名**, and a two-click **删除** (its cards and attachments go; running chats continue), plus its cards grouped by column with each card's agent, body and chat status, **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. An **在蜂群发言** box at the bottom posts a message as you, optionally to a channel, after a two-click confirmation. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
@@ -668,6 +668,23 @@ gives every board with Alma's per-column counts (`todo`, `doing`, `review`, `don
 waiting on the person (`needsYou`), and clicking a board reads its cards with
 `GET /api/boards/:id`.
 
+- **＋ 新建看板** above the list creates a board for the project selected in the panel. It
+  posts `POST /api/boards` with `{name, parallel: 0, cwd: <project folder>}` (`alma.board.create`):
+  the board is tied to the project whose form opened it, so switching projects cannot retarget
+  it, and `parallel: 0` means it does not start its To do cards by itself. Without a selected
+  project the button is disabled; a blank or over-200-character name is refused in the panel.
+  `cwd` is the project's folder, never a herdr workspace label; Alma opens or reuses a herdr
+  workspace there when a card starts.
+- A board row also carries **改名** and **删除**. **改名** opens an inline form prefilled with
+  the name and sends only `{name}` to `PATCH /api/boards/:id` (`alma.board.rename`). The name
+  is trimmed, must be 1–200 characters, and an unchanged name is refused. Alma re-runs its
+  auto-start after any board save, so on a board with `parallel > 0` and herdr online a rename
+  can start its To do cards and spend agent quota; the form says so before saving.
+- **删除** removes the whole board. It takes two clicks: the first arms the board for six
+  seconds and draws what goes with it — its cards and attachment files, including thumbnails
+  — while running chats are not closed and continue; the second sends
+  `DELETE /api/boards/:id` (`alma.board.delete`). Only one board can be armed, and the
+  deletion cannot be undone.
 - A board row shows its name, `并发 n` when it runs cards in parallel, the four column counts,
   and `需要你 n` when a card's chat is blocked. Expanding it groups the cards under Alma's four
   columns, in Alma's order; each card shows its title, agent, body, chat status (`工作中`,
@@ -713,12 +730,17 @@ waiting on the person (`needsYou`), and clicking a board reads its cards with
 - Collapsing a board keeps its cards cached: the second click makes no request. The cards are
   read again only when the dialog is opened or the refresh button is pressed, not by the
   four-second personal poll.
-- **Only these writes**: the list and card reads, **＋ 加卡片**, the column picker, **运行**,
-  **发送**, **编辑** and **删除**; the worker builds no other board route. A board without an id or
-  name is dropped, counts are clamped to non-negative integers, an unknown column reads as `todo`,
-  and a card without an id or title is dropped. Moving to a column Alma does not know reads
-  `看板列只能是 todo、doing、review 或 done`; a deleted card reads `卡片不存在或已被删除`, and a
-  deleted board reads the same for adding a card. A 502 on sending reads
+- **Only these writes**: the board and card reads, **＋ 新建看板**, **改名**, **删除** on a
+  board, **＋ 加卡片**, the column picker, and **运行**, **发送**, **编辑** and **删除** on a
+  card; the worker builds no other board route. A board without an id or name is dropped,
+  counts are clamped to non-negative integers, an unknown column reads as `todo`, and a card
+  without an id or title is dropped. Moving to a column Alma does not know reads
+  `看板列只能是 todo、doing、review 或 done`; a missing board or card reads
+  `看板不存在或已被删除` / `卡片不存在或已被删除`; a duplicate board name reads
+  `已有同名看板「…」`; a board Alma refuses reads her own 400 text or
+  `Alma 认为这个看板设置无效`; a board answer without the expected board reads
+  `Alma 返回的看板无法读取`, and a delete answer that is not `{ok: true}` reads
+  `Alma 返回的删除结果无法读取`. A 502 on sending reads
   `Herdr 离线，无法把任务交给这张卡片`; a 400 on editing keeps Alma's own explanation (or reads
   `Alma 认为这个更改无效`), and an answer without a card reads `Alma 返回的看板卡片无法读取`.
 
@@ -1038,6 +1060,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/plan?dir=<workspace path>                            (task graph)
         │       POST /api/plan/{claim,submit,review,blocked,resolve,reset,archive}  (its writes)
         │       GET  /api/boards · /api/boards/:id                             (boards and cards)
+        │       POST /api/boards · PATCH /api/boards/:id · DELETE /api/boards/:id  (create, rename, delete a board)
         │       POST /api/boards/:id/cards                                    (adds a To do card)
         │       PATCH /api/boards/cards/:id · DELETE /api/boards/cards/:id    (moves or deletes a card)
         │       POST …/:id/run · …/:id/send                                   (starts or continues a card)
@@ -1101,13 +1124,41 @@ involved at all. Orca offers the server to the agents it launches on that host a
 under *From plugins* in Settings → MCP servers (Orca ≥ 1.4.276). Every tool is subject to
 the launching client's normal permission model; the bridge adds no prompts of its own.
 
+`alma_thread_spawn` takes an optional `model` beside `project`, and both paths pass the
+prompt on the CLI's stdin so text that looks like an option stays text. Without a model it
+runs the old single `alma thread spawn` call. With one, the bridge creates the thread,
+resolves the caller's workspace from `$ALMA_THREAD_ID` when `project` is omitted (the same
+inheritance spawn has), then sends its first turn with exactly that model — never Alma's
+default — and returns the thread id followed by the model Alma resolved. An explicitly
+empty or non-string model is rejected, not downgraded. The thread is created before the
+send, so a send failure carries the id already created: delivery is unknown, so inspect
+that thread's messages first and retry the same thread (same id, same model) only if the
+prompt is absent, instead of spawning a duplicate. A failed create may also have reached
+Alma, so inspect recent threads before retrying. The bridge never retries or changes the
+model by itself. Alma records the model on the thread when the turn starts, so the
+thread read-back is the model that actually ran.
+
+On 2026-12-03 the bridge was also exercised from a newly opened agent that Orca itself
+launched. Through the server registered locally on that machine it called
+`alma_thread_spawn` to dispatch into a named workspace, with Mint DeepSeek V4.1 Flash fixed
+in the first request. The spawn receipt named that thread and model, and
+`alma_thread_wait` and `alma_thread_messages` on the same thread returned the requested
+marker. That was an independent local registration, not the plugin's `mcpServers`
+contribution: the contribution path is still verified only up to the generated manifest and
+Orca's *From plugins* listing.
+
+Per-message metadata carries no `model` field, and the development host's default is the
+same model, so neither the spawn receipt nor the thread read-back can prove the model was
+forced rather than defaulted; they show the model Alma resolved, not why. No switch to a
+different model was exercised.
+
 | | Plugin (native API) | Bridge (bot delegation) |
 |---|---|---|
 | Who initiates | You, in the UI | An agent, as a tool call |
 | Surface | Projects, threads, messages, models, stop, per-message versions/regenerate/branch | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
 | Needs `alma` CLI | No | Yes |
 | Needs Node on PATH | No (Orca's worker Node) | Yes (Orca starts `node bridge/server.mjs`) |
-| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `mint/auto/deepseek-v4.1-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; no Orca-launched agent exercised it |
+| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `mint/auto/deepseek-v4.1-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; two live stdio `alma_thread_spawn` calls with `magpie:mint/auto/deepseek-v4.1-flash` — one with an explicit project, one inheriting `$ALMA_THREAD_ID` and carrying literal `--file`/`--model` tokens in its prompt — returned threads whose workspace and model matched and whose final reply was the requested marker; a newly opened Orca-launched agent then used the locally registered server to spawn into a named workspace with Mint DeepSeek V4.1 Flash fixed in its first request, and `alma_thread_wait`/`alma_thread_messages` on that same thread returned the marker |
 
 ## Optional MCP bridge for agents Orca launches
 
@@ -1179,9 +1230,13 @@ requests the same access.
 
 Existing registrations of the same bridge elsewhere (Claude Code's `claude mcp add`, Codex's
 `config.toml`, `orca bot tools add`) are untouched by any of this; see
-[bridge/README.md](bridge/README.md) for those clients. `orca bot tools add` gives a single
-Orca bot the server; the development host has no bot, so that route is documented but
-untested.
+[bridge/README.md](bridge/README.md) for those clients. Upgrading or updating the plugin does
+not update such a registration: when the installed panel contributes no `mcpServers` entry of
+its own, the agent keeps launching whatever `server.mjs` that independent registration names.
+Point the registration at the actual current `bridge/server.mjs` (or reinstall the package it
+uses) and start a new session, because a running MCP server keeps the code it started with.
+`orca bot tools add` gives a single Orca bot the server; the development host has no bot, so
+that route is documented but untested.
 
 ## Verifying a build
 
@@ -1199,6 +1254,7 @@ code you trust.
 | `orca plugin test plugin --json` | `src/*.test.ts` through `node:test` with the `orca/testing` kit (mock host, stubbed `fetch`). | The real Orca app, the real Alma. |
 | `npm install --prefix .local/dev --no-save typescript@5.9.3 @types/node@24` then `.local/dev/node_modules/.bin/tsc -p scripts/tsconfig.check.json` | Type-check of `plugin/src` with the Orca typings (`orca plugin types plugin` first) plus Node's — dev-only, in the ignored `.local/`; nothing is added to `plugin/`. Both paths are relative to the checkout root, so the command is the same on any machine. | Runtime. |
 | Bridge: start it and send `initialize` + `tools/list` over stdio | 75 tools, every `inputSchema` an object. | Tool calls against a real Alma. |
+| `(cd bridge && npm test)` | The spawn tool over the real stdio server with a fake `alma`: both paths' argv and stdin, workspace inheritance, invalid models, create and send failures, unknown delivery without retry, and recovery from a large-stdin EPIPE. | Real Alma and any model call. |
 
 To run the browser checks against a local Alma, install Playwright into the ignored
 `.local/` directory and point the harness at it:
@@ -1220,6 +1276,71 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.41.0 — model-selected MCP dispatch and board create, rename and delete
+
+- `alma_thread_spawn` gained an optional `model`. Omitting it keeps the old single
+  `alma thread spawn [--project id] <title>` call. With `provider:model`, the bridge runs
+  `alma thread create <title> [--project id]` and then
+  `alma thread send <id> --model <model> --file -`: the first turn runs with exactly that
+  model, never Alma's default, and Alma records that model on the thread. The tool returns
+  the thread id first and the send line (with the model Alma resolved) second. Both paths
+  write the prompt to the CLI's stdin, so flag-like prompt text is not parsed as options.
+- `model` is validated before any call: an explicitly empty, whitespace-only or non-string
+  value returns an error and creates nothing; only an omitted field uses Alma's default.
+- When `project` is omitted, the two-step path resolves the caller's workspace from
+  `$ALMA_THREAD_ID` with `alma project current` and passes it to `thread create`, matching
+  `alma thread spawn`'s inheritance (temporary workspaces included). A failed lookup
+  creates without a project, as spawn does.
+- The create and send are separate calls on purpose. Alma 0.4.1333's CLI does accept
+  `--model` on `thread spawn` — its help text omits it — and passes it to both
+  `POST /api/threads` and `POST /api/threads/:id/send`, but it prints the new id only after
+  the send. A failed send would leave a thread the caller cannot name, so a retry would
+  create a duplicate. Here a failed send returns the id already created. The CLI exits 1
+  both for a connection lost after the POST and for an HTTP error, so delivery is unknown:
+  the error says so, points at `alma_thread_messages` / `alma_thread_wait`, and says to
+  retry that same thread with `alma_thread_send` (same id, same model) only if the prompt
+  is absent. A failed create may also have reached Alma; the error asks for inspection
+  first. An unreadable create id sends nothing. The bridge never retries and never falls
+  back to another model.
+- The stdin write now ignores stream errors, so a child that exits before reading a large
+  prompt no longer crashes the bridge (bridge REVIEW finding 1).
+- The **看板** panel now writes at board level as well as card level. **＋ 新建看板** creates
+  a board in the selected project's `cwd` with `parallel: 0`; **改名** sends only the new
+  name and warns that Alma re-runs auto-start on any board save, so a board with
+  `parallel > 0` can start its To do cards; **删除** takes two confirmations, deletes the
+  board with its cards and attachment files, and does not close its running chats. The
+  worker adds `POST /api/boards`, `PATCH /api/boards/:id` and `DELETE /api/boards/:id`, and
+  no other board route; tests cover the create payload, the rename-only body and the delete.
+- Verified 2026-12-03 from this tree:
+  - `(cd bridge && npm test)`: **16 tests passed**. They start the real stdio server
+    against a fake `alma`: the optional schema; both paths' argv and stdin; invalid model
+    values and missing title/prompt, all of which call nothing; flag-like prompt text;
+    create and send failures; the unknown-delivery message and exactly two calls (no
+    retry); workspace inheritance, a temporary workspace, an uncategorized caller and a
+    failed lookup; an explicit project skipping the lookup; and a 100 000-byte stdin to a
+    child that exits before reading it, after which the server still answers.
+  - `orca plugin test plugin`: **168 tests passed**; `orca plugin check plugin`: valid for
+    **0.41.0**, no errors or warnings, and the Workbench editor loads its five files.
+  - Live through the normal MCP stdio entry (`node bridge/server.mjs`, default
+    `~/.local/bin/alma`; nothing registered or installed), in a dedicated project, with
+    `magpie:mint/auto/deepseek-v4.1-flash` and a no-tool marker prompt:
+    - explicit `project`: the returned id, `alma_thread_wait` and `alma_thread_messages`
+      on that same id gave the marker; the thread read-back had the requested workspace,
+      the requested model, `isGenerating=false` and no tool calls.
+    - `project` omitted with `$ALMA_THREAD_ID` set to a caller in that project: the new
+      thread landed in the caller's workspace (its first user message records
+      `fromThreadId`), the prompt containing literal `--file` and `--model` was stored
+      verbatim, the model matched, and the final reply was the marker.
+    The transcripts are kept in the ignored `.local/` as `bridge-0.41.0-*.log`.
+  - From a newly opened agent that Orca launched, through the bridge registered locally on
+    that machine (an independent registration, not the plugin's `mcpServers` contribution):
+    the first `alma_thread_spawn` request fixed Mint DeepSeek V4.1 Flash and named the target
+    workspace; the spawn receipt matched that thread and model; `alma_thread_wait` and
+    `alma_thread_messages` on the same thread returned the marker. Per-message metadata has
+    no `model` field, and the development host's default is the same model, so this run
+    does not independently prove the model was forced rather than defaulted; no switch to a
+    different model was exercised.
 
 ### 0.40.0 — task-graph write operations
 
@@ -2646,7 +2767,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0` and `v0.40.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0` and `v0.41.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

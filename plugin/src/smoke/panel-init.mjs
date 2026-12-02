@@ -505,6 +505,60 @@ const shim = (mode, config = {}) => `(() => {
         ]
         window.__smoke.boardCardRequests ||= 0
         window.__smoke.boardRemoves ||= []
+        // Board writes answer the way the worker does: the panel sends a project folder as cwd,
+        // never a herdr workspace, and a duplicate name is Alma's exists refusal. A held write keeps
+        // its promise open so a check can close and reopen the dialog before it settles.
+        window.__smoke.boardWriteHold ||= ''
+        window.__smoke.boardWriteFail ??= false
+        const holdBoardWrite = apply => {
+          if (window.__smoke.boardWriteHold !== name) return apply()
+          return new Promise((resolve, reject) => {
+            window.__smoke.boardWriteSettled = false
+            window.__smoke.boardWriteRelease = () => {
+              try {
+                if (window.__smoke.boardWriteFail) throw new Error('看板写入被 Alma 拒绝')
+                resolve(apply())
+              } catch (error) { reject(error) }
+              // The panel's catch/finally run first; this timer only tells the check when it can look.
+              setTimeout(() => { window.__smoke.boardWriteSettled = true }, 0)
+            }
+          })
+        }
+        window.__smoke.boardCreates ||= []
+        if (name === 'alma.board.create') {
+          window.__smoke.boardCreates.push(input)
+          return holdBoardWrite(() => {
+            if (window.__smoke.boards.some(board => board.name.toLowerCase() === String(input?.name).toLowerCase())) throw new Error('已有同名看板「' + input?.name + '」')
+            window.__smoke.boardSeq = (window.__smoke.boardSeq || 2) + 1
+            const board = {
+              id: 'b' + window.__smoke.boardSeq, name: input?.name, parallel: 0, follow: false, agent: null, workspace: null,
+              updatedAt: '2026-12-03T00:00:00Z', counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 }
+            }
+            window.__smoke.boards.push(board)
+            return board
+          })
+        }
+        window.__smoke.boardRenames ||= []
+        if (name === 'alma.board.rename') {
+          window.__smoke.boardRenames.push(input)
+          return holdBoardWrite(() => {
+            const board = window.__smoke.boards.find(item => item.id === input?.boardId)
+            if (!board) throw new Error('看板不存在或已被删除')
+            if (window.__smoke.boards.some(item => item.id !== board.id && item.name.toLowerCase() === String(input?.name).toLowerCase())) throw new Error('已有同名看板「' + input?.name + '」')
+            board.name = input.name
+            return board
+          })
+        }
+        window.__smoke.boardDeletes ||= []
+        if (name === 'alma.board.delete') {
+          window.__smoke.boardDeletes.push(input)
+          return holdBoardWrite(() => {
+            const index = window.__smoke.boards.findIndex(item => item.id === input?.boardId)
+            if (index < 0) throw new Error('看板不存在或已被删除')
+            window.__smoke.boards.splice(index, 1)
+            return { boardId: input.boardId }
+          })
+        }
         if (name === 'alma.boards') return { boards: window.__smoke.boards }
         if (name === 'alma.board.cards') {
           window.__smoke.boardCardRequests += 1
@@ -2893,8 +2947,14 @@ async function checkBoards() {
   const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
   try {
     await page.goto(`${origin}/chat.html?mode=boards`, { waitUntil: 'load' })
-    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    // A board is created for the current project, so this frame needs one selected. A second project
+    // is in the catalog to prove a form opened for one cannot submit after a switch to the other.
+    await page.evaluate(() => window.__smoke.pushCatalog([], [
+      { id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false },
+      { id: 'w2', name: 'Other project', path: '/tmp/other-project', default: false, extra: false }
+    ]))
     await page.click('#show-explorer')
+    await page.locator('.project-row', { hasText: 'Smoke project' }).click()
     await page.click('#open-orchestration')
     const loaded = await page.waitForFunction(() => document.querySelectorAll('#boards-list .board-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!loaded) return fail('the boards did not load into the dialog')
@@ -3105,6 +3165,195 @@ async function checkBoards() {
       return !item?.textContent.includes('发布 0.18.0')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!removed) return fail('the deleted card stayed on the board')
+    // 新建看板 is scoped to the selected project: its form names the folder the board will run in,
+    // refuses an empty or duplicate name, and only a save Alma accepted closes it.
+    await page.waitForSelector('.board-create-open', { state: 'visible', timeout: 5000 })
+    const target = (await page.textContent('.board-target')) || ''
+    if (!target.includes('Smoke project') || !target.includes('/tmp/smoke-project')) return fail(`the create target reads ${JSON.stringify(target)}`)
+    await page.click('.board-create-open')
+    await page.waitForSelector('.board-create-form', { state: 'visible', timeout: 5000 })
+    await page.click('.board-create-submit')
+    if (!((await page.textContent('.board-create-form .dialog-error')) || '').includes('先写下看板名称')) return fail('an empty board name was accepted')
+    if ((await page.evaluate(() => (window.__smoke.boardCreates || []).length)) !== 0) return fail('an empty board name reached the worker')
+    // The form is pinned to the project that opened it. Both projects stay in the catalog, so the
+    // old folder still exists after a switch; submitting must still refuse to create it there.
+    await page.evaluate(() => {
+      [...document.querySelectorAll('.project-row')].find(node => node.textContent.includes('Other project'))?.click()
+    })
+    const switched = await page.waitForFunction(() => (document.querySelector('#project-name')?.textContent || '').includes('Other project'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!switched) return fail('the project did not switch while the create form was open')
+    await page.fill('.board-create-name', '切项目看板')
+    const switchMark = await page.evaluate(() => window.__smoke.requests().length)
+    await page.click('.board-create-submit')
+    const refusedSwitch = await page.waitForFunction(() => {
+      const error = document.querySelector('.board-create-form .dialog-error')
+      return !error?.hidden && error.textContent.includes('项目已切换')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!refusedSwitch) return fail('a create after switching projects was accepted')
+    const switchCreates = await page.evaluate(mark => window.__smoke.requests().slice(mark).filter(([name]) => name === 'alma.board.create').length, switchMark)
+    if (switchCreates !== 0) return fail('a create was sent to the project that opened the form')
+    if ((await page.inputValue('.board-create-name')) !== '切项目看板') return fail('a refused switch dropped the typed name')
+    // Back to the project the form was opened for: the same form may now submit.
+    await page.evaluate(() => {
+      [...document.querySelectorAll('.project-row')].find(node => node.textContent.includes('Smoke project'))?.click()
+    })
+    const switchedBack = await page.waitForFunction(() => (document.querySelector('#project-name')?.textContent || '').includes('Smoke project'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!switchedBack) return fail('the project did not switch back')
+    await page.fill('.board-create-name', '发布看板')
+    await page.click('.board-create-submit')
+    const duplicateCreate = await page.waitForFunction(() => {
+      const error = document.querySelector('.board-create-form .dialog-error')
+      return !error?.hidden && error.textContent.includes('已有同名看板')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!duplicateCreate) return fail('a duplicate board name did not show the refusal')
+    if ((await page.inputValue('.board-create-name')) !== '发布看板') return fail('a refused create dropped the typed name')
+    if ((await page.evaluate(() => (window.__smoke.boardCreates || []).length)) !== 1) return fail('a duplicate create was not sent exactly once')
+    if ((await page.locator('#boards-list .board-item').count()) !== 2) return fail('a refused create added a board')
+    await page.fill('.board-create-name', '  新看板  ')
+    await page.click('.board-create-submit')
+    const createdSeen = await page.waitForFunction(() => (window.__smoke.boardCreates || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!createdSeen) return fail('the new board did not reach the worker')
+    const createCall = (await page.evaluate(() => window.__smoke.boardCreates || []))[1]
+    if (createCall?.name !== '新看板' || createCall?.cwd !== '/tmp/smoke-project' || 'workspace' in createCall) return fail(`create sent ${JSON.stringify(createCall)}`)
+    const createdRow = page.locator('#boards-list .board-item', { hasText: '新看板' })
+    await createdRow.waitFor({ state: 'visible', timeout: 5000 })
+    if (await page.locator('.board-create-form').count()) return fail('the create form stayed open after saving')
+    if ((await page.textContent('#boards-heading')) !== '看板 · 3') return fail('the created board was not counted')
+    // 改名 prefills the current name and warns that Alma can auto-start To-do cards on boards that
+    // run them. Only one form is open at a time; opening another board's form retargets it.
+    const b1Row = page.locator('#boards-list .board-item', { hasText: '发布看板' })
+    const b2Row = page.locator('#boards-list .board-item', { hasText: '空看板' })
+    await b1Row.locator('.board-rename-open').click()
+    await page.waitForSelector('.board-rename-form', { state: 'visible', timeout: 5000 })
+    if ((await page.inputValue('.board-rename-name')) !== '发布看板') return fail('the rename form did not prefill the board name')
+    if (!((await page.textContent('.board-rename-form .project-hint')) || '').includes('可能立刻启动')) return fail('the rename warning does not mention Alma auto-start')
+    await b2Row.locator('.board-rename-open').click()
+    if ((await page.locator('.board-rename-form').count()) !== 1) return fail('more than one rename form opened')
+    if ((await page.inputValue('.board-rename-name')) !== '空看板') return fail('the second rename form did not target its own board')
+    await page.click('.board-rename-cancel')
+    if ((await page.evaluate(() => (window.__smoke.boardRenames || []).length)) !== 0) return fail('取消 sent a rename')
+    await createdRow.locator('.board-rename-open').click()
+    await page.waitForSelector('.board-rename-form', { state: 'visible', timeout: 5000 })
+    if (!((await page.textContent('.board-rename-form .project-hint')) || '').includes('不会自动启动')) return fail('a parallel-0 board still warns about auto-start')
+    await page.click('.board-rename-submit')
+    if (!((await page.textContent('.board-rename-form .dialog-error')) || '').includes('名称没有变化')) return fail('an unchanged rename was accepted')
+    if ((await page.evaluate(() => (window.__smoke.boardRenames || []).length)) !== 0) return fail('an unchanged rename reached the worker')
+    await page.fill('.board-rename-name', '发布看板')
+    await page.click('.board-rename-submit')
+    const duplicateRename = await page.waitForFunction(() => {
+      const error = document.querySelector('.board-rename-form .dialog-error')
+      return !error?.hidden && error.textContent.includes('已有同名看板')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!duplicateRename) return fail('a duplicate rename did not show the refusal')
+    if ((await page.inputValue('.board-rename-name')) !== '发布看板') return fail('a refused rename dropped the typed name')
+    if ((await page.evaluate(() => (window.__smoke.boardRenames || []).length)) !== 1) return fail('a duplicate rename was not sent exactly once')
+    await page.fill('.board-rename-name', '改名的看板')
+    await page.click('.board-rename-submit')
+    const renamedSeen = await page.waitForFunction(() => (window.__smoke.boardRenames || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!renamedSeen) return fail('the rename did not reach the worker')
+    const renameCall = (await page.evaluate(() => window.__smoke.boardRenames || []))[1]
+    if (renameCall?.boardId !== 'b3' || renameCall?.name !== '改名的看板') return fail(`rename sent ${JSON.stringify(renameCall)}`)
+    if (await page.locator('.board-rename-form').count()) return fail('the rename form stayed open after saving')
+    const renamedRow = page.locator('#boards-list .board-item', { hasText: '改名的看板' })
+    await renamedRow.waitFor({ state: 'visible', timeout: 5000 })
+    // Arming another board disarms the first; only the armed board draws a confirmation.
+    await b1Row.locator('.board-delete-open').click()
+    if ((await b1Row.locator('.board-delete-confirm').count()) !== 1) return fail('the first click did not arm the board')
+    if ((await page.evaluate(() => (window.__smoke.boardDeletes || []).length)) !== 0) return fail('the first click deleted the board')
+    await b2Row.locator('.board-delete-open').click()
+    if ((await page.locator('.board-delete-confirm').count()) !== 1) return fail('two boards were armed at once')
+    if (!((await page.textContent('.board-delete-confirm .board-delete-text')) || '').includes('空看板')) return fail('the confirmation belongs to another board')
+    if (await b1Row.locator('.board-delete-confirm').count()) return fail('the first armed board kept its confirmation')
+    if ((await b1Row.locator('.board-delete-open').textContent()) !== '删除') return fail('the first board stayed armed')
+    await page.click('.board-delete-cancel')
+    if (await page.locator('.board-delete-confirm').count()) return fail('取消 kept the confirmation')
+    await renamedRow.locator('.board-delete-open').click()
+    const warning = (await renamedRow.locator('.board-delete-text').textContent()) || ''
+    for (const part of ['改名的看板', '0 张卡片', '附件', '运行中的聊天', '不能撤销']) {
+      if (!warning.includes(part)) return fail(`the delete warning misses ${part}: ${warning}`)
+    }
+    if ((await page.evaluate(() => (window.__smoke.boardDeletes || []).length)) !== 0) return fail('the first click deleted the board')
+    await page.click('.board-delete-submit')
+    const deletedSeen = await page.waitForFunction(() => (window.__smoke.boardDeletes || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!deletedSeen) return fail('the second click did not delete the board')
+    const deleteCall = (await page.evaluate(() => window.__smoke.boardDeletes || []))[0]
+    if (deleteCall?.boardId !== 'b3') return fail(`delete sent ${JSON.stringify(deleteCall)}`)
+    const boardGone = await page.waitForFunction(() => !document.querySelector('#boards-list')?.textContent.includes('改名的看板'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!boardGone) return fail('the deleted board stayed in the list')
+    if ((await page.textContent('#boards-heading')) !== '看板 · 2') return fail('the deleted board was still counted')
+    // Closing and reopening the dialog retires a board write still in flight: its late failure must
+    // not clear the draft, re-enable/disable the wrong control or show its error in the new form.
+    await page.evaluate(() => { window.__smoke.boardWriteHold = 'alma.board.create'; window.__smoke.boardWriteFail = true })
+    await page.click('.board-create-open')
+    await page.waitForSelector('.board-create-form', { state: 'visible', timeout: 5000 })
+    await page.fill('.board-create-name', '慢看板')
+    await page.click('.board-create-submit')
+    const heldCreate = await page.waitForFunction(() => (window.__smoke.boardCreates || []).length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heldCreate) return fail('the delayed create did not reach the worker')
+    await page.click('#close-orchestration')
+    await page.click('#open-orchestration')
+    await page.waitForSelector('.board-create-open', { state: 'visible', timeout: 5000 })
+    await page.click('.board-create-open')
+    await page.waitForSelector('.board-create-form', { state: 'visible', timeout: 5000 })
+    await page.fill('.board-create-name', '新草稿')
+    await page.evaluate(() => window.__smoke.boardWriteRelease())
+    const createSettled = await page.waitForFunction(() => window.__smoke.boardWriteSettled === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!createSettled) return fail('the delayed create never settled')
+    if ((await page.locator('.board-create-form').count()) !== 1) return fail('the delayed create closed or duplicated the reopened form')
+    if ((await page.inputValue('.board-create-name')) !== '新草稿') return fail('the delayed create cleared the new draft')
+    if (await page.locator('.board-create-form .dialog-error').isVisible()) return fail('the delayed create showed its error in the new form')
+    if (await page.locator('.board-create-submit').isDisabled()) return fail('the delayed create left the new form busy')
+    await page.click('.board-create-cancel')
+    if (await page.locator('.board-create-form').count()) return fail('取消 kept the reopened create form')
+    await page.evaluate(() => { window.__smoke.boardWriteHold = ''; window.__smoke.boardWriteFail = false })
+    // A delayed rename that does succeed must likewise leave the form opened after the reopen alone;
+    // only the board list is refreshed, and the new form keeps its own target and draft.
+    await page.evaluate(() => { window.__smoke.boardWriteHold = 'alma.board.rename'; window.__smoke.boardWriteFail = false })
+    await b1Row.locator('.board-rename-open').click()
+    await page.waitForSelector('.board-rename-form', { state: 'visible', timeout: 5000 })
+    await page.fill('.board-rename-name', '延迟改名')
+    await page.click('.board-rename-submit')
+    const heldRename = await page.waitForFunction(() => (window.__smoke.boardRenames || []).length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heldRename) return fail('the delayed rename did not reach the worker')
+    await page.click('#close-orchestration')
+    await page.click('#open-orchestration')
+    await page.waitForSelector('.board-create-open', { state: 'visible', timeout: 5000 })
+    await b2Row.locator('.board-rename-open').click()
+    await page.waitForSelector('.board-rename-form', { state: 'visible', timeout: 5000 })
+    await page.fill('.board-rename-name', '第二块草稿')
+    await page.evaluate(() => window.__smoke.boardWriteRelease())
+    const renameSettled = await page.waitForFunction(() => window.__smoke.boardWriteSettled === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!renameSettled) return fail('the delayed rename never settled')
+    if ((await page.locator('.board-rename-form').count()) !== 1) return fail('the delayed rename closed or duplicated the reopened form')
+    if ((await page.inputValue('.board-rename-name')) !== '第二块草稿') return fail('the delayed rename cleared the new draft')
+    if (await page.locator('.board-rename-form .dialog-error').isVisible()) return fail('the delayed rename showed an error in the new form')
+    if (await page.locator('.board-rename-submit').isDisabled()) return fail('the delayed rename left the new form busy')
+    await page.click('.board-rename-cancel')
+    if (await page.locator('.board-rename-form').count()) return fail('取消 kept the reopened rename form')
+    const delayedRenameSeen = await page.waitForFunction(() => document.querySelector('#boards-list')?.textContent.includes('延迟改名'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!delayedRenameSeen) return fail('the delayed rename did not refresh the list')
+    await page.evaluate(() => { window.__smoke.boardWriteHold = ''; window.__smoke.boardWriteFail = false })
+    // A delayed delete failure must not disarm or error the board armed in the reopened dialog.
+    await page.evaluate(() => { window.__smoke.boardWriteHold = 'alma.board.delete'; window.__smoke.boardWriteFail = true })
+    await page.locator('#boards-list .board-item', { hasText: '延迟改名' }).locator('.board-delete-open').click()
+    await page.click('.board-delete-submit')
+    const heldDelete = await page.waitForFunction(() => (window.__smoke.boardDeletes || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heldDelete) return fail('the delayed delete did not reach the worker')
+    await page.click('#close-orchestration')
+    await page.click('#open-orchestration')
+    await page.waitForSelector('.board-create-open', { state: 'visible', timeout: 5000 })
+    await b2Row.locator('.board-delete-open').click()
+    if ((await page.locator('.board-delete-confirm').count()) !== 1) return fail('the reopened dialog did not arm the board again')
+    await page.evaluate(() => window.__smoke.boardWriteRelease())
+    const deleteSettled = await page.waitForFunction(() => window.__smoke.boardWriteSettled === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!deleteSettled) return fail('the delayed delete never settled')
+    if ((await page.locator('.board-delete-confirm').count()) !== 1) return fail('the delayed delete disarmed or duplicated the reopened confirmation')
+    if (!((await page.textContent('.board-delete-confirm .board-delete-text')) || '').includes('空看板')) return fail('the delayed delete retargeted the reopened confirmation')
+    if (await page.locator('.board-delete-confirm .dialog-error').isVisible()) return fail('the delayed delete showed its error in the new confirmation')
+    if (await page.locator('.board-delete-submit').isDisabled()) return fail('the delayed delete left the new confirmation busy')
+    await page.click('.board-delete-cancel')
+    if (await page.locator('.board-delete-confirm').count()) return fail('取消 kept the reopened confirmation')
+    await page.evaluate(() => { window.__smoke.boardWriteHold = ''; window.__smoke.boardWriteFail = false })
     // An empty list explains itself.
     await page.evaluate(() => { window.__smoke.boards.length = 0 })
     await page.click('#orchestration-refresh')
@@ -3113,19 +3362,24 @@ async function checkBoards() {
     // Only the board reads, the three writes and the one card screen went out; nothing else moved.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const boardRoutes = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
-    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.edit,alma.board.move,alma.board.remove,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
+    if (boardRoutes.sort().join(',') !== 'alma.board.add,alma.board.cards,alma.board.create,alma.board.delete,alma.board.edit,alma.board.move,alma.board.remove,alma.board.rename,alma.board.run,alma.board.send,alma.boards') return fail(`unexpected board requests ${boardRoutes.join(',')}`)
     if (requests.filter(name => name === 'alma.board.move').length !== 1) return fail('the card was not moved exactly once')
     if (requests.filter(name => name === 'alma.board.run').length !== 1) return fail('the card was not started exactly once')
     if (requests.filter(name => name === 'alma.board.add').length !== 1) return fail('the card was not added exactly once')
     if (requests.filter(name => name === 'alma.board.send').length !== 1) return fail('the card was not sent work exactly once')
     if (requests.filter(name => name === 'alma.board.edit').length !== 2) return fail('the card was not edited exactly twice')
     if (requests.filter(name => name === 'alma.board.remove').length !== 1) return fail('the card was not deleted exactly once')
+    if (requests.filter(name => name === 'alma.board.create').length !== 3) return fail('the refused, saved and delayed creates did not each go out once')
+    if (requests.filter(name => name === 'alma.board.rename').length !== 3) return fail('the refused, saved and delayed renames did not each go out once')
+    if (requests.filter(name => name === 'alma.board.delete').length !== 2) return fail('the saved and delayed deletes did not each go out once')
     if (requests.filter(name => name === 'alma.herdr.read').length !== 1) return fail('the card screen was not read exactly once')
-    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
+    // The board writes are the only writes this check expects; the filter would otherwise catch
+    // their `create`/`delete` names as unrelated mutations.
+    const mutating = requests.filter(name => !name.startsWith('alma.board.') && /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
     if (mutating.length) return fail(`an unexpected write was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send, one edit and one refused save with the draft kept across collapse, one two-click delete and cached collapse`)
+    console.log(`ok    ${label}: counts, needs-you, columns, a card's screen, one move, a two-click run, one added card, one send, one edit and one refused save with the draft kept across collapse, one two-click delete, a project-scoped create with a duplicate refusal, a rename that retargets between boards and a two-click delete with its consequences, and cached collapse`)
   } finally {
     if (errors.length) {
       failed = true
