@@ -316,13 +316,17 @@ export type AlmaHerdrWorkspaces = {
   workspaces: AlmaHerdrWorkspace[]
 }
 // What Alma reports after opening a chat or handing a task to one. `reused` means a free pane in
-// the workspace took the task instead of a new one being opened.
+// the workspace took the task instead of a new one being opened. `followed` says Alma's personal
+// agent is now watching the chat; `notFollowed` is the reason when a thread was offered but Alma
+// refused it, or null when no follow was asked for (or it succeeded).
 export type AlmaHerdrLaunch = {
   paneId: string | null
   workspaceId: string | null
   workspace: string | null
   agent: string | null
   reused: boolean
+  followed: boolean
+  notFollowed: string | null
 }
 // One pane's current screen, as herdr reports it (the panel strips terminal escapes before drawing).
 export type AlmaHerdrScreen = {
@@ -345,6 +349,15 @@ export type AlmaHerdrClose = {
 }
 // Whether Alma's personal agent is now following a chat until the task it was told about is done.
 export type AlmaHerdrFollow = { paneId: string; followed: boolean }
+// The Alma conversations that may follow a herdr chat. Eligibility is Alma's own rule: the personal
+// assistant's main thread, or a personal-run thread whose parent is that main thread. The panel
+// never offers another conversation, and the worker does not guess: `kind` is only a label.
+export type AlmaHerdrFollowTarget = {
+  threadId: string
+  title: string
+  kind: 'main' | 'run'
+}
+export type AlmaHerdrFollowTargets = { threads: AlmaHerdrFollowTarget[] }
 // A choice waiting on a chat's screen, and what Alma answered. `checked` is the current mark on a
 // multi-select choice, or null when the prompt is a single choice.
 export type AlmaHerdrAnswerOption = { number: number; label: string; checked: boolean | null }
@@ -654,8 +667,11 @@ export type AlmaRequests = {
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
   'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }
+  // The conversations Alma will accept as the follower for a chat: its personal assistant's main
+  // thread and the personal runs parented to it. Read before a follow is offered or sent.
+  'alma.herdr.followTargets': { input: Record<string, never>; output: AlmaHerdrFollowTargets }
   'alma.herdr.new': {
-    input: { workspace: string; text: string; agent?: string; title?: string }
+    input: { workspace: string; text: string; agent?: string; title?: string; threadId?: string }
     output: AlmaHerdrLaunch
   }
   'alma.herdr.read': { input: { paneId: string }; output: AlmaHerdrScreen }
@@ -665,7 +681,11 @@ export type AlmaRequests = {
     output: AlmaHerdrAnswer
   }
   'alma.herdr.close': { input: { paneId: string }; output: AlmaHerdrClose }
-  'alma.herdr.follow': { input: { paneId: string; task?: string; stop?: boolean }; output: AlmaHerdrFollow }
+  'alma.herdr.follow': {
+    // `threadId` is the Alma conversation the person picked; stopping needs only the pane.
+    input: { paneId: string; threadId?: string; task?: string; stop?: boolean }
+    output: AlmaHerdrFollow
+  }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

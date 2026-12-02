@@ -70,8 +70,10 @@ const state = {
     // messaged, ended or killed from here.
     swarms: null, swarmLoading: false, swarmError: '',
     // Herdr's workspaces and the chats in them, also read-only. `herdrOpen` says which workspace is
-    // expanded; a workspace's chats stay cached when it collapses.
-    herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}, herdrSaving: false
+    // expanded; a workspace's chats stay cached when it collapses. `herdrTargets` is the small list
+    // of Alma conversations that may follow a chat; it is read lazily, not on every poll.
+    herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}, herdrSaving: false,
+    herdrTargets: null, herdrTargetsLoading: false, herdrTargetsError: ''
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -1748,6 +1750,9 @@ let confirmStopTimer = 0
 let boardConfirmTimer = 0
 let boardRemoveTimer = 0
 let herdrCloseTimer = 0
+// One roster read at a time: a second caller during a refresh shares the answer instead of asking
+// Alma twice, and board screens can wait for it before deciding whether a chat is followed.
+let herdrLoadPromise = null
 
 const formatMoment = value => {
   if (!value) return ''
@@ -2620,18 +2625,142 @@ function renderHerdr() {
 
 async function loadHerdr() {
   const dialogState = state.orchestrationDialog
-  if (dialogState.herdrLoading) return
+  if (herdrLoadPromise) return herdrLoadPromise
   dialogState.herdrLoading = true
   dialogState.herdrError = ''
   renderHerdr()
+  herdrLoadPromise = (async () => {
+    try {
+      dialogState.herdr = await call('alma.herdr.workspaces')
+    } catch (error) {
+      dialogState.herdrError = `读取终端会话失败：${errorText(error)}`
+    } finally {
+      dialogState.herdrLoading = false
+      renderHerdr()
+    }
+    return dialogState.herdr
+  })()
   try {
-    dialogState.herdr = await call('alma.herdr.workspaces')
-  } catch (error) {
-    dialogState.herdrError = `读取终端会话失败：${errorText(error)}`
+    return await herdrLoadPromise
   } finally {
-    dialogState.herdrLoading = false
-    renderHerdr()
+    herdrLoadPromise = null
   }
+}
+
+// A board card carries no `followed` of its own; the herdr roster behind the dialog does, and it
+// is the same source that marks a chat `跟随中` in the 终端会话 list.
+function findHerdrChat(paneId) {
+  const workspaces = state.orchestrationDialog.herdr?.workspaces || []
+  for (const workspace of workspaces) {
+    const chat = workspace.chats.find(item => item.paneId === paneId)
+    if (chat) return chat
+  }
+  return null
+}
+
+function herdrTargetThreads() {
+  return state.orchestrationDialog.herdrTargets?.threads || []
+}
+
+// Alma only accepts its personal assistant's main thread or a personal run parented to it. The
+// selects are built from that answer, never from the panel's guess; an empty list is a real answer
+// and is explained rather than silently leaving the person with a dead button.
+function fillHerdrTargetSelect(select, allowNone) {
+  const dialogState = state.orchestrationDialog
+  const previous = select.value
+  const threads = herdrTargetThreads()
+  const loading = dialogState.herdrTargetsLoading && !threads.length
+  const options = []
+  if (allowNone) {
+    const option = make('option', !loading && !threads.length && dialogState.herdrTargetsError
+      ? '不跟随（无法读取 Alma 会话）'
+      : !loading && !threads.length
+        ? '不跟随（没有可跟随的 Alma 会话）'
+        : '不跟随')
+    option.value = ''
+    options.push(option)
+  } else if (loading) {
+    const option = make('option', '正在读取可跟随的 Alma 会话…')
+    option.value = ''
+    options.push(option)
+  } else if (!threads.length) {
+    const option = make('option', dialogState.herdrTargetsError
+      ? '无法读取可跟随的 Alma 会话'
+      : '没有可跟随的 Alma 会话')
+    option.value = ''
+    options.push(option)
+  } else {
+    // Following carries a thread to Alma, so the person must pick one; do not silently default to
+    // the main thread or a run the panel guessed.
+    const option = make('option', '选择一个可跟随的 Alma 会话')
+    option.value = ''
+    options.push(option)
+  }
+  for (const target of threads) {
+    const option = make('option', `${target.kind === 'main' ? '个人助手' : '后台运行'} · ${target.title}`)
+    option.value = target.threadId
+    options.push(option)
+  }
+  select.replaceChildren(...options)
+  if (options.some(option => option.value === previous)) select.value = previous
+  else if (options.length) select.value = options[0].value
+}
+
+function renderHerdrTargetHints() {
+  const dialogState = state.orchestrationDialog
+  const threads = herdrTargetThreads()
+  const loading = dialogState.herdrTargetsLoading && !threads.length
+  const error = dialogState.herdrTargetsError
+  const followHint = loading
+    ? '正在读取可跟随的 Alma 会话…'
+    : error
+      ? `读取可跟随的 Alma 会话失败：${error}`
+      : threads.length
+        ? '先选择一个 Alma 会话。跟随由 Alma 的个人助手发起；也可以选择它名下的后台运行，Alma 拒绝时会说明原因。'
+        : 'Alma 还没有可跟随的个人助手会话。先在 Alma 里设置个人助手，再回来跟随。'
+  $('herdr-follow-target-hint').textContent = followHint
+  const newHint = loading
+    ? '正在读取可跟随的 Alma 会话…'
+    : error
+      ? `读取可跟随的 Alma 会话失败：${error}；仍可只启动终端会话。`
+      : threads.length
+        ? '跟随是可选的：选一个 Alma 会话后，Alma 会在启动后跟着这个终端会话。'
+        : '没有可跟随的 Alma 会话；这次只会启动终端会话。'
+  $('herdr-new-target-hint').textContent = newHint
+}
+
+async function loadHerdrTargets() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.herdrTargetsLoading) return
+  dialogState.herdrTargetsLoading = true
+  dialogState.herdrTargetsError = ''
+  fillHerdrTargetSelect($('herdr-follow-thread'), false)
+  fillHerdrTargetSelect($('herdr-new-thread'), true)
+  renderHerdrTargetHints()
+  try {
+    dialogState.herdrTargets = await call('alma.herdr.followTargets')
+  } catch (error) {
+    dialogState.herdrTargets = { threads: [] }
+    dialogState.herdrTargetsError = errorText(error)
+  } finally {
+    dialogState.herdrTargetsLoading = false
+    fillHerdrTargetSelect($('herdr-follow-thread'), false)
+    fillHerdrTargetSelect($('herdr-new-thread'), true)
+    renderHerdrTargetHints()
+  }
+}
+
+// A board card can be opened before the roster read has landed. Once it does, adopt the roster's
+// followed flag so an already-followed chat opens with 取消跟随 instead of the follow form.
+async function refreshHerdrScreenFollow(paneId) {
+  if (state.orchestrationDialog.herdr) return
+  await loadHerdr()
+  const screen = state.herdrScreen
+  if (screen.paneId !== paneId || screen.following) return
+  const chat = findHerdrChat(paneId)
+  if (!chat) return
+  screen.followed = chat.followed === true
+  renderHerdrScreen()
 }
 
 // Launching a chat is the one herdr write here. The form only offers workspaces Alma already has,
@@ -2660,6 +2789,14 @@ function openHerdrForm() {
     return option
   })
   agentSelect.replaceChildren(...options)
+  // Alma needs an explicit conversation to follow, and it will refuse one outside its personal
+  // assistant. The list is read lazily here; 不跟随 is the default so a launch never follows by
+  // accident.
+  if (!dialogState.herdrTargets && !dialogState.herdrTargetsLoading) void loadHerdrTargets()
+  else {
+    fillHerdrTargetSelect($('herdr-new-thread'), true)
+    renderHerdrTargetHints()
+  }
   showHerdrFormError('')
   $('herdr-form').hidden = false
   $('herdr-new').hidden = true
@@ -2688,13 +2825,18 @@ async function launchHerdr() {
   }
   const agent = $('herdr-agent').value
   const title = $('herdr-title').value.trim()
+  const threadId = $('herdr-new-thread').value
   dialogState.herdrSaving = true
   $('herdr-start').disabled = true
   try {
-    const result = await call('alma.herdr.new', { workspace, text: task, ...(agent && { agent }), ...(title && { title }) })
+    const result = await call('alma.herdr.new', { workspace, text: task, ...(agent && { agent }), ...(title && { title }), ...(threadId && { threadId }) })
     dialogState.herdrOpen[result.workspaceId || workspace] = true
     closeHerdrForm()
     await loadHerdr()
+    if (threadId) {
+      if (result.followed) showFeedback('已启动终端会话，Alma 开始跟随')
+      else if (result.notFollowed) showFeedback(`已启动终端会话，但 Alma 没有跟随：${result.notFollowed}`)
+    }
   } catch (error) {
     showHerdrFormError(errorText(error))
   } finally {
@@ -2744,6 +2886,9 @@ function renderHerdrScreen() {
   $('herdr-answer-next').hidden = !nextText
   // Following is offered to an agent chat until Alma's personal agent is already watching it.
   $('herdr-follow-form').hidden = !screen.agent || screen.followed
+  // A board card opens without the target list; read it the first time a follow form is actually
+  // shown (for example after 取消跟随) so the select is never an empty dead end.
+  if (!screen.followed && screen.agent && !state.orchestrationDialog.herdrTargets && !state.orchestrationDialog.herdrTargetsLoading) void loadHerdrTargets()
   $('herdr-follow-error').textContent = screen.followError
   $('herdr-follow-error').hidden = !screen.followError
   $('herdr-follow').disabled = screen.following
@@ -2840,22 +2985,31 @@ async function answerHerdrChoice(submit) {
   }
 }
 
-// Following hands a chat to Alma's personal agent until the task is done. It needs a pane and what
-// counts as done; stopping only needs the pane and never closes the chat.
+// Following hands a chat to Alma's personal agent until the task is done. It needs a pane, the Alma
+// conversation the person picked, and what counts as done; stopping only needs the pane and never
+// closes the chat.
 async function followHerdrChat() {
   const screen = state.herdrScreen
   if (screen.following) return
   const task = $('herdr-follow-task').value.trim()
+  const threadId = $('herdr-follow-thread').value
   screen.followError = ''
   if (!task) {
     screen.followError = '先写下这个会话在做什么、什么算完成'
     renderHerdrScreen()
     return
   }
+  if (!threadId) {
+    screen.followError = state.orchestrationDialog.herdrTargetsError
+      ? `无法读取可跟随的 Alma 会话：${state.orchestrationDialog.herdrTargetsError}`
+      : '先选择一个可跟随的 Alma 会话'
+    renderHerdrScreen()
+    return
+  }
   screen.following = true
   renderHerdrScreen()
   try {
-    const result = await call('alma.herdr.follow', { paneId: screen.paneId, task })
+    const result = await call('alma.herdr.follow', { paneId: screen.paneId, threadId, task })
     screen.followed = result.followed
     $('herdr-follow-task').value = ''
     showFeedback(result.followed ? 'Alma 开始跟随这个会话' : 'Alma 不再跟随这个会话')
@@ -2924,10 +3078,14 @@ async function requestCloseHerdrChat() {
 
 function openHerdrScreen(chat) {
   const screen = state.herdrScreen
+  const dialogState = state.orchestrationDialog
   clearTimeout(herdrCloseTimer)
+  // A board card's chat object has no `followed`; its pane can still be in the herdr roster, which
+  // is where Alma reports the watch. Resolve from both so a followed card opens with 取消跟随.
+  const rosterChat = findHerdrChat(chat.paneId)
   screen.paneId = chat.paneId
   screen.title = chat.tab
-  screen.agent = chat.agent || null
+  screen.agent = chat.agent || rosterChat?.agent || null
   screen.text = ''
   screen.error = ''
   screen.loading = false
@@ -2936,7 +3094,7 @@ function openHerdrScreen(chat) {
   screen.answering = false
   screen.answerError = ''
   screen.next = null
-  screen.followed = chat.followed === true
+  screen.followed = chat.followed === true || rosterChat?.followed === true
   screen.following = false
   screen.followError = ''
   screen.closing = false
@@ -2946,9 +3104,18 @@ function openHerdrScreen(chat) {
   $('herdr-answer-option').value = ''
   $('herdr-answer-text').value = ''
   $('herdr-follow-task').value = ''
+  if (!screen.followed) {
+    if (!dialogState.herdrTargets && !dialogState.herdrTargetsLoading) void loadHerdrTargets()
+    else {
+      fillHerdrTargetSelect($('herdr-follow-thread'), false)
+      renderHerdrTargetHints()
+    }
+  }
   renderHerdrScreen()
   if (!herdrScreenDialog.open) herdrScreenDialog.showModal()
   void loadHerdrScreen()
+  // If the roster had not arrived when the card was opened, adopt its followed flag once it does.
+  if (!dialogState.herdr) void refreshHerdrScreenFollow(chat.paneId)
 }
 
 function closeHerdrScreen() {
@@ -3099,6 +3266,9 @@ function openOrchestrationDialog() {
   dialogState.swarmError = ''
   dialogState.herdrError = ''
   dialogState.herdrOpen = {}
+  dialogState.herdrTargets = null
+  dialogState.herdrTargetsLoading = false
+  dialogState.herdrTargetsError = ''
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
@@ -3128,6 +3298,9 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.boardAddBusy = false
   state.orchestrationDialog.boardOpen = {}
   state.orchestrationDialog.herdrOpen = {}
+  state.orchestrationDialog.herdrTargets = null
+  state.orchestrationDialog.herdrTargetsLoading = false
+  state.orchestrationDialog.herdrTargetsError = ''
   orchestrationDialog.close()
   $('open-orchestration').focus()
 }
@@ -4669,6 +4842,9 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.boardAddError = ''
   state.orchestrationDialog.boardAddBusy = false
   state.orchestrationDialog.boardOpen = {}
+  state.orchestrationDialog.herdrTargets = null
+  state.orchestrationDialog.herdrTargetsLoading = false
+  state.orchestrationDialog.herdrTargetsError = ''
   closeHerdrForm()
 })
 $('close-project').onclick = closeProjectDialog

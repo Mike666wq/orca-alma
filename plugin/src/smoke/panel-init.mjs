@@ -321,6 +321,15 @@ const shim = mode => `(() => {
         ${mode === 'boards' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // A card's chat is followed by Alma even though the card itself carries no followed flag;
+        // the roster is where the panel learns it before opening the screen.
+        if (name === 'alma.herdr.workspaces') return { workspaces: [
+          { id: 'hc:w1', label: 'Alma-work', folder: '/tmp/alma-work', chats: [
+            { paneId: 'p1', tab: '修复登录', agent: 'claude', status: 'blocked', title: '修复登录', cwd: '/tmp/alma-work', followed: true },
+            { paneId: 'p2', tab: '写文档', agent: 'claude', status: 'working', title: '写文档', cwd: '/tmp/alma-work', followed: false }
+          ] }
+        ] }
+        if (name === 'alma.herdr.followTargets') return { threads: [{ threadId: 'personal', title: 'Smoke 助手', kind: 'main' }] }
         window.__smoke.boards ||= [
           { id: 'b1', name: '发布看板', parallel: 5, follow: false, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-02T09:00:00Z', counts: { todo: 2, doing: 1, review: 0, done: 3, needsYou: 1 } },
           { id: 'b2', name: '空看板', parallel: 0, follow: true, agent: null, workspace: null, updatedAt: null, counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 } }
@@ -388,10 +397,22 @@ const shim = mode => `(() => {
         ]
         window.__smoke.workspaceRequests ||= 0
         if (name === 'alma.herdr.workspaces') { window.__smoke.workspaceRequests += 1; return { workspaces: window.__smoke.workspaces } }
+        // Only these conversations may follow; the main assistant thread and one personal run.
+        window.__smoke.herdrTargets ||= [
+          { threadId: 'personal', title: 'Smoke 助手', kind: 'main' },
+          { threadId: 'run-1', title: '后台写文档', kind: 'run' }
+        ]
+        window.__smoke.followTargetRequests ||= 0
+        if (name === 'alma.herdr.followTargets') {
+          window.__smoke.followTargetRequests += 1
+          return { threads: window.__smoke.herdrTargets }
+        }
+        const followable = threadId => !threadId || window.__smoke.herdrTargets.some(target => target.threadId === threadId)
         window.__smoke.workspaceSeq ||= 0
         if (name === 'alma.herdr.new') {
           const workspace = window.__smoke.workspaces.find(item => item.id === input?.workspace)
           if (!workspace) throw new Error('终端工作区不存在')
+          const followed = Boolean(input?.threadId) && followable(input.threadId)
           const pane = {
             paneId: 'hc:new' + (++window.__smoke.workspaceSeq),
             tab: input?.title || String(input?.text || '').slice(0, 20) || '新会话',
@@ -399,10 +420,14 @@ const shim = mode => `(() => {
             status: 'working',
             title: 'Claude Code',
             cwd: workspace.folder,
-            followed: false
+            followed
           }
           workspace.chats.push(pane)
-          return { paneId: pane.paneId, workspaceId: workspace.id, workspace: workspace.label, agent: pane.agent, reused: false }
+          return {
+            paneId: pane.paneId, workspaceId: workspace.id, workspace: workspace.label, agent: pane.agent, reused: false,
+            followed,
+            notFollowed: input?.threadId && !followed ? '这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随' : null
+          }
         }
         // A screen arrives full of terminal escapes; the panel is expected to clean it for display.
         window.__smoke.herdrReads ||= []
@@ -440,6 +465,10 @@ const shim = mode => `(() => {
           window.__smoke.herdrFollows.push(input)
           const pane = window.__smoke.workspaces.flatMap(item => item.chats).find(chat => chat.paneId === input?.paneId)
           if (!pane) throw new Error('终端会话不存在')
+          if (input?.stop !== true) {
+            if (!input?.threadId) throw new Error('缺少可跟随的 Alma 会话')
+            if (!followable(input.threadId)) throw new Error('这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随')
+          }
           pane.followed = input?.stop !== true
           return { paneId: pane.paneId, followed: pane.followed }
         }
@@ -1868,6 +1897,10 @@ async function checkBoards() {
     await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
     if ((await page.textContent('#herdr-screen-text')) !== 'card screen') return fail('the card chat screen did not render')
     if (await page.locator('#herdr-send-form').isHidden()) return fail('the composer is hidden for a board card chat with an agent')
+    // The card carries no followed flag, but its pane is in the roster; the dialog must open in the
+    // already-followed state instead of offering to follow it again.
+    if (await page.locator('#herdr-follow-form').isVisible()) return fail('a followed board card still offers the follow form')
+    if (await page.locator('#herdr-unfollow').isHidden()) return fail('a followed board card does not offer 取消跟随')
     await page.click('#herdr-screen-close')
     if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the card chat screen did not close')
     // Moving a card sends only its new column and redraws it there.
@@ -2188,12 +2221,15 @@ async function checkHerdr() {
     if (workspaceOptions.join(',') !== 'Alma-work · alma-work,skate-dev') return fail(`the workspace options read ${workspaceOptions.join(',')}`)
     const agentOptions = await page.locator('#herdr-agent option').allTextContents()
     if (agentOptions.join(',') !== 'Alma 默认 agent,claude,codex,pi') return fail(`the agent options read ${agentOptions.join(',')}`)
+    const launchThreadOptions = await page.locator('#herdr-new-thread option').allTextContents()
+    if (launchThreadOptions.join(',') !== '不跟随,个人助手 · Smoke 助手,后台运行 · 后台写文档') return fail(`the launch thread options read ${launchThreadOptions.join(',')}`)
     await page.click('#herdr-start')
     if (!((await page.textContent('#herdr-form-error')) || '').includes('先写下')) return fail('an empty task was accepted')
     const launchRequests = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => name === 'alma.herdr.new'))
     if ((await launchRequests()).length) return fail('an empty task reached the worker')
     await page.selectOption('#herdr-workspace', 'hc:w1')
     await page.selectOption('#herdr-agent', 'codex')
+    await page.selectOption('#herdr-new-thread', 'personal')
     await page.fill('#herdr-title', '新终端')
     await page.fill('#herdr-task', '跑冒烟')
     await page.click('#herdr-start')
@@ -2207,7 +2243,7 @@ async function checkHerdr() {
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!launched) return fail('the launched chat did not appear')
     const launchCall = (await launchRequests())[0]?.[1]
-    if (launchCall?.workspace !== 'hc:w1' || launchCall?.text !== '跑冒烟' || launchCall?.agent !== 'codex' || launchCall?.title !== '新终端') return fail(`launch sent ${JSON.stringify(launchCall)}`)
+    if (launchCall?.workspace !== 'hc:w1' || launchCall?.text !== '跑冒烟' || launchCall?.agent !== 'codex' || launchCall?.title !== '新终端' || launchCall?.threadId !== 'personal') return fail(`launch sent ${JSON.stringify(launchCall)}`)
     // 查看 reads the pane's visible screen, shows it without terminal escapes, and refreshes on demand.
     await page.locator('#herdr-workspaces .herdr-chat-view').first().click()
     const screenShown = await page.waitForFunction(() => {
@@ -2259,22 +2295,30 @@ async function checkHerdr() {
     if (!submitReread) return fail('the screen did not refresh after 提交')
     // Following hands the chat to Alma's personal agent; 取消跟随 takes it back.
     if (await page.locator('#herdr-follow-form').isHidden()) return fail('the follow form is hidden for an agent chat')
+    const followThreadOptions = await page.locator('#herdr-follow-thread option').allTextContents()
+    if (followThreadOptions.join(',') !== '选择一个可跟随的 Alma 会话,个人助手 · Smoke 助手,后台运行 · 后台写文档') return fail(`the follow thread options read ${followThreadOptions.join(',')}`)
+    if ((await page.locator('#herdr-follow-thread').inputValue()) !== '') return fail('a follow thread was preselected')
     await page.click('#herdr-follow')
     if (!((await page.textContent('#herdr-follow-error')) || '').includes('先写下')) return fail('an empty follow task was accepted')
     if ((await page.evaluate(() => (window.__smoke.herdrFollows || []).length)) !== 0) return fail('an empty follow task reached the worker')
+    await page.fill('#herdr-follow-task', '等它跑完测试')
+    await page.click('#herdr-follow')
+    if (!((await page.textContent('#herdr-follow-error')) || '').includes('先选择一个')) return fail('a follow without a chosen Alma thread was accepted')
+    if ((await page.evaluate(() => (window.__smoke.herdrFollows || []).length)) !== 0) return fail('a follow without a chosen Alma thread reached the worker')
+    await page.selectOption('#herdr-follow-thread', 'run-1')
     await page.fill('#herdr-follow-task', '  等它跑完测试  ')
     await page.click('#herdr-follow')
     const followedSeen = await page.waitForFunction(() => (window.__smoke.herdrFollows || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
     if (!followedSeen) return fail('the follow did not reach the worker')
     const followCall = (await page.evaluate(() => window.__smoke.herdrFollows || []))[0]
-    if (followCall?.paneId !== 'hc:t1' || followCall?.task !== '等它跑完测试' || followCall?.stop !== undefined) return fail(`follow sent ${JSON.stringify(followCall)}`)
+    if (followCall?.paneId !== 'hc:t1' || followCall?.threadId !== 'run-1' || followCall?.task !== '等它跑完测试' || followCall?.stop !== undefined) return fail(`follow sent ${JSON.stringify(followCall)}`)
     await page.waitForSelector('#herdr-unfollow', { state: 'visible', timeout: 5000 })
     if (await page.locator('#herdr-follow-form').isVisible()) return fail('the follow form stayed after following')
     await page.click('#herdr-unfollow')
     const unfollowed = await page.waitForFunction(() => (window.__smoke.herdrFollows || []).length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!unfollowed) return fail('取消跟随 did not reach the worker')
     const unfollowCall = (await page.evaluate(() => window.__smoke.herdrFollows || []))[1]
-    if (unfollowCall?.paneId !== 'hc:t1' || unfollowCall?.stop !== true || unfollowCall?.task !== undefined) return fail(`unfollow sent ${JSON.stringify(unfollowCall)}`)
+    if (unfollowCall?.paneId !== 'hc:t1' || unfollowCall?.stop !== true || unfollowCall?.task !== undefined || unfollowCall?.threadId !== undefined) return fail(`unfollow sent ${JSON.stringify(unfollowCall)}`)
     await page.waitForSelector('#herdr-follow-form', { state: 'visible', timeout: 5000 })
     await page.click('#herdr-screen-close')
     if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the screen dialog did not close')
@@ -2307,8 +2351,9 @@ async function checkHerdr() {
     // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.followTargets' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
+    if (herdrRoutes.filter(name => name === 'alma.herdr.followTargets').length !== 1) return fail('the follow targets were not read exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 6) return fail('the screens were not read at each step')
     if (herdrRoutes.filter(name => name === 'alma.herdr.send').length !== 1) return fail('the task was not sent exactly once')

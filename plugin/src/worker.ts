@@ -10,6 +10,7 @@ import type {
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
+  AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1191,17 +1192,92 @@ async function getHerdrWorkspaces(base: string): Promise<AlmaHerdrWorkspaces> {
   }
 }
 
+// Alma lets a herdr chat be followed only from its personal assistant's main thread, or from a
+// personal run whose parent is that main thread. This reads exactly those conversations, so the
+// panel never offers a thread Alma would refuse. A run whose thread is gone, or whose metadata no
+// longer points at the main thread, is left out; the main thread itself is included even if its
+// row cannot be read, because `/api/personal` only reports it after checking that it exists.
+function threadMetadata(row: any): any {
+  const value = row?.metadata
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return null
+    }
+  }
+  return value && typeof value === 'object' ? value : null
+}
+
+async function getHerdrFollowTargets(base: string): Promise<AlmaHerdrFollowTargets> {
+  const overview = await api<any>(base, '/api/personal').catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 503) throw new Error('Alma 的个人助手还没有就绪，暂时无法跟随终端会话')
+    throw error
+  })
+  const mainId = text(overview?.threadId).trim()
+  if (!mainId || !threadIdPattern.test(mainId)) return { threads: [] }
+
+  // The runs list is a convenience, not a requirement: without it the main thread still follows.
+  const listed = await api<any>(base, '/api/personal/runs?limit=20').catch(() => null)
+  const runs = Array.isArray(listed?.runs) ? listed.runs : []
+  const runTargets: { threadId: string; title: string }[] = []
+  for (const run of runs) {
+    const threadId = text(run?.threadId).trim()
+    if (!threadId || threadId === mainId || !threadIdPattern.test(threadId) || runTargets.some(target => target.threadId === threadId)) continue
+    runTargets.push({ threadId, title: text(run?.title).trim() })
+  }
+
+  const ids = [mainId, ...runTargets.map(target => target.threadId)]
+  const rows = await api<any>(base, `/api/threads?ids=${encodeURIComponent(ids.join(','))}`).catch(() => null)
+  const byId = new Map<string, any>()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = text(row?.id).trim()
+    if (id) byId.set(id, row)
+  }
+  const titleOf = (row: any) => text(row?.title).trim()
+  const mainTitle = titleOf(byId.get(mainId)) || 'Alma 个人助手'
+  const threads: AlmaHerdrFollowTarget[] = [{ threadId: mainId, title: mainTitle, kind: 'main' }]
+  for (const target of runTargets) {
+    const row = byId.get(target.threadId)
+    // Eligibility mirrors Alma's `followerOf`: a personal-run thread is accepted only when its
+    // parent is the main thread, with the main thread as the default parent.
+    const personalRun = threadMetadata(row)?.personalRun
+    if (!row || !personalRun || typeof personalRun !== 'object') continue
+    const parent = text(personalRun.parentThreadId).trim() || mainId
+    if (parent !== mainId) continue
+    threads.push({
+      threadId: target.threadId,
+      title: titleOf(row) || target.title || '后台运行',
+      kind: 'run'
+    })
+  }
+  return { threads }
+}
+
+// Alma answers a follow refusal with a code the panel can explain better than its own English
+// message. Anything else keeps Alma's message as-is.
+function followRefusal(value: any): string | null {
+  if (!value || typeof value !== 'object') return null
+  const code = text(value.code).trim()
+  if (code === 'missing_thread') return 'Alma 没有收到可跟随的会话，请重新选择一个 Alma 会话'
+  if (code === 'not_followed') return '这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随'
+  return text(value.message).trim() || 'Alma 没有跟随这个终端会话'
+}
+
 // Opening a chat (or handing the task to a free one in the workspace) is the one herdr write the
-// panel makes. Alma answers a busy or blocked pane with HTTP 200 and an `error` object, so that is
-// checked here as well as the plain HTTP failures.
-async function launchHerdrChat(base: string, input: { workspace?: unknown; text?: unknown; agent?: unknown; title?: unknown }): Promise<AlmaHerdrLaunch> {
+// panel makes. When a thread is offered, Alma also registers that conversation as the follower;
+// without one it only starts the chat. Alma answers a busy or blocked pane with HTTP 200 and an
+// `error` object, so that is checked here as well as the plain HTTP failures.
+async function launchHerdrChat(base: string, input: { workspace?: unknown; text?: unknown; agent?: unknown; title?: unknown; threadId?: unknown }): Promise<AlmaHerdrLaunch> {
   const workspace = required(input?.workspace, '终端工作区 ').trim()
   const task = required(input?.text, '任务内容 ').trim()
   if (task.length > 20000) throw new Error('任务内容太长了')
   const agent = typeof input?.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined
   if (agent && !['claude', 'codex', 'pi'].includes(agent)) throw new Error('agent 只能是 claude、codex 或 pi')
   const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 120) : undefined
-  const result = await api<any>(base, '/api/herdr/task', 'POST', json({ workspace, agent, title, text: task })).catch((error: unknown) => {
+  const threadId = typeof input?.threadId === 'string' ? input.threadId.trim() : ''
+  if (threadId && !threadIdPattern.test(threadId)) throw new Error('Alma 会话 ID 无效')
+  const result = await api<any>(base, '/api/herdr/task', 'POST', json({ workspace, agent, title, text: task, thread_id: threadId || undefined })).catch((error: unknown) => {
     if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法启动终端会话')
     throw error
   })
@@ -1215,7 +1291,11 @@ async function launchHerdrChat(base: string, input: { workspace?: unknown; text?
     workspaceId: text(result.result.workspace_id).trim() || null,
     workspace: text(result.result.workspace).trim() || null,
     agent: text(result.result.agent).trim() || null,
-    reused: result.result.reused === true
+    reused: result.result.reused === true,
+    // Alma returns `notFollowed` even when no thread was offered; that is not a refusal, it is a
+    // launch that never asked to follow, so only report it when this call offered a conversation.
+    followed: threadId !== '' && result.followed === true,
+    notFollowed: threadId ? followRefusal(result.notFollowed) : null
   }
 }
 
@@ -1309,21 +1389,30 @@ async function closeHerdrChat(base: string, paneId: unknown): Promise<AlmaHerdrC
 }
 
 // Following gives the chat to Alma's personal agent until the task it is told about is done, so it
-// needs both a pane and what counts as done. Stopping takes the pane alone and never closes it.
-async function followHerdrChat(base: string, input: { paneId?: unknown; task?: unknown; stop?: unknown }): Promise<AlmaHerdrFollow> {
+// needs a pane, an Alma conversation that is allowed to follow, and what counts as done. Stopping
+// takes the pane alone and never closes it; it sends neither a task nor a thread.
+async function followHerdrChat(base: string, input: { paneId?: unknown; threadId?: unknown; task?: unknown; stop?: unknown }): Promise<AlmaHerdrFollow> {
   const pane = required(input?.paneId, '终端会话 ID ').trim()
   const stop = input?.stop === true
+  const threadId = typeof input?.threadId === 'string' ? input.threadId.trim() : ''
   const task = typeof input?.task === 'string' ? input.task.trim() : ''
-  if (!stop && !task) throw new Error('先写下这个会话在做什么、什么算完成')
-  if (task.length > 20000) throw new Error('跟随说明太长了')
+  if (!stop) {
+    if (!task) throw new Error('先写下这个会话在做什么、什么算完成')
+    if (task.length > 20000) throw new Error('跟随说明太长了')
+    if (!threadId) throw new Error('先选择一个可跟随的 Alma 会话')
+    if (!threadIdPattern.test(threadId)) throw new Error('Alma 会话 ID 无效')
+  }
   const result = await api<any>(base, '/api/herdr/follow', 'POST', json({
     pane,
-    ...(stop ? { stop: true } : { task })
+    ...(stop ? { stop: true } : { task, thread_id: threadId })
   })).catch((error: unknown) => {
     if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法跟随这个会话')
     throw error
   })
   if (result?.error && typeof result.error === 'object') {
+    const code = text(result.error.code).trim()
+    if (code === 'missing_thread') throw new Error('Alma 没有收到可跟随的会话，请重新选择一个 Alma 会话')
+    if (code === 'not_followed') throw new Error('这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随')
     throw new Error(text(result.error.message).trim() || (stop ? 'Alma 无法停止跟随这个会话' : 'Alma 无法跟随这个会话'))
   }
   if (result?.ok !== true) throw new Error('Alma 返回的跟随结果无法读取')
@@ -2915,6 +3004,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.workspaces', async () => {
     const base = await baseUrl(orca)
     return getHerdrWorkspaces(base)
+  })
+  orca.panels.handle('alma.herdr.followTargets', async () => {
+    const base = await baseUrl(orca)
+    return getHerdrFollowTargets(base)
   })
   orca.panels.handle('alma.herdr.new', async input => {
     const base = await baseUrl(orca)

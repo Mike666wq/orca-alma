@@ -850,8 +850,11 @@ try {
     // The workspaces and the one screen are read-only in this run: no launch and no other herdr route.
     const requests = (await state()).requests.map(entry => entry.name)
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces' || name === 'alma.herdr.read'), `an unexpected herdr route was sent: ${herdrRoutes.join(',')}`)
+    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces' || name === 'alma.herdr.read' || name === 'alma.herdr.followTargets'), `an unexpected herdr route was sent: ${herdrRoutes.join(',')}`)
     assert(herdrRoutes.filter(name => name === 'alma.herdr.read').length === (chats ? 1 : 0), 'the screen was not read exactly once')
+    // The follow form reads its eligible Alma conversations once, and only when it is actually shown.
+    const followShown = chats > 0 && !!expected[0].chats[0].agent && !expected[0].chats[0].followed
+    assert(herdrRoutes.filter(name => name === 'alma.herdr.followTargets').length === (followShown ? 1 : 0), `follow targets were read ${herdrRoutes.filter(name => name === 'alma.herdr.followTargets').length} times for a ${followShown ? 'shown' : 'hidden'} follow form`)
     await shot('08j-herdr-workspaces')
     await page.click('#close-orchestration')
     await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open, null, { timeout: 5000 })

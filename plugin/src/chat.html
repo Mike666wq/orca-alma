@@ -396,6 +396,10 @@
             <select id="herdr-workspace" aria-label="终端工作区"></select>
             <select id="herdr-agent" aria-label="编码 agent"></select>
           </div>
+          <div class="herdr-form-row">
+            <select id="herdr-new-thread" aria-label="启动后跟随的 Alma 会话"></select>
+          </div>
+          <p id="herdr-new-target-hint" class="project-hint"></p>
           <input id="herdr-title" type="text" maxlength="120" placeholder="会话名称（可选）" aria-label="会话名称" autocomplete="off">
           <textarea id="herdr-task" rows="3" maxlength="20000" placeholder="交给这个终端会话的任务" aria-label="任务内容"></textarea>
           <div id="herdr-form-error" class="dialog-error" role="alert" hidden></div>
@@ -458,11 +462,15 @@
       <p class="project-hint">回答屏幕上正在等待的选择；「提交」等于按回车。选项以屏幕上的为准，没有选择在等待时 Alma 会说明。</p>
     </form>
     <form id="herdr-follow-form" class="herdr-form herdr-follow-form" hidden>
+      <div class="herdr-form-row">
+        <select id="herdr-follow-thread" aria-label="跟随使用的 Alma 会话"></select>
+      </div>
+      <p id="herdr-follow-target-hint" class="project-hint"></p>
       <textarea id="herdr-follow-task" rows="2" maxlength="20000" placeholder="它在做什么，什么算完成" aria-label="跟随说明"></textarea>
       <div class="herdr-form-actions">
         <button type="submit" id="herdr-follow">跟随</button>
       </div>
-      <p class="project-hint">让 Alma 的个人 agent 跟着这个会话，直到你写的事情做完；它会在 Alma 里汇报。</p>
+      <p class="project-hint">选择发起跟随的 Alma 会话；跟随说明会交给 Alma 的个人助手，它会在 Alma 里汇报。</p>
     </form>
     <div id="herdr-follow-error" class="dialog-error" role="alert" hidden></div>
     <div class="herdr-screen-actions">

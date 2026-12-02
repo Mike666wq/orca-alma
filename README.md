@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.32.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.32.1 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -48,7 +48,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
-| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent. See [Herdr workspaces](#herdr-workspaces-终端会话). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a composer to hand that chat its next task, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
@@ -692,15 +692,34 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   stray key; a refused number comes back with its own reason.
   After an answer the input clears, the screen and the roster reload, and any next choice Alma
   reports is shown under the form. The option numbers and wording are the screen's own.
-- **跟随**: a chat with an agent can be handed to Alma's personal agent. Write what the chat is
-  doing and what counts as done, then press **跟随**; it posts `POST /api/herdr/follow` with
-  `{pane, task}` (`alma.herdr.follow`). The request carries no `thread_id`: it asks Alma's
-  personal agent to watch that chat, and the panel reads only `followed`, so whether and where
-  Alma reports back is Alma's own behaviour. While Alma is watching, the form is replaced by
-  **取消跟随**, which posts `{pane, stop:true}` and only stops the watching — the chat stays open.
-  A chat the roster already marks `跟随中` opens with **取消跟随** instead of the form. An empty
-  task is refused in the panel (`先写下这个会话在做什么、什么算完成`), and the text is trimmed
-  (20000 characters at most).
+- **跟随**: a chat with an agent can be handed to Alma's personal agent. The follow form first
+  asks which Alma conversation is doing the following: it lists the personal agent's own main
+  thread and only the personal-run threads whose `metadata.personalRun` is parented to that main
+  thread, read through `alma.herdr.followTargets` (`GET /api/personal`,
+  `GET /api/personal/runs?limit=20` and `GET /api/threads?ids=`). Those are exactly the threads
+  Alma's own `followerOf` accepts; a past thread, another agent's thread or a run belonging to
+  another main thread is never offered. Nothing is preselected: choose a conversation, write what
+  the chat is doing and what counts as done, then press **跟随**. It posts
+  `POST /api/herdr/follow` with `{pane, task, thread_id}` (`alma.herdr.follow`). Without a chosen
+  conversation the panel refuses with `先选择一个可跟随的 Alma 会话`; an empty task is refused
+  with `先写下这个会话在做什么、什么算完成`, and the text is trimmed (20000 characters at most).
+  A personal agent that is not ready reads `Alma 的个人助手还没有就绪，暂时无法跟随终端会话`;
+  a failure to read the list leaves the select empty, shows the reason under it, and still refuses
+  to follow. While Alma is watching, the form is replaced by **取消跟随**, which posts only
+  `{pane, stop:true}` — no task and no `thread_id` — and only stops the watching; the chat stays
+  open. A chat the roster already marks `跟随中` opens with **取消跟随** instead of the form.
+  The roster is the source of that initial state even when the screen is opened from a board card,
+  whose chat object carries no `followed` field: if the roster has not arrived yet, the dialog
+  reads it before deciding, so a followed card does not briefly offer a stale follow form.
+- The worker maps Alma's follow refusals: `missing_thread` reads
+  `Alma 没有收到可跟随的会话，请重新选择一个 Alma 会话`, `not_followed` reads
+  `这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随`, and any other message is shown
+  as Alma sent it. An answer without `ok:true` reads `Alma 返回的跟随结果无法读取`.
+- **新建会话** takes the same optional choice: its select defaults to `不跟随`, and when a
+  conversation is chosen the launch posts `thread_id` with the task and reads back `followed` /
+  `notFollowed`. A launch that chose no conversation is never reported as a refusal, even though
+  Alma answers `notFollowed: missing_thread` when no thread is offered; only a launch that did
+  offer one can show `已启动终端会话，但 Alma 没有跟随：…`.
 - **关闭会话**: every chat screen ends with **关闭会话**, armed by a first click and carried out
   by a second one within five seconds. It posts `POST /api/herdr/close` with `{pane}`
   (`alma.herdr.close`). This is the dialog's one destructive action: it ends whatever the chat is
@@ -821,14 +840,15 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       POST /api/herdr/task  (pane)                                   (continues an open chat)
         │       POST /api/herdr/answer                                        (answers a choice on screen)
         │       POST /api/herdr/close                                         (ends a chat, and its solo workspace)
-        │       POST /api/herdr/follow                                        (Alma watches a chat, or stops)
+        │       POST /api/herdr/follow                                        (with an eligible thread_id, or stop)
         │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
         │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
         │       GET  /api/prompts   POST /api/prompts   PUT /api/prompts/:id   DELETE /api/prompts/:id
-        │       GET  /api/personal · /api/personal/runs?limit=20
+        │       GET  /api/personal · /api/personal/runs?limit=20 · /api/threads?ids=
+        │                                       (personal thread and its eligible runs, for following)
         │       POST /api/personal/dispatch · /api/personal/stop · /api/personal/send · /api/personal/approvals/:id
         │       GET  /api/cron/jobs · /api/cron/jobs/:id · /api/cron/jobs/:id/runs?limit=10
         │       POST /api/cron/jobs/:id/toggle · /api/cron/jobs/:id/run
@@ -989,6 +1009,63 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
+### 0.32.1 — choosing the Alma conversation that follows a herdr chat
+
+- **跟随** and **新建会话** now carry an Alma `thread_id`, chosen explicitly by the person. The
+  panel reads the eligible conversations with the new `alma.herdr.followTargets`: the personal
+  agent's main thread from `GET /api/personal`, the recent run threads from
+  `GET /api/personal/runs?limit=20`, and `GET /api/threads?ids=` to confirm each run's
+  `metadata.personalRun` is parented to that main thread (an absent parent defaults to it). This
+  mirrors Alma's own `followerOf`, so past threads, other agents' threads and runs parented
+  elsewhere are never offered. A 503 from `/api/personal` reads
+  `Alma 的个人助手还没有就绪，暂时无法跟随终端会话`; a response without a usable main thread
+  id yields an empty list. A failed run or row read keeps the main thread and falls back to its
+  title, and a failed list leaves the select empty with the reason under it.
+- The follow form has no preselected conversation. Choosing one, writing the task and pressing
+  **跟随** posts `POST /api/herdr/follow` with exactly `{pane, task, thread_id}`. **取消跟随**
+  posts only `{pane, stop:true}`, even if a stale task or thread is still in the form. The worker
+  refuses an empty task (`先写下这个会话在做什么、什么算完成`), a missing conversation
+  (`先选择一个可跟随的 Alma 会话`), an invalid id (`Alma 会话 ID 无效`) and maps Alma's
+  `missing_thread` / `not_followed` refusals to Chinese explanations.
+- **新建会话** defaults to `不跟随`; choosing a conversation sends `thread_id` with
+  `POST /api/herdr/task` and reports `followed` or `notFollowed`. Alma returns
+  `notFollowed: missing_thread` even when no thread was offered, so a launch that never asked to
+  follow stays quiet instead of showing a false refusal.
+- A screen opened from a board card starts from the herdr roster's `followed` flag, because the
+  board card's chat object does not carry one. If the roster is still loading, the dialog reads
+  it before deciding, and the follow target list is loaded lazily the first time the follow form
+  is actually shown (including after 取消跟随), so the select is never an empty dead end.
+- The boundary is unchanged: following hands the chat to Alma's personal agent and stops with
+  the pane alone. The plugin does not create or alter Alma threads, does not choose a past or
+  unrelated thread, and does not approve anything as part of following.
+- Verified 2026-12-02 from this tree with local sources, mock hosts and fixtures only:
+  - `orca plugin test . --json`: **122 tests passed**, none failed or skipped. Three are new:
+    the follow-target list (main thread, explicit and default-parent runs, an ineligible run, a
+    missing row, a duplicate and bare metadata; query order asserted), its degraded paths (no
+    personal thread, 503, unreadable runs and rows, invalid id), and a launch that offers a
+    thread (request body, `followed`, and both refusal codes, plus the no-thread launch that
+    ignores Alma's `missing_thread`). The follow test now asserts
+    `{pane:'hc:t1', task:'等它跑完测试', thread_id:'personal'}` and that stop sends
+    `{pane:'hc:t1', stop:true}` even with stale task/thread values; error coverage adds missing
+    task/thread, a long task, an invalid id, 502, `missing_thread`, `not_followed`,
+    `pane_not_found`, a silent code and an unreadable result.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin validate . --json` and `orca plugin check . --json`: valid, no errors or
+    warnings, reporting 0.32.1.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 25 startup checks passed**. The herdr check
+    reads the follow targets exactly once, sees `不跟随 / 个人助手 · Smoke 助手 /
+    后台运行 · 后台写文档` on the launch select and a required
+    `选择一个可跟随的 Alma 会话` placeholder plus both targets on the follow select, proves an
+    empty thread is refused before selecting one, then launches and follows with the chosen ids
+    and proves unfollow sends neither task nor thread. The boards check opens a card whose roster
+    row is `followed:true` and requires **取消跟随** with the follow form hidden.
+  - The live browser smoke passed all 26 checks read-only. It opened a real chat's screen, read
+    the follow-target list exactly once for the shown form, and compared the screen with Alma.
+    It did not launch, follow, unfollow or close anything, and it archived its own disposable
+    workspace afterwards. No real approval was sent and no live probe was run. The eligibility
+    rules were read from the installed Alma 0.4.1333 `server.mjs`; every request above beyond the
+    read-only smoke ran against mocked `fetch`/WebSocket/host fixtures.
+
 ### 0.32.0 — project-level approval rules
 
 - The project dialog has a fifth tab, **批准规则**. It enables, lists, adds and revokes the
@@ -1075,6 +1152,11 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
   trimmed (20000 characters at most). The worker reads a 502 as
   `Herdr 离线，无法跟随这个会话`, shows Alma's own refusal when it sends one, and reads an answer
   without `ok:true` as `Alma 返回的跟随结果无法读取`.
+- **Correction in 0.32.1**: omitting `thread_id` does not work against Alma 0.4.1333 — its
+  `/api/herdr/follow` requires the id and only follows a thread its `followerOf` resolves to the
+  personal agent's main thread, so this release's request was refused with `missing_thread` and
+  no chat was actually followed. 0.32.1 adds the explicit conversation selection and sends the
+  id; the rest of this section remains the historical 0.31.0 description.
 - Verified 2026-12-02 from this tree: 102 plugin tests passed (two new: the trimmed task and the
   followed flag, and stopping with the pane alone; and the missing pane/task, long words, offline
   502, Alma's refusal with and without a message, and an unreadable answer). TypeScript reported
@@ -1893,7 +1975,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0` and `v0.31.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0` and `v0.32.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

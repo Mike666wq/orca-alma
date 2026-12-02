@@ -2634,6 +2634,72 @@ test('alma.herdr.workspaces accepts an empty herdr and names an unreadable list'
   assert.deepEqual(broken.worker.refusals, [])
 })
 
+test('alma.herdr.followTargets offers the personal thread and only eligible personal runs', async () => {
+  const rows = [
+    { id: 'personal', title: '个人助手' },
+    { id: 'run-ok', title: '写文档', metadata: { personalRun: { runId: 'r1', parentThreadId: 'personal' } } },
+    { id: 'run-default', title: '每日摘要', metadata: { personalRun: { runId: 'r2' } } },
+    { id: 'run-other', title: '别人的', metadata: { personalRun: { runId: 'r3', parentThreadId: 'other' } } },
+    { id: 'run-bare', title: '没有元数据' }
+  ]
+  const entry = await mount([
+    // The catalog and this read share the same path; only the target read carries `ids`.
+    [/^GET \/api\/threads$/, (body, url) => ok(url.searchParams.has('ids') ? rows : threads)],
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({ threadId: 'personal' })],
+    [/^GET \/api\/personal\/runs$/, () => ok({ runs: [
+      { threadId: 'run-other', title: '别人的' },
+      { threadId: 'run-ok', title: '写文档' },
+      { threadId: 'missing', title: '已删除' },
+      { threadId: 'run-default', title: '' },
+      { threadId: 'run-bare', title: '' },
+      { threadId: 'run-ok', title: '重复' }
+    ] })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.herdr.followTargets', {}), {
+    threads: [
+      { threadId: 'personal', title: '个人助手', kind: 'main' },
+      { threadId: 'run-ok', title: '写文档', kind: 'run' },
+      { threadId: 'run-default', title: '每日摘要', kind: 'run' }
+    ]
+  })
+  const idsCall = entry.calls.find(call => call.method === 'GET' && call.path.startsWith('/api/threads?ids='))
+  assert.ok(idsCall)
+  assert.deepEqual(new URL(`http://alma.test${idsCall!.path}`).searchParams.get('ids')?.split(','), [
+    'personal', 'run-other', 'run-ok', 'missing', 'run-default', 'run-bare'
+  ])
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.followTargets keeps the main thread when runs or rows cannot be read, and names a missing personal agent', async () => {
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/personal$/, () => ok({ threadId: null })]])
+  assert.deepEqual(await empty.worker.request('alma.herdr.followTargets', {}), { threads: [] })
+
+  const notReady = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ({ status: 503, body: { error: { code: 'personal_unavailable', message: 'Personal agent is not ready' } } })]
+  ])
+  assert.equal(
+    await notReady.worker.request('alma.herdr.followTargets', {}).catch((error: Error) => error.message),
+    'Alma 的个人助手还没有就绪，暂时无法跟随终端会话'
+  )
+
+  const bare = await mount([
+    [/^GET \/api\/threads$/, (body, url) => url.searchParams.has('ids') ? { status: 500, body: { error: 'boom' } } : ok(threads)],
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({ threadId: 'personal' })],
+    [/^GET \/api\/personal\/runs$/, () => ({ status: 500, body: { error: 'boom' } })]
+  ])
+  assert.deepEqual(await bare.worker.request('alma.herdr.followTargets', {}), {
+    threads: [{ threadId: 'personal', title: 'Alma 个人助手', kind: 'main' }]
+  })
+
+  // A personal thread id that cannot be a thread id is not offered back to Alma.
+  const odd = await mount([...catalogRoutes(), [/^GET \/api\/personal$/, () => ok({ threadId: 'bad id' })]])
+  assert.deepEqual(await odd.worker.request('alma.herdr.followTargets', {}), { threads: [] })
+  assert.deepEqual(empty.worker.refusals, [])
+})
+
 test('alma.herdr.new sends the task once and maps the pane Alma opened or reused', async () => {
   let seen: any = null
   const entry = await mount([
@@ -2648,7 +2714,10 @@ test('alma.herdr.new sends the task once and maps the pane Alma opened or reused
   ])
   const opened = await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '  跑冒烟  ', agent: 'claude', title: ' 发布 ' })
   assert.deepEqual(seen, { workspace: 'hc:w1', agent: 'claude', title: '发布', text: '跑冒烟' })
-  assert.deepEqual(opened, { paneId: 'hc:t9', workspaceId: 'hc:w1', workspace: 'Alma-work', agent: 'claude', reused: false })
+  assert.deepEqual(opened, {
+    paneId: 'hc:t9', workspaceId: 'hc:w1', workspace: 'Alma-work', agent: 'claude', reused: false,
+    followed: false, notFollowed: null
+  })
 
   // Defaults are omitted rather than sent empty, and a reused free pane is reported.
   const defaults = await mount([
@@ -2664,6 +2733,66 @@ test('alma.herdr.new sends the task once and maps the pane Alma opened or reused
   assert.equal(reused.reused, true)
   assert.equal(reused.agent, null)
   assert.equal(reused.workspace, null)
+  assert.equal(reused.followed, false)
+  assert.equal(reused.notFollowed, null)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.new offers a chosen Alma thread as the follower and reports Alma\'s answer', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, body => {
+      seen = body
+      return ok({
+        result: { pane_id: 'hc:t9', workspace_id: 'hc:w1', agent: 'claude' },
+        line: 'opened hc:t9',
+        followed: true
+      })
+    }]
+  ])
+  const launched = await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '跑冒烟', threadId: '  personal  ' })
+  assert.deepEqual(seen, { workspace: 'hc:w1', text: '跑冒烟', thread_id: 'personal' })
+  assert.equal(launched.followed, true)
+  assert.equal(launched.notFollowed, null)
+
+  // Alma answers `notFollowed` when it has a thread but refuses it. Both known codes become the
+  // panel's own words rather than Alma's English-only message.
+  const refused = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, () => ok({
+      result: { pane_id: 'hc:t9' },
+      followed: false,
+      notFollowed: { code: 'not_followed', message: 'only the personal agent can follow' }
+    })]
+  ])
+  const launch = await refused.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '跑冒烟', threadId: 't1' })
+  assert.equal(launch.followed, false)
+  assert.equal(launch.notFollowed, '这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随')
+
+  const missing = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, () => ok({
+      result: { pane_id: 'hc:t9' },
+      followed: false,
+      notFollowed: { code: 'missing_thread', message: 'missing ALMA_THREAD_ID' }
+    })]
+  ])
+  const bare = await missing.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '跑冒烟', threadId: 'personal' })
+  assert.equal(bare.notFollowed, 'Alma 没有收到可跟随的会话，请重新选择一个 Alma 会话')
+
+  // Alma returns `missing_thread` even when this call never offered one; that is not a refusal of
+  // the person's choice and must not turn every plain launch into a warning.
+  const plain = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, () => ok({
+      result: { pane_id: 'hc:t9' },
+      notFollowed: { code: 'missing_thread', message: 'missing ALMA_THREAD_ID' }
+    })]
+  ])
+  const started = await plain.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '跑冒烟' })
+  assert.equal(started.followed, false)
+  assert.equal(started.notFollowed, null)
   assert.deepEqual(entry.worker.refusals, [])
 })
 
@@ -2673,6 +2802,7 @@ test('alma.herdr.new names a missing task or workspace, an offline herdr and Alm
   assert.equal(await entry.worker.request('alma.herdr.new', bad<{ workspace: string; text: string }>({ workspace: 'hc:w1', text: '  ' })).catch((error: Error) => error.message), '任务内容 不能为空')
   assert.equal(await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x'.repeat(20001) }).catch((error: Error) => error.message), '任务内容太长了')
   assert.equal(await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x', agent: 'vim' as any }).catch((error: Error) => error.message), 'agent 只能是 claude、codex 或 pi')
+  assert.equal(await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x', threadId: 'bad id' }).catch((error: Error) => error.message), 'Alma 会话 ID 无效')
 
   const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
   assert.equal(await offline.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法启动终端会话')
@@ -2857,7 +2987,7 @@ test('alma.herdr.close names a missing pane, an offline herdr and Alma\'s refusa
   assert.deepEqual(entry.worker.refusals, [])
 })
 
-test('alma.herdr.follow hands a trimmed task to the chat and reports the follow', async () => {
+test('alma.herdr.follow carries the chosen Alma thread and a trimmed task; stop sends only the pane', async () => {
   let seen: any = null
   const entry = await mount([
     ...catalogRoutes(),
@@ -2866,11 +2996,11 @@ test('alma.herdr.follow hands a trimmed task to the chat and reports the follow'
       return ok({ ok: true, followed: true })
     }]
   ])
-  const followed = await entry.worker.request('alma.herdr.follow', { paneId: '  hc:t1 ', task: '  等它跑完测试  ' })
-  assert.deepEqual(seen, { pane: 'hc:t1', task: '等它跑完测试' })
+  const followed = await entry.worker.request('alma.herdr.follow', { paneId: '  hc:t1 ', threadId: '  personal ', task: '  等它跑完测试  ' })
+  assert.deepEqual(seen, { pane: 'hc:t1', task: '等它跑完测试', thread_id: 'personal' })
   assert.deepEqual(followed, { paneId: 'hc:t1', followed: true })
 
-  // Stopping takes the pane alone and never carries the old task.
+  // Stopping takes the pane alone: no task, no thread, and whatever stale values a caller sends.
   const stopped = await mount([
     ...catalogRoutes(),
     [/^POST \/api\/herdr\/follow$/, body => {
@@ -2878,29 +3008,37 @@ test('alma.herdr.follow hands a trimmed task to the chat and reports the follow'
       return ok({ ok: true, followed: false })
     }]
   ])
-  assert.deepEqual(await stopped.worker.request('alma.herdr.follow', { paneId: 'hc:t1', stop: true }), { paneId: 'hc:t1', followed: false })
+  assert.deepEqual(await stopped.worker.request('alma.herdr.follow', { paneId: 'hc:t1', stop: true, task: '旧任务', threadId: 't1' }), { paneId: 'hc:t1', followed: false })
   assert.deepEqual(seen, { pane: 'hc:t1', stop: true })
   assert.deepEqual(entry.worker.refusals, [])
 })
 
-test('alma.herdr.follow names a missing pane or task, long words, an offline herdr and Alma\'s refusal', async () => {
+test('alma.herdr.follow names a missing pane, task or thread, long words, and Alma\'s refusals', async () => {
   const entry = await mount([...catalogRoutes()])
-  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: '  ', task: 'x' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
-  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', task: '   ' }).catch((error: Error) => error.message), '先写下这个会话在做什么、什么算完成')
-  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', task: 'x'.repeat(20001) }).catch((error: Error) => error.message), '跟随说明太长了')
+  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: '  ', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'personal', task: '   ' }).catch((error: Error) => error.message), '先写下这个会话在做什么、什么算完成')
+  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'personal', task: 'x'.repeat(20001) }).catch((error: Error) => error.message), '跟随说明太长了')
+  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', task: 'x' }).catch((error: Error) => error.message), '先选择一个可跟随的 Alma 会话')
+  assert.equal(await entry.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'bad id', task: 'x' }).catch((error: Error) => error.message), 'Alma 会话 ID 无效')
 
   const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
-  assert.equal(await offline.worker.request('alma.herdr.follow', { paneId: 'hc:t1', task: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法跟随这个会话')
+  assert.equal(await offline.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法跟随这个会话')
+
+  const missingThread = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ok({ error: { code: 'missing_thread', message: 'missing ALMA_THREAD_ID' } })]])
+  assert.equal(await missingThread.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), 'Alma 没有收到可跟随的会话，请重新选择一个 Alma 会话')
+
+  const ineligible = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ok({ error: { code: 'not_followed', message: 'only the personal agent can follow' } })]])
+  assert.equal(await ineligible.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 't1', task: 'x' }).catch((error: Error) => error.message), '这个 Alma 会话不能跟随终端：只有个人助手的会话可以跟随')
 
   const refused = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ok({ error: { code: 'pane_not_found', message: 'no chat hc:t9' } })]])
-  assert.equal(await refused.worker.request('alma.herdr.follow', { paneId: 'hc:t9', task: 'x' }).catch((error: Error) => error.message), 'no chat hc:t9')
+  assert.equal(await refused.worker.request('alma.herdr.follow', { paneId: 'hc:t9', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), 'no chat hc:t9')
 
   const silent = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ok({ error: { code: 'pane_not_found' } })]])
-  assert.equal(await silent.worker.request('alma.herdr.follow', { paneId: 'hc:t9', task: 'x' }).catch((error: Error) => error.message), 'Alma 无法跟随这个会话')
+  assert.equal(await silent.worker.request('alma.herdr.follow', { paneId: 'hc:t9', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), 'Alma 无法跟随这个会话')
   assert.equal(await silent.worker.request('alma.herdr.follow', { paneId: 'hc:t9', stop: true }).catch((error: Error) => error.message), 'Alma 无法停止跟随这个会话')
 
   const unreadable = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/follow$/, () => ok({})]])
-  assert.equal(await unreadable.worker.request('alma.herdr.follow', { paneId: 'hc:t1', task: 'x' }).catch((error: Error) => error.message), 'Alma 返回的跟随结果无法读取')
+  assert.equal(await unreadable.worker.request('alma.herdr.follow', { paneId: 'hc:t1', threadId: 'personal', task: 'x' }).catch((error: Error) => error.message), 'Alma 返回的跟随结果无法读取')
   assert.deepEqual(entry.worker.refusals, [])
 })
 
