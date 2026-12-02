@@ -30,7 +30,7 @@ const state = {
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
-  approvals: new Map(), approvalBusy: '',
+  approvals: new Map(), approvalBusy: '', approvalRemember: null,
   questions: new Map(), questionBusy: '',
   messageBusy: '',
   // Attachments the composer will send, keyed like a draft. They stay in memory only: a draft is
@@ -747,7 +747,7 @@ function renderRules() {
         document.createTextNode(`${rules.workspaceName}（${rules.workspaceId}）`),
         document.createTextNode(' · 已验证目录 '),
         make('code', rules.workspacePath, 'rules-scope-value rules-path-value'),
-        document.createTextNode('。规则只绑定此服务与此目录；项目移动或路径变化后旧规则失效，需重新添加。')
+        document.createTextNode('。规则只绑定此服务与此项目；目录类规则还绑定 Alma 验证的目录，项目移动后旧规则失效，需重新添加。从审批卡片记住的命令保留目录仅用于展示，仍按完全相同的文本匹配，项目路径变化不影响它。')
       )
     }
   }
@@ -781,15 +781,22 @@ function renderRules() {
     const row = make('div', '', 'rules-row')
     const text = make('div', '', 'rules-row-text')
     const head = make('div', '', 'rules-row-head')
-    head.append(make('span', rule.label, 'rules-label'))
-    const covered = rules.enabled && rule.pathMatches
-    head.append(make('span', rule.pathMatches ? (rules.enabled ? '自动覆盖' : '已添加') : '路径已变化', `rules-status ${covered ? 'covered' : rule.pathMatches ? 'idle' : 'stale'}`))
-    text.append(head, commandLine(rule.command), make('span', `绑定目录 ${rule.path}`, 'rules-path'))
-    if (!rule.pathMatches) {
+    head.append(make('span', rule.kind === 'command' ? '记住的命令' : rule.label, 'rules-label'))
+    // A remembered command is matched by its exact text, so a changed project directory does not make
+    // it stale. Only a catalog operation rule depends on the directory Alma reports now.
+    const matches = rule.kind === 'command' || rule.pathMatches
+    const covered = rules.enabled && matches
+    head.append(make('span', matches ? (rules.enabled ? '自动覆盖' : '已添加') : '路径已变化', `rules-status ${covered ? 'covered' : matches ? 'idle' : 'stale'}`))
+    text.append(head, commandLine(rule.command), make('span',
+      rule.kind === 'command'
+        ? `保存目录 ${rule.path}（仅展示；此规则按完全相同的命令文本匹配，项目路径变化不影响它）`
+        : `绑定目录 ${rule.path}`,
+      'rules-path'))
+    if (rule.kind !== 'command' && !rule.pathMatches) {
       text.append(make('span', `Alma 当前报告 ${rules.workspacePath}；此规则不会匹配任何请求，请更新路径或撤销后重新添加。`, 'rules-warning'))
     }
     const actions = make('div', '', 'rules-row-actions')
-    if (!rule.pathMatches) {
+    if (rule.kind !== 'command' && !rule.pathMatches) {
       const refresh = make('button', '更新路径', 'rules-refresh')
       refresh.type = 'button'
       refresh.dataset.operation = rule.operation
@@ -805,7 +812,7 @@ function renderRules() {
     return row
   })
   list.replaceChildren(...(rows.length ? rows : [make('div', '还没有规则。', 'rules-empty')]))
-  const used = new Map(rules.rules.map(rule => [rule.operation, rule]))
+  const used = new Map(rules.rules.filter(rule => rule.kind === 'operation').map(rule => [rule.operation, rule]))
   catalog.replaceChildren(...rules.operations.map(operation => {
     const row = make('div', '', 'rules-row')
     const text = make('div', '', 'rules-row-text')
@@ -828,7 +835,8 @@ function renderRules() {
     return row
   }))
   if (!coverage) return
-  const active = rules.rules.filter(rule => rule.pathMatches)
+  const active = rules.rules.filter(rule => rule.kind === 'command' || rule.pathMatches)
+  const remembered = active.filter(rule => rule.kind === 'command').length
   const covered = make('div', '', 'rules-coverage-block')
   covered.append(make('strong', rules.enabled && active.length ? '会被自动覆盖' : '当前没有自动覆盖', 'rules-coverage-title'))
   if (!rules.enabled) {
@@ -840,10 +848,13 @@ function renderRules() {
     const ul = make('ul', '', 'rules-coverage-list')
     for (const rule of active) ul.append(make('li', rule.command, 'rules-command'))
     covered.append(ul)
+    if (remembered) {
+      covered.append(make('p', `其中 ${remembered} 条是你在审批卡片上「记住」的命令：它们只匹配完全相同的文本（逐字节），并绑定到保存时的服务与项目；项目目录变化不会让它们失效。`, 'rules-note'))
+    }
   }
   const manual = make('div', '', 'rules-coverage-block')
   manual.append(make('strong', '仍然需要人工处理', 'rules-coverage-title'))
-  manual.append(make('p', '其他命令（ls/cat/git、任意前缀或后缀、脚本、写入、网络）、其他项目或其他 Alma 服务、外部渠道 / cron / dispatch / routed 来源、高风险或写入类请求、路径已变化的规则，以及总开关关闭时的全部请求。', 'rules-note'))
+  manual.append(make('p', '与已记住命令不逐字节相同的任何命令（多一个空格、换行、前后缀、脚本、管道）、目录类规则中路径已变化的命令、其他项目或其他 Alma 服务、外部渠道 / cron / dispatch / routed 来源、高风险或写入类请求，以及总开关关闭时的全部请求。', 'rules-note'))
   coverage.replaceChildren(covered, manual)
 }
 
@@ -4085,6 +4096,9 @@ function approvalThread(approval) {
 
 function renderApprovals() {
   const container = $('approvals')
+  // An armed "remember" belongs to a request; once that request is settled (here or elsewhere) the
+  // confirmation disappears with its card.
+  if (state.approvalRemember && !state.approvals.has(state.approvalRemember.requestId)) state.approvalRemember = null
   const list = [...state.approvals.values()]
   if (!list.length) {
     container.hidden = true
@@ -4097,8 +4111,87 @@ function renderApprovals() {
   container.replaceChildren(...list.map(approvalCard))
 }
 
+// Remembering a command is two clicks: the first only reveals the exact text that would be saved, the
+// second writes it. Nothing is approved by remembering alone; "记住并允许这一次" is its own two-click
+// action that also posts allow_once for this one request.
+function armApprovalRemember(approval, approve) {
+  if (state.approvalBusy) return
+  state.approvalRemember = { requestId: approval.requestId, approve: approve === true }
+  renderApprovals()
+}
+
+function approvalRememberControls(approval, busy) {
+  const armed = state.approvalRemember?.requestId === approval.requestId
+  const approve = armed && state.approvalRemember.approve === true
+  const box = make('div', '', 'approval-remember-box')
+  if (!armed) {
+    const actions = make('div', '', 'approval-remember-actions')
+    const remember = button('记住此命令', 'approval-remember', () => armApprovalRemember(approval, false))
+    const rememberAllow = button('记住并允许这一次', 'approval-remember-allow', () => armApprovalRemember(approval, true))
+    remember.title = '把这个待批请求里的完整命令保存为本项目的规则，之后完全相同的命令自动批准'
+    rememberAllow.title = '保存规则，并且只允许当前这一次请求'
+    for (const item of [remember, rememberAllow]) item.disabled = busy
+    actions.append(remember, rememberAllow)
+    box.append(actions)
+    return box
+  }
+  box.append(make('p', approve
+    ? '确认记住并只允许这一次？下面这条命令会保存为本项目的规则，自动批准开关会打开；当前请求同时被允许一次。'
+    : '确认记住这条命令？下面这条完整命令会保存为本项目的规则，自动批准开关会打开，之后完全相同的命令在本项目所有会话自动放行；本次请求仍需你决定。',
+  'approval-remember-note'))
+  box.append(make('pre', approval.rememberCommand, 'approval-remember-command'))
+  const actions = make('div', '', 'approval-remember-actions')
+  const confirm = button(approve ? '确认记住并允许这一次' : '确认记住', 'approval-remember-confirm-button', () => void submitApprovalRemember(approval, approve))
+  const cancel = button('取消', 'approval-remember-cancel', () => {
+    state.approvalRemember = null
+    renderApprovals()
+  })
+  for (const item of [confirm, cancel]) item.disabled = busy
+  actions.append(confirm, cancel)
+  box.append(actions)
+  return box
+}
+
+async function submitApprovalRemember(approval, approve) {
+  if (state.approvalBusy) return
+  const command = approval.rememberCommand
+  state.approvalBusy = approval.requestId
+  renderApprovals()
+  try {
+    // The worker derives the project from the request's own thread and re-reads the pending list, so
+    // this call cannot remember a forged or already-settled request. `approveRequest` is the only way
+    // it answers anything, and it posts exactly one allow_once.
+    const result = await call('alma.approval.rule.remember', {
+      requestId: approval.requestId,
+      ...(approve ? { approveRequest: true } : {})
+    })
+    const rules = result?.rules
+    if (rules && state.projectDialog.id === rules.workspaceId) {
+      state.projectDialog.rules = rules
+      state.projectDialog.rulesError = ''
+      renderRules()
+    }
+    state.approvalRemember = null
+    if (result?.approved) {
+      state.approvals.delete(approval.requestId)
+      showFeedback(`已记住并允许这一次：${command}`)
+    } else if (result?.error) {
+      showFeedback(result.error, true)
+    } else {
+      showFeedback('已记住此命令；本次审批仍需你决定')
+    }
+  } catch (error) {
+    // The rule was not created: the card and its approval stay exactly as they were.
+    showFeedback(errorText(error), true)
+  } finally {
+    state.approvalBusy = ''
+    renderApprovals()
+  }
+}
+
 function approvalCard(approval) {
   const card = make('div', '', `approval${approval.type === 'danger' ? ' danger' : ''}`)
+  card.dataset.requestId = approval.requestId
   const head = make('div', '', 'approval-head')
   head.append(make('span', approval.type === 'danger' ? '高风险' : '需要批准', 'approval-badge'))
   head.append(make('strong', approval.title, 'approval-title'))
@@ -4118,6 +4211,9 @@ function approvalCard(approval) {
   for (const item of [deny, always, allow]) item.disabled = busy
   actions.append(deny, always, allow)
   card.append(actions)
+  // Only a request the worker would accept as a rule offers this: local bash, medium risk, non-write,
+  // one bounded line. The button never approves the request by itself.
+  if (approval.rememberCommand) card.append(approvalRememberControls(approval, busy))
   return card
 }
 
@@ -5256,6 +5352,7 @@ host.plugin.on('alma.approval.show', approval => {
 })
 host.plugin.on('alma.approval.resolved', decision => {
   if (!decision?.requestId) return
+  if (state.approvalRemember?.requestId === decision.requestId) state.approvalRemember = null
   if (state.approvals.delete(decision.requestId)) renderApprovals()
 })
 host.plugin.on('alma.approval.list', list => applyApprovalList(list))

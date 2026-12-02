@@ -168,6 +168,16 @@ h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; 
 .approval-actions button, .question-actions button { padding: 4px 9px; border-radius: 6px; font-size: 11.5px; }
 .approval-deny, .question-deny { color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); }
 .approval-always { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); }
+/* Remembering a pending command: a first click only reveals the exact text, a second saves it. */
+.approval-remember-box { display: grid; gap: 5px; padding-top: 5px; border-top: 1px dashed var(--line); }
+.approval-remember-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.approval-remember-actions button { padding: 4px 9px; border-radius: 6px; font-size: 11.5px; }
+.approval-remember, .approval-remember-allow { color: var(--muted); border: 1px solid var(--line); }
+.approval-remember:hover:not(:disabled), .approval-remember-allow:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
+.approval-remember-confirm-button { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, transparent); font-weight: 600; }
+.approval-remember-cancel { color: var(--muted); border: 1px solid var(--line); }
+.approval-remember-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.approval-remember-command { margin: 0; max-height: 96px; overflow: auto; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--canvas) 65%, transparent); color: var(--ink); font: 10.5px/1.45 var(--orca-font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Questions: Alma holds the turn until every question is answered. */
 .questions { display: grid; gap: 6px; margin: 0 0 7px; max-height: min(52vh, 380px); overflow: auto; }

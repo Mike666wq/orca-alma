@@ -206,6 +206,32 @@ try {
     return `${(await text('#connection')).trim()}`
   })
 
+  await step('a pushed bash approval offers 记住此命令 without approving anything', async () => {
+    // The approval is synthetic, broadcast only inside this host: no real pending request is read,
+    // clicked or answered. The step never clicks the remember button either.
+    const requestId = 'smoke-approval-remember'
+    const command = '/usr/bin/touch smoke-remember.txt'
+    const before = await mark()
+    await control('event', {
+      event: 'alma.approval.show',
+      payload: {
+        requestId, threadId: 'smoke-thread', source: 'bash', title: 'Allow Bash Command?',
+        message: `Execute command: ${command}`, confirmLabel: 'Allow', cancelLabel: 'Deny',
+        type: 'warning', tool: command, rememberCommand: command
+      }
+    })
+    await page.waitForSelector(`[data-request-id="${requestId}"] .approval-remember`, { timeout: 5000 })
+    const label = (await text(`[data-request-id="${requestId}"] .approval-remember`)).trim()
+    assert(label === '记住此命令', `unexpected remember label ${JSON.stringify(label)}`)
+    assert(await page.isVisible(`[data-request-id="${requestId}"] .approval-remember-allow`), 'the remember-and-allow action is not visible')
+    const touched = (await state()).requests.filter(entry => entry.id > before &&
+      (entry.name === 'alma.approval.respond' || entry.name === 'alma.approval.rule.remember'))
+    assert(!touched.length, `the pushed approval was touched: ${JSON.stringify(touched)}`)
+    await control('event', { event: 'alma.approval.resolved', payload: { requestId, approved: false, action: 'deny' } })
+    await page.waitForFunction(id => !document.querySelector(`[data-request-id="${CSS.escape(id)}"]`), requestId, { timeout: 5000 })
+    return 'visible and untouched'
+  })
+
   await step('disposable project created through the dialog, over HTTP', async () => {
     await page.click('#new-project')
     await page.fill('#edit-name', projectName)

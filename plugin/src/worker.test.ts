@@ -615,8 +615,8 @@ test('alma.approvals maps pending tool requests, skipping ones whose id could no
     [/^GET \/api\/handoff\/tool-approvals$/, () => ok(pending)]
   ])
   assert.deepEqual(await worker.request('alma.approvals', {}), [
-    { requestId: 'tool-approval-1-abc', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x\nCommand:\ntouch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' },
-    { requestId: 'tool-approval-2-def', threadId: 't2', source: 'acp', title: 'Allow ACP Tool Permission?', message: 'run', confirmLabel: '允许', cancelLabel: '拒绝', type: 'danger', tool: 'Read' }
+    { requestId: 'tool-approval-1-abc', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x\nCommand:\ntouch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x', rememberCommand: null },
+    { requestId: 'tool-approval-2-def', threadId: 't2', source: 'acp', title: 'Allow ACP Tool Permission?', message: 'run', confirmLabel: '允许', cancelLabel: '拒绝', type: 'danger', tool: 'Read', rememberCommand: null }
   ])
   assert.equal(calls.filter(call => call.path === '/api/handoff/tool-approvals').length >= 1, true)
   assert.deepEqual(worker.refusals, [])
@@ -630,7 +630,7 @@ test('a raw newline inside an approval message does not hide the rest of the lis
     [/^GET \/api\/handoff\/tool-approvals$/, () => ({ status: 200, body: raw })]
   ])
   assert.deepEqual(await worker.request('alma.approvals', {}), [
-    { requestId: 'tool-approval-3-ghi', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'line one\nline two', confirmLabel: '允许', cancelLabel: '拒绝', type: 'warning', tool: 'touch y' }
+    { requestId: 'tool-approval-3-ghi', threadId: 't1', source: 'bash', title: 'Allow Bash Command?', message: 'line one\nline two', confirmLabel: '允许', cancelLabel: '拒绝', type: 'warning', tool: 'touch y', rememberCommand: null }
   ])
   assert.deepEqual(worker.refusals, [])
 })
@@ -649,7 +649,7 @@ test('the approval socket forwards requests and decisions, and the status item c
   socket.emitFrame({ type: 'show', request: { requestId: 'tool-approval-1-abc', source: 'bash', title: 'Allow Bash Command?', message: 'touch x', threadId: 't1', type: 'danger', metadata: { command: 'touch x' } } })
   await sleep(20)
   assert.deepEqual(posts(entry, 'alma.approval.show'), [
-    '{"requestId":"tool-approval-1-abc","threadId":"t1","source":"bash","title":"Allow Bash Command?","message":"touch x","confirmLabel":"允许","cancelLabel":"拒绝","type":"danger","tool":"touch x"}'
+    '{"requestId":"tool-approval-1-abc","threadId":"t1","source":"bash","title":"Allow Bash Command?","message":"touch x","confirmLabel":"允许","cancelLabel":"拒绝","type":"danger","tool":"touch x","rememberCommand":null}'
   ])
   assert.deepEqual(entry.host.callsOf('notifications.show'), [{ title: 'Alma 等待批准', body: 'Allow Bash Command? · touch x' }])
   assert.ok(entry.host.callsOf('statusBar.update').some(params => (params as { text: string }).text === 'Alma · 待批准 2'))
@@ -724,9 +724,10 @@ const approvalRuleRoutes = (
     return ok({ ok: true })
   }]
 ]
-type ApprovalStoredRule = string | { operation: string; path?: string }
+type ApprovalStoredRule = string | { operation: string; path?: string } | { command: string; path?: string }
 // v3 stores the service, project and the absolute path each rule was created for. A project id alone
-// is never the key, and a rule without its own path cannot authorize anything.
+// is never the key, and a rule without its own path cannot authorize anything. A command rule stores
+// the exact text; its path is display-only.
 const approvalStorage = (
   projects: Record<string, { enabled: boolean; rules: ApprovalStoredRule[] }>,
   service = approvalService
@@ -739,9 +740,11 @@ const approvalStorage = (
           enabled: project.enabled,
           rules: project.rules.map((rule, index) => ({
             id: `rule-${id}-${index}`,
-            operation: typeof rule === 'string' ? rule : rule.operation,
-            path: typeof rule === 'string' ? approvalPath : rule.path ?? approvalPath,
-            createdAt: 1
+            ...(typeof rule === 'string'
+              ? { kind: 'operation', operation: rule, path: approvalPath, createdAt: 1 }
+              : 'command' in rule
+                ? { kind: 'command', command: rule.command, path: rule.path ?? approvalPath, createdAt: 1 }
+                : { kind: 'operation', operation: rule.operation, path: rule.path ?? approvalPath, createdAt: 1 })
           })),
           updatedAt: 1
         }]))
@@ -1186,6 +1189,279 @@ test('the old service is not answered once the address setting changes, even bef
   const auto = posts(entry, 'alma.approval.auto').map(line => JSON.parse(line))
   assert.equal(auto.length, 1)
   assert.equal(auto[0].ok, false)
+})
+
+// Remembered command rules: one exact bash command saved from a real pending request. These tests use
+// only the recorded stand-in Alma; nothing here is approved for real.
+const storedProject = (entry: Mounted) =>
+  (entry.host.data().storage['alma.approval.rules.v3'] as any)?.services?.[approvalService]?.projects?.w1
+
+test('a pending request is remembered as an exact stored command without approving it', async () => {
+  const pending: any[] = []
+  const command = '/usr/bin/git status --short'
+  const entry = await mount(approvalRuleRoutes(pending))
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-30-a', 't3', command, { source: 'thread-send' }))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  // The panel is told this command is eligible to remember; the worker checks it again on creation.
+  assert.equal((await entry.worker.request('alma.approvals', {}) as any)[0].rememberCommand, command)
+  const result = await entry.worker.request('alma.approval.rule.remember', { requestId: 'tool-approval-30-a' })
+  assert.equal(result.approved, false)
+  assert.equal(result.rules.enabled, true)
+  assert.deepEqual(result.rules.rules.map(rule => [rule.kind, rule.operation, rule.command, rule.path, rule.pathMatches]), [
+    ['command', null, command, approvalPath, true]
+  ])
+  // Creating the rule answers nothing: the request is still waiting and no decision was posted.
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.equal(pending.length, 1)
+  // The saved text is the request's command, byte for byte, with the project path and service.
+  assert.deepEqual(storedProject(entry).rules.map((rule: any) => [rule.kind, rule.command, rule.path]), [
+    ['command', command, approvalPath]
+  ])
+  assert.equal(posts(entry, 'alma.approval.rules.changed').length, 1)
+})
+
+test('remember and allow once saves the rule and posts exactly one allow_once', async () => {
+  const pending: any[] = []
+  const command = '/usr/bin/git log -1 --oneline'
+  const entry = await mount(approvalRuleRoutes(pending))
+  showApproval(approvalSocket(), pending, bashApproval('tool-approval-31-a', 't1', command))
+  await sleep(15)
+  const result = await entry.worker.request('alma.approval.rule.remember', { requestId: 'tool-approval-31-a', approveRequest: true })
+  assert.equal(result.approved, true)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-31-a', response: { action: 'allow_once' } }
+  ])
+  // The only decision body is allow_once; an Alma grant is never written.
+  assert.equal(entry.calls.some(call => JSON.stringify(call.body || '').includes('allow_always')), false)
+  assert.equal(pending.length, 0)
+  assert.equal(storedProject(entry).rules[0].command, command)
+  assert.ok(posts(entry, 'alma.approval.resolved').some(raw => raw.includes('tool-approval-31-a')))
+})
+
+test('remember refuses a forged, unknown or malformed request id and writes nothing', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending))
+  // A well-formed id that is not in Alma's pending list cannot be remembered.
+  assert.equal(
+    await entry.worker.request('alma.approval.rule.remember', { requestId: 'tool-approval-39-fake' }).catch((error: Error) => error.message),
+    '该审批已处理或已过期，无法记住'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rule.remember', { requestId: 'not a request id' }).catch((error: Error) => error.message),
+    '审批 ID 无效'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rule.remember', {
+      requestId: 'tool-approval-39-fake', approveRequest: 'yes' as unknown as boolean
+    }).catch((error: Error) => error.message),
+    '允许一次标志必须是布尔值'
+  )
+  assert.equal(storedProject(entry), undefined)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.rules.changed'), [])
+})
+
+test('remember refuses high risk, writes, external origins and non-bash requests', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending))
+  const command = '/usr/bin/git status'
+  const rows: [string, any][] = [
+    ['high', bashApproval('tool-approval-32-a', 't1', command, { riskLevel: 'high' })],
+    ['write', bashApproval('tool-approval-32-b', 't1', command, { mightModifyFiles: true })],
+    ['missing risk', bashApproval('tool-approval-32-c', 't1', command, { riskLevel: undefined })],
+    ['cron', bashApproval('tool-approval-32-d', 't1', command, { source: 'cron' })],
+    ['window', bashApproval('tool-approval-32-e', 't1', command, { source: 'window' })],
+    ['danger type', { ...bashApproval('tool-approval-32-f', 't1', command), type: 'danger' }],
+    ['acp source', { ...bashApproval('tool-approval-32-g', 't1', command), source: 'acp' }]
+  ]
+  for (const [label, row] of rows) {
+    pending.push(row)
+    assert.equal(
+      await entry.worker.request('alma.approval.rule.remember', { requestId: row.requestId }).catch((error: Error) => error.message),
+      '这条请求不能记住：只支持本机来源、bash、medium 风险且非写入的请求',
+      label
+    )
+  }
+  assert.equal(storedProject(entry), undefined)
+  assert.deepEqual(approvalPosts(entry), [])
+})
+
+test('remember refuses empty, multi-line, control-character and over-long commands', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending))
+  const commands = ['', '   ', 'echo one\necho two', 'echo one\recho two', 'echo a\tb', 'echo a\u0000b', 'x'.repeat(2001)]
+  for (const [index, command] of commands.entries()) {
+    const row = bashApproval(`tool-approval-33-${index}`, 't1', command)
+    pending.push(row)
+    const message = await entry.worker.request('alma.approval.rule.remember', { requestId: row.requestId })
+      .catch((error: Error) => error.message)
+    assert.equal(
+      message,
+      index === 0
+        ? '这条请求不能记住：只支持本机来源、bash、medium 风险且非写入的请求'
+        : '命令为空、含换行或控制字符、或超过 2000 字符，不能记住',
+      JSON.stringify(command.slice(0, 20))
+    )
+  }
+  assert.equal(storedProject(entry), undefined)
+  assert.deepEqual(approvalPosts(entry), [])
+})
+
+test('a remembered command auto-approves the same text in every thread of its project', async () => {
+  const pending: any[] = []
+  const command = '/usr/bin/git status --short'
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, rules: [{ command }] } })
+  })
+  const socket = approvalSocket()
+  // Local interactive, `alma thread send` and `alma thread spawn` (thread-send) are all covered.
+  showApproval(socket, pending, bashApproval('tool-approval-34-a', 't1', command))
+  showApproval(socket, pending, bashApproval('tool-approval-34-b', 't3', command, { source: 'thread-send', isSubagent: false }))
+  showApproval(socket, pending, bashApproval('tool-approval-34-c', 't4', command, { source: 'thread-send' }))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-34-a', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-34-b', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-34-c', response: { action: 'allow_once' } }
+  ])
+  assert.equal(posts(entry, 'alma.approval.auto').length, 3)
+})
+
+test('a remembered command does not match another project or another Alma service', async () => {
+  const command = '/usr/bin/git status --short'
+  const serviceB = 'http://other.test'
+  const pendingA: any[] = []
+  const pendingB: any[] = []
+  const settle = (list: any[], body: any) => {
+    const index = list.findIndex(row => row?.requestId === body?.requestId)
+    if (index >= 0) list.splice(index, 1)
+  }
+  const routes: [RegExp, Handler][] = [
+    [/^GET \/api\/threads$/, (body, url) => {
+      const ids = url.searchParams.get('ids')
+      return ok(ids ? approvalRuleThreads.filter(row => ids.split(',').includes(row.id)) : approvalRuleThreads)
+    }],
+    [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Orca Smoke', path: approvalPath })],
+    [/^GET \/api\/workspaces\/w2$/, () => ok({ id: 'w2', name: 'Archived', path: approvalOtherPath })],
+    [/^GET \/api\/handoff\/tool-approvals$/, (body, url) => ok(url.host === 'other.test' ? pendingB : pendingA)],
+    [/^POST \/api\/handoff\/tool-approvals$/, (body, url) => {
+      settle(url.host === 'other.test' ? pendingB : pendingA, body)
+      return ok({ ok: true })
+    }]
+  ]
+  const entry = await mount(routes, {}, { storage: approvalStorage({ w1: { enabled: true, rules: [{ command }] } }) })
+  const socketA = FakeSocket.instances.filter(item => item.url === 'ws://alma.test/ws/handoff/tool-approvals').at(-1)!
+  // The same text in another project is a different rule set.
+  showApproval(socketA, pendingA, bashApproval('tool-approval-35-a', 't5', command))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  // It still matches in the project it was remembered for.
+  showApproval(socketA, pendingA, bashApproval('tool-approval-35-b', 't1', command))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+  // Switch Alma. The same project id on the new service inherits nothing.
+  entry.host.respond('settings.get', { settings: { baseUrl: serviceB } })
+  await entry.worker.request('alma.catalog')
+  await sleep(10)
+  const stateB = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(stateB.service, serviceB)
+  assert.equal(stateB.enabled, false)
+  assert.deepEqual(stateB.rules, [])
+  const socketB = FakeSocket.instances.filter(item => item.url === 'ws://other.test/ws/handoff/tool-approvals').at(-1)!
+  showApproval(socketB, pendingB, bashApproval('tool-approval-35-c', 't1', command))
+  await sleep(20)
+  assert.equal(approvalPosts(entry).length, 1)
+})
+
+test('revoking a remembered command returns that exact text to manual approval', async () => {
+  const command = '/usr/bin/git status'
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, rules: [{ command }] } })
+  })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.deepEqual(state.rules.map(rule => [rule.kind, rule.command]), [['command', command]])
+  await entry.worker.request('alma.approval.rule.remove', { workspaceId: 'w1', ruleId: state.rules[0].id })
+  showApproval(approvalSocket(), pending, bashApproval('tool-approval-36-a', 't1', command))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.equal(posts(entry, 'alma.approval.show').length, 1)
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+})
+
+test('a moved project invalidates directory rules but not a remembered command', async () => {
+  const command = '/usr/bin/git status --short'
+  const paths: Record<string, string | undefined> = { w1: approvalPath, w2: approvalOtherPath }
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending, paths), {}, {
+    storage: approvalStorage({ w1: { enabled: true, rules: ['project-ls', { command }] } })
+  })
+  paths.w1 = '/tmp/orca-moved'
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.deepEqual(state.rules.map(rule => [rule.kind, rule.pathMatches]), [['operation', false], ['command', false]])
+  const socket = approvalSocket()
+  // Neither the old directory's catalog command nor the new one matches the stale catalog rule.
+  showApproval(socket, pending, bashApproval('tool-approval-37-a', 't1', approvalLs()))
+  showApproval(socket, pending, bashApproval('tool-approval-37-b', 't1', approvalLs('/tmp/orca-moved')))
+  // The remembered text is unaffected by the directory change.
+  showApproval(socket, pending, bashApproval('tool-approval-37-c', 't1', command))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-37-c', response: { action: 'allow_once' } }
+  ])
+})
+
+test('a tampered store keeps only well-formed command rows and never derives commands', async () => {
+  const valid = '/usr/bin/true'
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: {
+      'alma.approval.rules.v3': {
+        version: 3,
+        services: {
+          [approvalService]: {
+            projects: {
+              w1: {
+                enabled: true,
+                rules: [
+                  { kind: 'command', id: 'rule-cmd-ok', command: valid, path: approvalPath, createdAt: 1 },
+                  { kind: 'command', id: 'rule-cmd-newline', command: 'true\nfalse', path: approvalPath, createdAt: 1 },
+                  { kind: 'command', id: 'rule-cmd-empty', command: '', path: approvalPath, createdAt: 1 },
+                  { kind: 'command', id: 'rule-cmd-long', command: 'x'.repeat(2001), path: approvalPath, createdAt: 1 },
+                  { kind: 'command', id: 'rule-cmd-dup', command: valid, path: approvalPath, createdAt: 1 },
+                  // A command row still needs a canonical project path; its text is never rebuilt.
+                  { kind: 'command', id: 'rule-cmd-badpath', command: '/bin/false', path: '/tmp/../etc', createdAt: 1 },
+                  { kind: 'operation', id: 'rule-op-bad', operation: 'rm-rf', path: approvalPath, createdAt: 1 },
+                  // A row written before `kind` existed is still an operation rule.
+                  { id: 'rule-op-legacy', operation: 'project-ls', path: approvalPath, createdAt: 1 }
+                ],
+                updatedAt: 1
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.deepEqual(state.rules.map(rule => [rule.kind, rule.command]), [
+    ['command', valid],
+    ['operation', approvalLs()]
+  ])
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-38-a', 't1', valid))
+  showApproval(socket, pending, bashApproval('tool-approval-38-b', 't1', 'true\nfalse'))
+  showApproval(socket, pending, bashApproval('tool-approval-38-c', 't1', 'x'.repeat(2001)))
+  showApproval(socket, pending, bashApproval('tool-approval-38-d', 't1', '/bin/false'))
+  showApproval(socket, pending, bashApproval('tool-approval-38-e', 't1', approvalLs()))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-38-a', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-38-e', response: { action: 'allow_once' } }
+  ])
 })
 
 test('alma.questions maps pending user questions, skipping ones that cannot be answered', async () => {

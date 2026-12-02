@@ -65,17 +65,27 @@ const shim = mode => `(() => {
   const rulesState = () => ({
     service: approvalService, workspaceId: 'w1', workspaceName: 'Smoke project', workspacePath: approvalPath,
     enabled: approvalRules.enabled,
-    rules: approvalRules.rules.map(rule => ({
-      id: rule.id, operation: rule.operation, label: rule.operation === 'project-pwd-ls' ? '确认目录并列出项目根目录' : '列出项目根目录',
-      command: rule.operation === 'project-pwd-ls' ? approvalPwdCommand : approvalCommand,
-      path: approvalPath, pathMatches: true, createdAt: 1
-    })),
+    rules: approvalRules.rules.map(rule => {
+      const command = rule.kind === 'command'
+      return {
+        id: rule.id, kind: command ? 'command' : 'operation', operation: command ? null : rule.operation,
+        label: command ? '记住的命令' : rule.operation === 'project-pwd-ls' ? '确认目录并列出项目根目录' : '列出项目根目录',
+        command: command ? rule.command : rule.operation === 'project-pwd-ls' ? approvalPwdCommand : approvalCommand,
+        path: approvalPath, pathMatches: true, createdAt: 1
+      }
+    }),
     operations: [
       { id: 'project-ls', label: '列出项目根目录', command: approvalCommand, description: '固定的 /bin/ls -la，操作数是项目绝对路径。', needsCwd: false },
       { id: 'project-pwd-ls', label: '确认目录并列出项目根目录', command: approvalPwdCommand, description: '先 /bin/pwd，再固定的 /bin/ls -la；两段都只读。', needsCwd: false }
     ],
     updatedAt: 1
   })
+  // What the worker broadcasts once a card saves an exact command: a command rule that is not path-bound.
+  window.__smoke.addRemembered = command => {
+    approvalRules.rules.push({ id: 'rule-smoke-cmd-1', kind: 'command', command })
+    approvalRules.enabled = true
+    for (const fn of listeners.get('alma.approval.rules.changed') || []) fn(rulesState())
+  }
   ` : ''}
   window.orca = {
     api: { major: 1, minor: 6 }, locale: 'zh-CN', on: () => ({ dispose() {} }),
@@ -84,8 +94,28 @@ const shim = mode => `(() => {
       // hangs, which keeps the test independent of the worker and of Alma.
       request: async (name, input) => {
         calls.push(['request', name, input])
-        if (name === 'alma.approvals') return [{ requestId: 'tool-approval-smoke-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x' }]
+        if (name === 'alma.approvals') {
+          if (${JSON.stringify(mode)} === 'remember') return [{
+            requestId: 'tool-approval-remember-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?',
+            message: 'Execute command: /usr/bin/touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning',
+            tool: '/usr/bin/touch x', rememberCommand: '/usr/bin/touch x'
+          }]
+          return [{ requestId: 'tool-approval-smoke-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?', message: 'Execute command: touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch x', rememberCommand: null }]
+        }
         if (name === 'alma.approval.respond') return { ok: true }
+        if (name === 'alma.approval.rule.remember') {
+          if (input?.requestId !== 'tool-approval-remember-1') throw new Error('smoke: unexpected remember request')
+          const approved = input?.approveRequest === true
+          return {
+            rules: {
+              service: 'http://127.0.0.1:23001', workspaceId: 'w1', workspaceName: 'Smoke project', workspacePath: '/tmp/smoke-project',
+              enabled: true,
+              rules: [{ id: 'rule-remember-1', kind: 'command', operation: null, label: '记住的命令', command: '/usr/bin/touch x', path: '/tmp/smoke-project', pathMatches: true, createdAt: 1 }],
+              operations: [], updatedAt: 1
+            },
+            approved
+          }
+        }
         if (name === 'alma.questions') return [{ requestId: 'user-question-smoke-1', threadId: 't-smoke', source: 'tool', title: 'Color', questions: [{ header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] }] }]
         if (name === 'alma.question.respond') return { ok: true }
         if (name === 'alma.search') return [{ id: 't-smoke', title: 'Smoke thread', workspaceId: null, workspaceName: 'Smoke project', model: null, updatedAt: 0, busy: false, matchCount: 3, hits: [{ messageId: 'm1', role: 'assistant', snippet: 'found in a message' }] }]
@@ -642,7 +672,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -670,6 +700,7 @@ const labels = {
   editor: 'editor document facade that resolves (custom editor)',
   none: 'no document facade (control)',
   messages: 'per-message actions with a history-bearing worker shim',
+  remember: 'remembering a pending command with two-click confirmation and no implicit approval',
   attachments: 'attachments with a history-bearing worker shim',
   project: 'project card, run configuration and agent list with a worker shim',
   plan: 'read-only task graph with a worker shim',
@@ -770,6 +801,83 @@ async function checkApprovals() {
       return
     }
     console.log(`ok    ${label}: a pending request renders and deny posts one decision`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// Remembering a pending command is two clicks and never approves by itself. The first click only
+// reveals the exact text; the second saves the rule. "记住并允许这一次" is a separate two-click
+// action and still posts no allow decision from the panel (the worker alone answers allow_once).
+async function checkApprovalRemember() {
+  const label = labels.remember
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const requests = () => page.evaluate(() => window.__smoke.requests() || [])
+  const remembers = async () => (await requests()).filter(([name]) => name === 'alma.approval.rule.remember')
+  try {
+    await page.goto(`${origin}/chat.html?mode=remember`, { waitUntil: 'load' })
+    const shown = await page.waitForSelector('.approval .approval-remember', { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) return fail('a rememberable pending request did not offer the button')
+    if (await page.locator('.approval-remember-allow').count() !== 1) return fail('the remember-and-allow action was not offered')
+    // First click: show the exact command, send nothing.
+    await page.click('.approval-remember')
+    const armed = await page.waitForSelector('.approval-remember-command', { timeout: 5000 }).then(() => true, () => false)
+    if (!armed) return fail('the first click did not reveal the command to save')
+    const command = await page.textContent('.approval-remember-command')
+    if (command !== '/usr/bin/touch x') return fail(`the confirmation showed ${JSON.stringify(command)}`)
+    const note = await page.textContent('.approval-remember-note')
+    if (!note.includes('本次请求仍需你决定')) return fail(`the confirmation note did not keep the request pending ${JSON.stringify(note)}`)
+    if ((await remembers()).length) return fail('the first click already sent the remember request')
+    // Second click: exactly { requestId }, no approveRequest, and no decision from the panel.
+    await page.click('.approval-remember-confirm-button')
+    const saved = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.approval.rule.remember'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!saved) return fail('the confirmation never reached the worker')
+    let calls = await remembers()
+    if (calls.length !== 1) return fail(`unexpected remember calls ${JSON.stringify(calls)}`)
+    const [name, input] = calls[0]
+    if (name !== 'alma.approval.rule.remember' || input?.requestId !== 'tool-approval-remember-1' || 'approveRequest' in input) {
+      return fail(`the remember body was ${JSON.stringify(input)}`)
+    }
+    const kept = await page.waitForFunction(() =>
+      document.querySelector('.approval') && (document.querySelector('#feedback')?.textContent || '').includes('已记住此命令；本次审批仍需你决定'),
+    null, { timeout: 5000 }).then(() => true, () => false)
+    if (!kept) return fail('remembering alone removed the approval or hid its pending state')
+    if ((await requests()).some(([callName]) => callName === 'alma.approval.respond')) {
+      return fail('remembering alone posted an approval decision')
+    }
+    // "记住并允许这一次": arm it, then confirm; the card leaves only after the worker says approved.
+    await page.click('.approval-remember-allow')
+    const allows = await page.waitForFunction(() => {
+      const confirm = document.querySelector('.approval-remember-confirm-button')
+      return confirm && confirm.textContent === '确认记住并允许这一次'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!allows) return fail('the remember-and-allow action did not ask for confirmation')
+    if ((await remembers()).length !== 1) return fail('arming remember-and-allow sent a request early')
+    await page.click('.approval-remember-confirm-button')
+    const combined = await page.waitForFunction(() => (window.__smoke.requests() || [])
+      .some(([name, input]) => name === 'alma.approval.rule.remember' && input?.approveRequest === true), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!combined) return fail('the combined confirmation never sent approveRequest')
+    calls = await remembers()
+    if (calls.length !== 2) return fail(`unexpected remember calls ${JSON.stringify(calls)}`)
+    if (calls[1][1]?.requestId !== 'tool-approval-remember-1') return fail(`the combined body was ${JSON.stringify(calls[1][1])}`)
+    const gone = await page.waitForFunction(() => !document.querySelector('.approval'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!gone) return fail('the allowed request stayed on screen')
+    const feedback = await page.evaluate(() => document.querySelector('#feedback')?.textContent || '')
+    if (!feedback.includes('已记住并允许这一次：/usr/bin/touch x')) return fail(`unexpected feedback ${JSON.stringify(feedback)}`)
+    if ((await requests()).some(([callName]) => callName === 'alma.approval.respond')) {
+      return fail('the panel posted an approval decision instead of the worker answering once')
+    }
+    console.log(`ok    ${label}: first click only reveals the exact command, confirm sends {requestId} without approving, and the separate combined action saves and allows exactly once`)
   } finally {
     if (errors.length) {
       failed = true
@@ -1360,7 +1468,30 @@ async function checkRules() {
       fail('revoking did not post the service-scoped rule id')
       return
     }
-    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, and auto feedback names the command`)
+    // A remembered command lists with its full text and stays covered even though it is not path-bound,
+    // and it revokes like any other row.
+    const rememberedCommand = '/usr/bin/touch remembered.txt'
+    await page.evaluate(command => window.__smoke.addRemembered(command), rememberedCommand)
+    const listed = await page.waitForFunction(command => {
+      const rows = document.querySelector('#rules-list')?.textContent || ''
+      const row = [...document.querySelectorAll('#rules-list .rules-row')].find(item => item.textContent.includes(command))
+      return row && row.textContent.includes('记住的命令') && row.textContent.includes('自动覆盖') &&
+        row.textContent.includes('按完全相同的命令文本匹配') && !row.textContent.includes('路径已变化') &&
+        (document.querySelector('#rules-coverage')?.textContent || '').includes('逐字节')
+    }, rememberedCommand, { timeout: 5000 }).then(() => true, () => false)
+    if (!listed) {
+      fail('the remembered command was not listed as an exact-text rule')
+      return
+    }
+    await page.click('[data-rule-id="rule-smoke-cmd-1"]')
+    const revoked = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.approval.rule.remove' && input?.ruleId === 'rule-smoke-cmd-1' && input?.service === 'http://127.0.0.1:23001')
+    , null, { timeout: 5000 }).then(() => true, () => false)
+    if (!revoked) {
+      fail('revoking a remembered command did not post its id')
+      return
+    }
+    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, auto feedback names the command, and a remembered command lists by exact text and revokes`)
   } finally {
     if (errors.length) {
       failed = true
@@ -2522,6 +2653,7 @@ try {
   await check('editor')
   await check('none')
   await checkApprovals()
+  await checkApprovalRemember()
   await checkQuestions()
   await checkSearch()
   await checkFlags()

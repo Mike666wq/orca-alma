@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.34.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.35.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -269,8 +269,10 @@ in Alma after 12 minutes and are denied automatically; a card whose request is a
 says so and disappears. With `notifyOnApproval` on, a desktop notification named **Alma 等待批准**
 fires for each new request.
 
-The card is a decision surface, not a policy editor: Alma still decides *whether* to ask, and
-its settings and grants remain the source of truth.
+The card otherwise remains a decision surface, not a policy editor: apart from the two-click
+**记住此命令** / **记住并允许这一次** actions on eligible local requests (see below), Alma still
+decides *whether* to ask, and its settings and grants remain the source of truth. Remembering never
+implicitly approves the current request.
 
 #### Project approval rules
 
@@ -297,6 +299,35 @@ only) are ignored rather than migrated or enabled. If Alma reports a different p
 re-added; re-adding the operation refreshes the rule to the current path. Rules are not Alma grants,
 and the feature never writes `allow_always`, changes Alma settings or extends Alma's permissions.
 
+##### Remembering one real command
+
+0.35.0 adds a second rule kind, a **stored command**. It can only be created from a real pending
+request shown on an approval card, and only by the person: **记住此命令** saves the rule while the
+current request still follows the normal flow, and **记住并允许这一次** saves the rule and allows
+just this request once. Both are two clicks: the first click only reveals the exact command that
+would be saved, and nothing is sent until the second click confirms. Remembering alone never posts
+a decision; the combined action posts exactly one `allow_once`, and only after its own second
+click. A failed save leaves the approval card and the request exactly as they were.
+
+A pending request can be remembered only when it is in Alma's own pending list
+(`GET /api/handoff/tool-approvals`), is a local `bash` request of type `warning` with an explicit
+`riskLevel` of `medium` and `metadata.mightModifyFiles: false`, comes from a local interactive or
+per-project thread (`thread-send` included), and its command is non-empty, at most 2000
+characters and free of newline, NUL, other control characters and DEL. The exact text is stored,
+including the absolute path; the worker does not parse the shell and never matches a prefix,
+suffix, glob or regex. High-risk, write-classified, ACP/script, channel/cron/other-origin requests
+cannot be remembered, and a forged, stale or already-settled `requestId` is refused with nothing
+written to the store.
+
+Stored commands are saved under the same service + `workspaceId` and shown with the directory
+they were created in, but that directory is display-only: matching is byte-for-byte on the
+command text. A changed project path therefore disables catalog/directory rules but does not
+affect a stored command. Every thread of that project on that Alma service is covered; nothing
+from another project or another service is. Once the project switch is on, an identical command
+is answered with exactly one `allow_once`, exactly as a catalog rule is, and a revoke or **清除**
+returns that text immediately to manual approval. The rules tab lists stored commands with
+**记住的命令** and their full command, and **撤销** removes one.
+
 When a request arrives on `/ws/handoff/tool-approvals` (or is found by the reconnect snapshot),
 the frame is treated only as a hint. The worker may answer it only when **all** of these hold:
 
@@ -312,14 +343,16 @@ the frame is treated only as a hint. The worker may answer it only when **all** 
   Any other present value — channel, cron, heartbeat, dispatch, routed, steering, … — is
   self-declared and is not trusted here;
 - it carries a valid `requestId`, `threadId` and `metadata.command`;
-- Alma's `/api/threads?ids=` proves that thread's `workspaceId`, that project has rules enabled on
-  the current service, and the project's current path still equals the path stored on the rule.
-  The worker then renders the catalog command for that path and requires **exact string equality**
-  with the request's command (no prefix, suffix, whitespace normalization, regex or shell parsing);
+- Alma's `/api/threads?ids=` proves that thread's `workspaceId` and that the project has rules
+  enabled on the current service. A catalog operation rule must also still match the project's
+  current path, and the request's command must equal the exact rendered catalog command. A stored
+  command rule ignores the current path and requires **byte-for-byte equality** with its saved
+  text (no prefix, suffix, whitespace normalization, regex or shell parsing);
 - a fresh read of the policy and of Alma's workspace path immediately before answering still finds
-  the same rule enabled on the same service and the same directory — a revoke, disable, clear, path
-  change or Alma address switch that landed after matching wins and leaves the request to the
-  person.
+  the same rule enabled on the same service, the same directory for an operation rule (or the
+  same service and project for a stored command rule), and the same exact command — a revoke,
+  disable, clear, path change or Alma address switch that landed after matching wins and leaves
+  the request to the person.
 
 A match posts exactly one `{action: 'allow_once'}` and removes the card; the worker announces
 `alma.approval.auto` and `alma.approval.resolved`. Duplicate `show` frames are answered once,
@@ -1053,6 +1086,65 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.35.0 — remembering one real command as a project rule
+
+- An approval card now gives the person two actions on an eligible request: **记住此命令** saves
+  the exact command as a rule for the request's own project, and **记住并允许这一次** saves it and
+  allows only this request once. Both are two clicks. The first click reveals the full command and
+  a note that remembering alone does not decide the current request; nothing is sent until the
+  second click. A failed save keeps the card and the request exactly as they were. Remembering
+  alone never posts a decision; the combined action posts exactly one `allow_once` from the worker,
+  after its own confirmation, never from the panel.
+- A stored command is created only from a request that is still in Alma's own pending list
+  (`GET /api/handoff/tool-approvals`), with a matching `requestId`. It must be a local-origin
+  `source: bash` request of `type: warning` with an explicit `riskLevel: medium`,
+  `metadata.mightModifyFiles: false`, and a verified project thread. High-risk, write-classified,
+  ACP/script, external-origin and forged/stale/already-settled requests are refused. The command
+  must be non-empty, at most 2000 characters and free of newline, NUL, other control characters and
+  DEL; it is never parsed, prefixed, regex-matched or normalized.
+- Rules remain stored under `alma.approval.rules.v3` as
+  `services[normalized service].projects[workspaceId]` and are still scoped to the Alma service and
+  project. A stored command records the directory it was created in for display only: matching is
+  byte-for-byte on the command text, so a moved project path disables catalog/directory rules but
+  does not affect stored commands. The rules tab lists each one as **记住的命令** with its full
+  command, `保存目录 …（仅展示）`, and the note that only identical text is matched; **撤销** and
+  **清除** remove them like any other rule. The coverage note counts remembered commands and says
+  they match **逐字节**.
+- The worker exposes `alma.approval.rule.remember` (`{requestId, approveRequest?, service?}`). Its
+  input carries no project or workspace: the project is derived from the pending request's own
+  thread, so a card cannot name another project. A malformed id, a missing row, an ineligible
+  request or a bad command writes nothing. `approveRequest: true` re-checks the current service and
+  posts only `{action: 'allow_once'}`; a conflict counts as already settled, and any other failure
+  returns `approved: false` plus the saved rules and an error, leaving the card.
+- A remembered command auto-approves the same text in every thread of its project on that service,
+  including `thread-send` subagent threads, through the same verification path as a catalog rule.
+  Another project, another Alma service, a different command (even one extra space), a high-risk or
+  write request, and an external origin never match. Revoking or clearing a rule returns that text
+  to manual approval immediately. The whole policy is re-read before answering, so a revoke,
+  disable, clear or address switch that races a request wins.
+- Verified 2026-12-02 from this tree with local sources, mock hosts and fixtures only:
+  - `orca plugin test plugin --json`: **139 tests passed**, none failed or skipped. Ten are new:
+    a real pending row saved with no approval and the exact body; remember-and-allow sending
+    exactly one `allow_once`; forged/unknown/malformed ids writing nothing; high-risk, write,
+    external-origin and non-bash refusals; empty/whitespace-only, multi-line, control-character
+    and over-long commands; cross-thread auto-approval; another project or service not matching;
+    revoke returning the text to manual; a moved project path invalidating directory rules but not a
+    stored command; and a tampered store keeping only well-formed command rows without deriving
+    any command.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.35.0.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 26 startup checks passed**. The new check proves
+    the button is visible, the first click only reveals `/usr/bin/touch x` and sends nothing, the
+    second sends exactly `{requestId}` with no `approveRequest`, the card and its pending feedback
+    stay, the separate **记住并允许这一次** action confirms first, then sends
+    `{requestId, approveRequest: true}`, removes the card and names the command — while no
+    `alma.approval.respond` is ever posted. The rules check also lists a stored command with its
+    full text, **记住的命令**, **自动覆盖** and the exact-text note, and revokes it by id.
+  - The live browser smoke gained a step that pushes a synthetic in-page `alma.approval.show`
+    through the local harness, asserts **记住此命令** is visible, and never clicks or approves
+    anything. All 27 live checks passed read-only, and the disposable workspace was archived. No
+    real pending approval was touched; every allow receipt here is simulated.
 
 ### 0.34.0 — editing a board card's title and body
 
@@ -2119,7 +2211,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1` and `v0.33.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0` and `v0.35.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

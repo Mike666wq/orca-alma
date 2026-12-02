@@ -21,7 +21,8 @@ const assets = new Map([
 ])
 const controls = new Set([
   '/__smoke/rpc', '/__smoke/state', '/__smoke/storage-dump', '/__smoke/storage/get', '/__smoke/storage/set', '/__smoke/storage/delete',
-  '/__smoke/storage/keys', '/__smoke/settings', '/__smoke/external', '/__smoke/fail-next-send', '/__smoke/offline', '/__smoke/inject'
+  '/__smoke/storage/keys', '/__smoke/settings', '/__smoke/external', '/__smoke/fail-next-send', '/__smoke/offline', '/__smoke/inject',
+  '/__smoke/event'
 ])
 
 // The first path at which a value holds `undefined`, or '' when it is pure JSON.
@@ -224,6 +225,15 @@ export async function startSmokeServer({ pluginDir, baseUrl, port = 0 }) {
           state.settings.baseUrl = data.on ? 'http://127.0.0.1:9' : baseUrl
           json(response, 200, { value: state.settings.baseUrl })
         } else if (url.pathname === '/__smoke/inject') { state.inject = data; json(response, 200, { value: true }) }
+        else if (url.pathname === '/__smoke/event') {
+          // Push one panel event into the page, exactly as a worker post would. Used for synthetic
+          // approvals so a smoke step can check the card without touching any real pending request.
+          if (typeof data.event !== 'string' || !data.event.startsWith('alma.')) {
+            return json(response, 400, { error: 'alma.* event name required' })
+          }
+          broadcast('post', { event: data.event, payload: data.payload })
+          json(response, 200, { value: true })
+        }
         return
       }
       if (request.method !== 'GET') return json(response, 405, { error: 'GET required' })

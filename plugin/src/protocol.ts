@@ -486,6 +486,9 @@ export type AlmaApproval = {
   cancelLabel: string
   type: 'warning' | 'danger'
   tool: string
+  // The exact command text when this request may be remembered as a project command rule, else null.
+  // The worker re-reads the request from Alma and re-checks every condition before saving anything.
+  rememberCommand: string | null
 }
 
 export type AlmaApprovalAction = 'allow_once' | 'allow_always' | 'deny' | 'deny_with_reason'
@@ -522,11 +525,16 @@ export type AlmaApprovalOperation = {
 
 export type AlmaApprovalRule = {
   id: string
-  operation: string
+  // `operation` is one of the fixed catalog commands; `command` is one exact bash command a person
+  // remembered from a real pending request. Operation rules are bound to the project directory they
+  // were created for; command rules keep that path for display but match on the exact text alone.
+  kind: 'operation' | 'command'
+  operation: string | null
   label: string
   command: string
   // The absolute project path the rule was created for, and whether Alma still reports that path.
-  // A rule whose path no longer matches is displayed but never matched.
+  // An operation rule whose path no longer matches is displayed but never matched. A command rule
+  // keeps matching its exact text after the project directory changes.
   path: string
   pathMatches: boolean
   createdAt: number
@@ -543,6 +551,16 @@ export type AlmaApprovalRules = {
   rules: AlmaApprovalRule[]
   operations: AlmaApprovalOperation[]
   updatedAt: number | null
+}
+
+// What remembering one pending request returns: the project's new rule state, and whether the same
+// explicit action also answered that one request (`allow_once`). `error` is set when the rule was
+// saved but the optional one-time allow could not be completed; the request then stays with the
+// person and the card must remain.
+export type AlmaApprovalRemember = {
+  rules: AlmaApprovalRules
+  approved: boolean
+  error?: string
 }
 
 // Posted when a pending request matched a rule: `ok` says whether Alma accepted the one-time allow.
@@ -728,6 +746,13 @@ export type AlmaRequests = {
   // no longer configured is refused rather than applied to the new one.
   'alma.approval.rules': { input: { workspaceId: string; service?: string }; output: AlmaApprovalRules }
   'alma.approval.rule.add': { input: { workspaceId: string; operation: string; service?: string }; output: AlmaApprovalRules }
+  // Remember one real pending bash request (must still be in Alma's pending list) as a stored command
+  // rule for the request's own project. Nothing is approved unless `approveRequest` is explicitly
+  // true, in which case that one request also gets `allow_once` — never `allow_always`.
+  'alma.approval.rule.remember': {
+    input: { requestId: string; approveRequest?: boolean; service?: string }
+    output: AlmaApprovalRemember
+  }
   'alma.approval.rule.remove': { input: { workspaceId: string; ruleId: string; service?: string }; output: AlmaApprovalRules }
   'alma.approval.rules.enable': { input: { workspaceId: string; enabled: boolean; service?: string }; output: AlmaApprovalRules }
   'alma.approval.rules.clear': { input: { workspaceId: string; service?: string }; output: AlmaApprovalRules }

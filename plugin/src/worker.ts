@@ -305,6 +305,11 @@ function mapApproval(request: any): AlmaApproval | null {
   const metadata = request.metadata && typeof request.metadata === 'object' ? request.metadata : {}
   const threadId = text(request.threadId).trim()
   const label = [metadata.toolName, metadata.kind, metadata.command].map(text).find(value => value.trim()) || text(request.source)
+  // The panel may offer "remember this command" only when the worker would accept it: the same local
+  // bash / medium / non-write gate used for automatic matching, and one bounded single-line command.
+  // This is a display hint; the real validation happens again when the rule is created.
+  const candidate = approvalCandidate(request)
+  const rememberCommand = candidate ? normalizeApprovalCommand(candidate.command) : null
   return {
     requestId,
     threadId: threadId || null,
@@ -314,7 +319,8 @@ function mapApproval(request: any): AlmaApproval | null {
     confirmLabel: text(request.confirmLabel).trim() || '允许',
     cancelLabel: text(request.cancelLabel).trim() || '拒绝',
     type: request.type === 'danger' ? 'danger' : 'warning',
-    tool: label.trim().slice(0, 160)
+    tool: label.trim().slice(0, 160),
+    rememberCommand
   }
 }
 
@@ -1856,7 +1862,22 @@ const approvalWorkspaceIdPattern = /^[A-Za-z0-9_-]{1,128}$/
 const reservedObjectKeys = new Set(['__proto__', 'constructor', 'prototype'])
 // The store is keyed by id; a reserved object key would replace a prototype instead of adding a row.
 const isApprovalWorkspaceId = (id: string) => approvalWorkspaceIdPattern.test(id) && !reservedObjectKeys.has(id)
-const approvalRuleLimit = approvalOperationSpecs.length
+// The catalog stays at two operations; remembered commands are a separate, person-created set. Both
+// live in one project row, and each has its own cap so a long command list cannot crowd the catalog.
+const approvalOperationLimit = approvalOperationSpecs.length
+const approvalCommandLimit = 50
+// A remembered command is one real pending bash request saved verbatim. It must be a single visible
+// line: empty text, any C0 control character (newline, carriage return, tab included) or more than
+// 2000 characters is refused rather than trimmed or normalized. Matching stays byte-for-byte.
+const approvalCommandMaxLength = 2000
+const approvalCommandPattern = /^[^\u0000-\u001f\u007f]+$/
+function normalizeApprovalCommand(value: unknown): string | null {
+  const raw = text(value)
+  // Whitespace-only is empty for this purpose; any surrounding spaces on a real command stay as they
+  // are, because matching is byte-for-byte.
+  if (!raw.trim() || raw.length > approvalCommandMaxLength || !approvalCommandPattern.test(raw)) return null
+  return raw
+}
 // The catalog is POSIX shell. On Windows the operand quoting below would be wrong, so the feature is
 // not offered there rather than offering a command that cannot be made safe.
 const approvalShellSupported = platform() !== 'win32'
@@ -1885,7 +1906,12 @@ function publicApprovalOperation(operation: ApprovalOperationSpec, path: string)
   return { id: operation.id, label: operation.label, command: operation.render(quoteApprovalPath(path)), description: operation.description, needsCwd: false }
 }
 
-type StoredApprovalRule = { id: string; operation: string; path: string; createdAt: number }
+// An operation rule is the fixed catalog command for a project path. A command rule is one exact
+// bash command the person chose to remember from a real pending request. Both keep the project path
+// they were created for; the command rule carries it for display only and matches on the text alone.
+type StoredApprovalOperationRule = { kind: 'operation'; id: string; operation: string; path: string; createdAt: number }
+type StoredApprovalCommandRule = { kind: 'command'; id: string; command: string; path: string; createdAt: number }
+type StoredApprovalRule = StoredApprovalOperationRule | StoredApprovalCommandRule
 type StoredApprovalProject = { enabled: boolean; rules: StoredApprovalRule[]; updatedAt: number | null }
 type StoredApprovalService = { projects: Record<string, StoredApprovalProject> }
 type StoredApprovalPolicy = { version: 3; services: Record<string, StoredApprovalService> }
@@ -1924,10 +1950,12 @@ function rememberBounded<T>(set: Set<T>, value: T, limit = 500): void {
   if (first !== undefined) set.delete(first)
 }
 
-// The store is a local file a person can edit, so it is data, not policy: only a known operation id
-// and a canonical absolute path survive, and the command is always derived from the catalog above,
-// never read from storage. A rule whose path is missing or malformed is dropped, not repaired from
-// the current project, because that would silently move the rule to a different directory.
+// The store is a local file a person can edit, so it is data, not policy: an operation rule keeps
+// only a known operation id, a command rule keeps only a bounded single-line command, and every rule
+// keeps a canonical absolute path. Catalog commands are always derived from the catalog above, never
+// read from storage. A rule whose path is missing or malformed is dropped, not repaired from the
+// current project, because that would silently move the rule to a different directory. Command rules
+// with the same exact text are collapsed to one row.
 function readApprovalPolicy(raw: unknown): StoredApprovalPolicy {
   const policy = emptyApprovalPolicy()
   if (!raw || typeof raw !== 'object') return policy
@@ -1942,22 +1970,33 @@ function readApprovalPolicy(raw: unknown): StoredApprovalPolicy {
       if (!isApprovalWorkspaceId(workspaceId) || !projectEntry || typeof projectEntry !== 'object' || Array.isArray(projectEntry)) continue
       const project = projectEntry as { enabled?: unknown; rules?: unknown; updatedAt?: unknown }
       const rules: StoredApprovalRule[] = []
-      const seen = new Set<string>()
+      const seenOperations = new Set<string>()
+      const seenCommands = new Set<string>()
       for (const item of Array.isArray(project.rules) ? project.rules : []) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-        const row = item as { id?: unknown; operation?: unknown; path?: unknown; createdAt?: unknown }
+        const row = item as { kind?: unknown; id?: unknown; operation?: unknown; command?: unknown; path?: unknown; createdAt?: unknown }
         const id = text(row.id).trim()
-        const operation = text(row.operation).trim()
         const path = normalizeApprovalPath(row.path)
-        if (!approvalRuleIdPattern.test(id) || !approvalOperationById.has(operation) || !path || seen.has(operation)) continue
-        seen.add(operation)
+        if (!approvalRuleIdPattern.test(id) || !path) continue
         const createdAt = Number(row.createdAt)
-        rules.push({ id, operation, path, createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.trunc(createdAt) : 0 })
+        const at = Number.isFinite(createdAt) && createdAt > 0 ? Math.trunc(createdAt) : 0
+        // Rows written before command rules existed have no `kind` and only an operation.
+        if (text(row.kind).trim() === 'command') {
+          const command = normalizeApprovalCommand(row.command)
+          if (!command || seenCommands.has(command) || seenCommands.size >= approvalCommandLimit) continue
+          seenCommands.add(command)
+          rules.push({ kind: 'command', id, command, path, createdAt: at })
+          continue
+        }
+        const operation = text(row.operation).trim()
+        if (!approvalOperationById.has(operation) || seenOperations.has(operation) || seenOperations.size >= approvalOperationLimit) continue
+        seenOperations.add(operation)
+        rules.push({ kind: 'operation', id, operation, path, createdAt: at })
       }
       const updatedAt = Number(project.updatedAt)
       projects[workspaceId] = {
         enabled: project.enabled === true,
-        rules: rules.slice(0, approvalRuleLimit),
+        rules,
         updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.trunc(updatedAt) : null
       }
     }
@@ -2009,10 +2048,26 @@ function publicApprovalRules(service: string, workspace: { id: string; name: str
   const project = policy.services[service]?.projects[workspace.id]
   const rules: AlmaApprovalRule[] = []
   for (const rule of project?.rules || []) {
+    if (rule.kind === 'command') {
+      rules.push({
+        id: rule.id,
+        kind: 'command',
+        operation: null,
+        label: '记住的命令',
+        // The stored text is shown verbatim. The path is the one Alma reported when remembering; it is
+        // informational and deliberately does not participate in matching.
+        command: rule.command,
+        path: rule.path,
+        pathMatches: rule.path === workspace.path,
+        createdAt: rule.createdAt
+      })
+      continue
+    }
     const operation = approvalOperationById.get(rule.operation)
     if (!operation) continue
     rules.push({
       id: rule.id,
+      kind: 'operation',
       operation: operation.id,
       label: operation.label,
       command: operation.render(quoteApprovalPath(rule.path)),
@@ -2120,11 +2175,21 @@ async function approvalThread(base: string, threadId: string): Promise<any | nul
   return row
 }
 
-type ApprovalMatch = { service: string; workspaceId: string; path: string; rule: StoredApprovalRule; operation: ApprovalOperationSpec; command: string }
+type ApprovalMatch = {
+  service: string
+  workspaceId: string
+  path: string
+  rule: StoredApprovalRule
+  // Present for a catalog operation rule; absent for a remembered command rule.
+  operation: ApprovalOperationSpec | null
+  command: string
+}
 
-// Exact equality only: the request is re-read from Alma, its thread and project are read fresh, the
-// project's current path must equal the path the rule was created for, and the command must equal the
-// catalog command rendered for that path. No prefix, regex, normalization or cwd inference is involved.
+// Exact equality only: the request is re-read from Alma, its thread and project are read fresh, and
+// the command must equal what the rule covers. A catalog operation rule additionally requires the
+// project's current path to equal the path it was created for; a remembered command rule compares the
+// stored text byte for byte and does not use the project path. No prefix, regex, normalization or cwd
+// inference is involved anywhere.
 async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any): Promise<ApprovalMatch | null> {
   if (!approvalShellSupported) return null
   const hinted = approvalCandidate(request)
@@ -2143,10 +2208,16 @@ async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any
   const project = policy.services[service]?.projects[workspaceId]
   if (!project?.enabled) return null
   for (const rule of project.rules) {
+    if (rule.kind === 'command') {
+      // Remembered commands are stored as one exact line and matched verbatim. The path kept with the
+      // rule is display-only, so moving the project does not change what this rule covers.
+      if (rule.command !== candidate.command) continue
+      return { service, workspaceId, path: workspace.path, rule, operation: null, command: rule.command }
+    }
     const operation = approvalOperationById.get(rule.operation)
     if (!operation) continue
-    // A rule is bound to the directory Alma reported when it was added. A moved project therefore
-    // invalidates the old rule; it must be re-added for the new path.
+    // A catalog rule is bound to the directory Alma reported when it was added. A moved project
+    // therefore invalidates the old rule; it must be re-added for the new path.
     if (rule.path !== workspace.path) continue
     const command = operation.render(quoteApprovalPath(rule.path))
     if (command !== candidate.command) continue
@@ -2169,14 +2240,26 @@ async function commitApprovalMatch(
   const policy = await loadApprovalPolicy(orca)
   const project = policy.services[match.service]?.projects[match.workspaceId]
   const rule = project?.enabled
-    ? project.rules.find(item => item.id === match.rule.id && item.operation === match.rule.operation)
+    ? project.rules.find(item => item.id === match.rule.id && item.kind === match.rule.kind)
     : undefined
   if (!rule) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
-  if (rule.path !== match.path) return { ok: false, error: '规则绑定的项目路径已变化，保持人工批准' }
-  // The directory may have moved after matching; re-read Alma's current path so a rule never answers
-  // a request for a directory other than the one it was created for.
+  if (rule.kind === 'command') {
+    if (match.rule.kind !== 'command' || rule.command !== match.command) {
+      return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+    }
+  } else {
+    if (match.rule.kind !== 'operation' || rule.operation !== match.rule.operation) {
+      return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+    }
+    if (rule.path !== match.path) return { ok: false, error: '规则绑定的项目路径已变化，保持人工批准' }
+  }
+  // The directory may have moved after matching; re-read Alma's current path so a catalog rule never
+  // answers a request for a directory other than the one it was created for. A remembered command is
+  // matched by its text alone, so a moved directory only has to remain a valid project.
   const workspace = await approvalWorkspace(base, match.workspaceId).catch(() => null)
-  if (!workspace || workspace.path !== match.path) return { ok: false, error: '项目路径已变化，保持人工批准' }
+  if (!workspace || (rule.kind === 'operation' && workspace.path !== match.path)) {
+    return { ok: false, error: '项目路径已变化，保持人工批准' }
+  }
   if (!isCurrent()) return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
   // The setting may already point elsewhere before the next catalog refresh tears this socket down.
   // Re-read it here so a request from the old service is never answered after the person switched.
@@ -2323,7 +2406,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (stopped || !isCurrentService(base)) return
         orca.panels.post('alma.approval.auto', json({
           service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
-          operation: match.operation.id, command: match.command, ok: true
+          operation: match.operation?.id || 'stored-command', command: match.command, ok: true
         }))
         if (!autoResolved.has(key)) {
           rememberBounded(autoResolved, key)
@@ -2332,7 +2415,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       } else if (!stopped && isCurrentService(base)) {
         orca.panels.post('alma.approval.auto', json({
           service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
-          operation: match.operation.id, command: match.command, ok: false,
+          operation: match.operation?.id || 'stored-command', command: match.command, ok: false,
           error: result.error || '自动批准没有完成'
         }))
         orca.log(`approval rule ${match.rule.id} matched ${requestId} but was not applied: ${result.error || 'unknown'}`)
@@ -3273,7 +3356,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!chosen) throw new Error('不支持的操作；只能添加固定的只读项目命令')
     const state = await updateApprovalPolicy(orca, policy => {
       const project = approvalProject(policy, service, workspace.id)
-      const existing = project.rules.find(rule => rule.operation === chosen.id)
+      const existing = project.rules.find(rule => rule.kind === 'operation' && rule.operation === chosen.id)
       if (existing) {
         // Re-adding an operation whose rule points at an old directory refreshes the rule to Alma's
         // current verified path instead of leaving a dead rule that can never match.
@@ -3282,13 +3365,97 @@ export default function activate(orca: OrcaWorkerApi): void {
           existing.createdAt = Date.now()
         }
       } else {
-        project.rules.push({ id: newApprovalRuleId(policy, service, workspace.id), operation: chosen.id, path: workspace.path, createdAt: Date.now() })
+        if (project.rules.filter(rule => rule.kind === 'operation').length >= approvalOperationLimit) {
+          throw new Error('这个项目的固定命令规则已满')
+        }
+        project.rules.push({ kind: 'operation', id: newApprovalRuleId(policy, service, workspace.id), operation: chosen.id, path: workspace.path, createdAt: Date.now() })
       }
       project.updatedAt = Date.now()
       return publicApprovalRules(service, workspace, policy)
     })
     if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
     return state
+  })
+  // Remember one real pending bash request as a stored command rule. The request is read from Alma's
+  // authoritative pending list and must pass the same local/bash/medium/non-write gate as automatic
+  // approval; the project comes from the request's own thread, never from the panel. The text is saved
+  // verbatim and matched byte for byte later. Creating the rule does not answer the request: only an
+  // explicit second click (`approveRequest`) posts the one `allow_once` for this request.
+  orca.panels.handle('alma.approval.rule.remember', async ({ requestId, approveRequest, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    if (!approvalShellSupported) throw new Error('当前系统不支持固定 POSIX 命令规则')
+    if (approveRequest !== undefined && typeof approveRequest !== 'boolean') throw new Error('允许一次标志必须是布尔值')
+    const id = required(requestId, '审批 ').trim()
+    if (!approvalIdPattern.test(id)) throw new Error('审批 ID 无效')
+    const rows = await api<unknown>(base, '/api/handoff/tool-approvals').catch(() => null)
+    if (!Array.isArray(rows)) throw new Error('Alma 返回的审批列表无法读取')
+    const row = rows.find((item: any) => text(item?.requestId).trim() === id)
+    if (!row) throw new Error('该审批已处理或已过期，无法记住')
+    const candidate = approvalCandidate(row)
+    if (!candidate) throw new Error('这条请求不能记住：只支持本机来源、bash、medium 风险且非写入的请求')
+    const command = normalizeApprovalCommand(candidate.command)
+    if (!command) throw new Error('命令为空、含换行或控制字符、或超过 2000 字符，不能记住')
+    // The request's own thread proves the project; a request from another project is remembered there,
+    // not in whichever project the panel happens to show.
+    const thread = await approvalThread(base, candidate.threadId)
+    const workspaceId = text(thread?.workspaceId).trim()
+    if (!thread || !isApprovalWorkspaceId(workspaceId)) throw new Error('这条审批没有可验证的项目，不能记住')
+    const workspace = await approvalWorkspace(base, workspaceId)
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      const existing = project.rules.find(rule => rule.kind === 'command' && rule.command === command)
+      if (existing) {
+        // The same exact text is one rule; keep its id and refresh the display path.
+        existing.path = workspace.path
+        existing.createdAt = Date.now()
+      } else {
+        if (project.rules.filter(rule => rule.kind === 'command').length >= approvalCommandLimit) throw new Error('这个项目的记住命令已达上限')
+        project.rules.push({
+          kind: 'command', id: newApprovalRuleId(policy, service, workspace.id), command, path: workspace.path, createdAt: Date.now()
+        })
+      }
+      // Remembering this request is a request to answer the same text from now on; the project switch
+      // is turned on so the saved rule actually takes effect.
+      project.enabled = true
+      project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    let approved = false
+    let failure = ''
+    if (approveRequest === true) {
+      // The setting may have moved between the rule write and the answer; never answer the old service.
+      const current = await baseUrl(orca).then(serviceKey).catch(() => '')
+      if (current !== service) {
+        failure = 'Alma 服务地址已更改，保持人工批准'
+      } else {
+        try {
+          const result = await api<{ ok?: boolean }>(base, '/api/handoff/tool-approvals', 'POST', {
+            requestId: id,
+            response: { action: 'allow_once' }
+          })
+          if (result?.ok !== true) failure = 'Alma 未确认这次允许'
+          else {
+            approved = true
+            pendingApprovals.delete(id)
+            paintStatus()
+          }
+        } catch (error) {
+          if (conflict(error)) {
+            approved = true
+            pendingApprovals.delete(id)
+            paintStatus()
+          } else {
+            failure = `规则已记住，但这一次没有允许：${errorText(error).slice(0, 200)}`
+          }
+        }
+      }
+    }
+    if (isCurrentService(base)) {
+      orca.panels.post('alma.approval.rules.changed', json(state))
+      if (approved) orca.panels.post('alma.approval.resolved', json({ requestId: id, approved: true, action: 'allow_once' }))
+    }
+    return { rules: state, approved, ...(failure && { error: failure }) }
   })
   orca.panels.handle('alma.approval.rule.remove', async ({ workspaceId, ruleId, service: claimed }) => {
     const base = await baseUrl(orca)
