@@ -132,6 +132,7 @@ const shim = (mode, config = {}) => `(() => {
       request: async (name, input) => {
         calls.push(['request', name, input])
         if (name === 'alma.approvals') {
+          if (${JSON.stringify(mode)} === 'pending-error') throw new Error('Alma 连接失败')
           if (${JSON.stringify(mode)} === 'remember') return [{
             requestId: 'tool-approval-remember-1', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?',
             message: 'Execute command: /usr/bin/touch x', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning',
@@ -153,7 +154,10 @@ const shim = (mode, config = {}) => `(() => {
             approved
           }
         }
-        if (name === 'alma.questions') return [{ requestId: 'user-question-smoke-1', threadId: 't-smoke', source: 'tool', title: 'Color', questions: [{ header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] }] }]
+        if (name === 'alma.questions') {
+          if (${JSON.stringify(mode)} === 'pending-error') throw new Error('Alma 连接失败')
+          return [{ requestId: 'user-question-smoke-1', threadId: 't-smoke', source: 'tool', title: 'Color', questions: [{ header: 'Color', question: 'Which color?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Red' }, { label: 'Blue', description: 'cool' }] }] }]
+        }
         if (name === 'alma.question.respond') return { ok: true }
         if (name === 'alma.search') return [{ id: 't-smoke', title: 'Smoke thread', workspaceId: null, workspaceName: 'Smoke project', model: null, updatedAt: 0, busy: false, matchCount: 3, hits: [{ messageId: 'm1', role: 'assistant', snippet: 'found in a message' }] }]
         ${mode === 'messages' ? `
@@ -257,9 +261,12 @@ const shim = (mode, config = {}) => `(() => {
           return rulesState()
         }
         if (name === 'alma.approval.rules.clear') {
+          if (!input?.service) throw new Error('smoke: rules clear without a service')
           approvalRules.enabled = false
           approvalRules.scope = 'rules'
           approvalRules.rules = []
+          approvalRules.autoCount = 0
+          approvalRules.recentAuto = []
           return rulesState()
         }
         if (name === 'alma.project.info') return {
@@ -965,7 +972,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1315,13 +1322,41 @@ async function checkApprovals() {
       console.error(`FAIL  ${label}: the scope note does not state the session-only limit ${JSON.stringify(scopeNote)}`)
       return
     }
+    // Denying first opens an optional reason box: opening it decides nothing, and cancel leaves the
+    // request exactly as it was.
     await page.click('.approval-deny')
-    const posted = await page.waitForFunction(() => (window.__smoke.requests() || [])
-      .some(([name, input]) => name === 'alma.approval.respond' && input?.action === 'deny'), null, { timeout: 5000 })
-      .then(() => true, () => false)
-    if (!posted) {
+    const denyBox = await page.waitForSelector('.approval-deny-box', { timeout: 5000 }).then(() => true, () => false)
+    if (!denyBox) {
       failed = true
-      console.error(`FAIL  ${label}: deny was not posted to the worker`)
+      console.error(`FAIL  ${label}: the deny button did not offer a reason box`)
+      return
+    }
+    const opened = await page.evaluate(() => (window.__smoke.requests() || []).some(([name]) => name === 'alma.approval.respond'))
+    if (opened) {
+      failed = true
+      console.error(`FAIL  ${label}: opening the deny box posted a decision`)
+      return
+    }
+    await page.click('.approval-deny-cancel')
+    const cancelled = await page.evaluate(() => ({
+      box: Boolean(document.querySelector('.approval-deny-box')),
+      posts: (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.respond').length
+    }))
+    if (cancelled.box || cancelled.posts !== 0) {
+      failed = true
+      console.error(`FAIL  ${label}: cancelling the deny box changed the request ${JSON.stringify(cancelled)}`)
+      return
+    }
+    // A reason typed into the box is sent with deny_with_reason, and the card leaves.
+    await page.click('.approval-deny')
+    await page.fill('.approval-deny-reason', '这个命令会改动工作区')
+    await page.click('.approval-deny-confirm')
+    const reasoned = await page.waitForFunction(() => (window.__smoke.requests() || [])
+      .some(([name, input]) => name === 'alma.approval.respond' && input?.action === 'deny_with_reason' && input?.reason === '这个命令会改动工作区'),
+    null, { timeout: 5000 }).then(() => true, () => false)
+    if (!reasoned) {
+      failed = true
+      console.error(`FAIL  ${label}: the reason was not posted with deny_with_reason`)
       return
     }
     const gone = await page.waitForFunction(() => !document.querySelector('.approval'), null, { timeout: 5000 })
@@ -1331,7 +1366,62 @@ async function checkApprovals() {
       console.error(`FAIL  ${label}: the settled card stayed on screen`)
       return
     }
-    console.log(`ok    ${label}: a pending request renders and deny posts one decision`)
+    // The box also offers a plain deny, which posts `deny` and no reason at all.
+    await page.evaluate(() => window.__smoke.pushEvent('alma.approval.list', [{
+      requestId: 'tool-approval-smoke-2', threadId: 't-smoke', source: 'bash', title: 'Allow Bash Command?',
+      message: 'Execute command: touch y', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'touch y', rememberCommand: null
+    }]))
+    await page.click('.approval-deny')
+    await page.click('.approval-deny-actions .approval-deny')
+    const plain = await page.waitForFunction(() => {
+      const calls = (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.respond')
+      const last = calls[calls.length - 1]
+      return calls.length === 2 && last?.[1]?.requestId === 'tool-approval-smoke-2' && last?.[1]?.action === 'deny' && !('reason' in last[1])
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!plain) {
+      failed = true
+      console.error(`FAIL  ${label}: the plain deny inside the box did not post a bare deny`)
+      return
+    }
+    console.log(`ok    ${label}: a pending request renders, deny opens an optional reason box without deciding, cancel writes nothing, a reason posts deny_with_reason, the box also offers a bare deny, and the always button says it is session-only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// A failed pending-list read is visible above the composer with a retry, rather than looking like no
+// request is waiting. Both channels (approvals and questions) report their own failure.
+async function checkPendingErrors() {
+  const label = 'pending read failures'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=pending-error`, { waitUntil: 'load' })
+    const shown = await page.waitForFunction(() => {
+      const approvals = document.querySelector('#approvals')?.textContent || ''
+      const questions = document.querySelector('#questions')?.textContent || ''
+      return approvals.includes('审批列表读取失败') && approvals.includes('Alma 连接失败') &&
+        questions.includes('提问列表读取失败') && Boolean(document.querySelector('#approvals .approval-load-retry'))
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!shown) {
+      fail('a failed pending read stayed invisible or offered no retry')
+      return
+    }
+    const before = await page.evaluate(() => (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approvals').length)
+    await page.click('#approvals .approval-load-retry')
+    const retried = await page.waitForFunction(count => (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approvals').length > count,
+      before, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) {
+      fail('the retry button did not ask the worker again')
+      return
+    }
+    console.log(`ok    ${label}: a failed approval or question read is shown with its error and a retry that asks again`)
   } finally {
     if (errors.length) {
       failed = true
@@ -1941,6 +2031,11 @@ async function checkRules() {
       fail(`unexpected default scope ${JSON.stringify(defaultScope)}`)
       return
     }
+    // With nothing stored and the switch off there is nothing to clear, so the control stays hidden.
+    if (!(await page.evaluate(() => document.querySelector('#rules-clear')?.hidden))) {
+      fail('the clear-all control was offered on an empty, disabled policy')
+      return
+    }
     // The catalog holds exactly the two fixed absolute-path reads; git and arbitrary commands are
     // never offered, and the full command is visible and copyable for use in a thread.
     const catalog = await page.textContent('#rules-catalog')
@@ -2112,7 +2207,41 @@ async function checkRules() {
       fail('revoking a remembered command did not post its id')
       return
     }
-    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, the broad scope needs two clicks and cancels cleanly, switching back narrows while keeping receipts, auto feedback names the command, and a remembered command lists by exact text and revokes`)
+    // Clearing everything is two clicks: the first only arms the label and writes nothing; the second
+    // sends the service-scoped clear, and the panel shows the switch off and the narrow scope again.
+    await page.click('.rules-add')
+    const readded = await page.waitForFunction(() => (document.querySelector('#rules-list')?.textContent || '').includes('自动覆盖'),
+      null, { timeout: 5000 }).then(() => true, () => false)
+    if (!readded) {
+      fail('the rule needed for the clear check was not re-added')
+      return
+    }
+    const clearBefore = await page.evaluate(() => (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.clear').length)
+    await page.click('#rules-clear')
+    const clearArmed = await page.evaluate(() => ({
+      armed: document.querySelector('#rules-clear')?.classList.contains('armed'),
+      label: document.querySelector('#rules-clear')?.textContent || '',
+      clears: (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.clear').length
+    }))
+    if (!clearArmed.armed || !clearArmed.label.includes('再点一次') || clearArmed.clears !== clearBefore) {
+      fail(`the first clear click did not arm without writing ${JSON.stringify(clearArmed)}`)
+      return
+    }
+    await page.click('#rules-clear')
+    const cleared = await page.waitForFunction(before => {
+      const clears = (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.clear')
+      return clears.length === before + 1 && clears[clears.length - 1][1]?.service === 'http://127.0.0.1:23001' &&
+        !document.querySelector('#rules-enabled')?.checked &&
+        document.querySelector('#rules-mode-rules')?.checked &&
+        !(document.querySelector('#rules-list')?.textContent || '').includes('自动覆盖') &&
+        Boolean(document.querySelector('#rules-clear')?.hidden) &&
+        (document.querySelector('#feedback')?.textContent || '').includes('已清除全部规则')
+    }, clearBefore, { timeout: 5000 }).then(() => true, () => false)
+    if (!cleared) {
+      fail('the confirmed clear did not post the service-scoped clear and reset the panel')
+      return
+    }
+    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, the broad scope needs two clicks and cancels cleanly, switching back narrows while keeping receipts, auto feedback names the command, a remembered command lists by exact text and revokes, and clearing everything takes two clicks and resets the switch and scope`)
   } finally {
     if (errors.length) {
       failed = true
@@ -4039,6 +4168,7 @@ try {
   await check('editor')
   await check('none')
   await checkApprovals()
+  await checkPendingErrors()
   await checkApprovalRemember()
   await checkQuestions()
   await checkSearch()

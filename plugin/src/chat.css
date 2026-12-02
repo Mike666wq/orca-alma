@@ -179,6 +179,20 @@ h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; 
 .approval-remember-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
 .approval-scope-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
 .approval-remember-command { margin: 0; max-height: 96px; overflow: auto; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--canvas) 65%, transparent); color: var(--ink); font: 10.5px/1.45 var(--orca-font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Denying with an explanation: the box stays inline so the reason is written next to the request. */
+.approval-deny-box { display: grid; gap: 5px; padding-top: 5px; border-top: 1px dashed var(--line); }
+.approval-deny-reason { width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font-size: 11.5px; }
+.approval-deny-reason:focus { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); outline: none; }
+.approval-deny-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.approval-deny-actions button { padding: 4px 9px; border-radius: 6px; font-size: 11.5px; }
+.approval-deny-confirm { color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line)); font-weight: 600; }
+.approval-deny-confirm:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.approval-deny-cancel { color: var(--muted); border: 1px solid var(--line); }
+/* A failed pending-list read must be visible: a request waiting in Alma otherwise looks like none. */
+.approval-load-error { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 7%, var(--surface)); }
+.approval-load-text { flex: 1; min-width: 0; color: var(--ink); font-size: 11px; overflow-wrap: anywhere; }
+.approval-load-retry { flex: none; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11px; }
+.approval-load-retry:hover { border-color: var(--accent); color: var(--accent); }
 
 /* Questions: Alma holds the turn until every question is answered. */
 .questions { display: grid; gap: 6px; margin: 0 0 7px; max-height: min(52vh, 380px); overflow: auto; }
@@ -359,6 +373,12 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 /* Project approval rules: a closed catalog of read-only commands, off unless explicitly enabled. */
 .rules-toggle { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--ink); font-size: 12px; font-weight: 550; cursor: pointer; }
 .rules-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+/* The clear-all control lives on the rules header line and needs its own second click. */
+.rules-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rules-clear { flex: none; padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 11px; }
+.rules-clear:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.rules-clear.armed { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); font-weight: 600; }
+.rules-clear:disabled { opacity: .5; cursor: default; }
 /* Scope choice: two radios, with the broader one revealing an explicit risk confirmation. */
 .rules-mode { display: grid; gap: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); }
 .rules-mode-title { color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .02em; }

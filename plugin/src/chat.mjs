@@ -39,8 +39,8 @@ const state = {
   run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
-  approvals: new Map(), approvalBusy: '', approvalRemember: null,
-  questions: new Map(), questionBusy: '',
+  approvals: new Map(), approvalBusy: '', approvalRemember: null, approvalDeny: null, approvalsError: '',
+  questions: new Map(), questionBusy: '', questionsError: '',
   messageBusy: '',
   // Attachments the composer will send, keyed like a draft. They stay in memory only: a draft is
   // written to storage on every keystroke and storage refuses values over 256 KiB, so neither a path
@@ -48,7 +48,7 @@ const state = {
   attach: {},
   // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
   // being edited (kept in the frame, written only on 保存).
-  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', planWriteError: '', planNotice: '', planClaim: null, planBusy: '', planForm: null, planConfirm: '', rules: null, rulesLoading: false, rulesError: '', rulesBusy: '', error: '' },
+  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', planWriteError: '', planNotice: '', planClaim: null, planBusy: '', planForm: null, planConfirm: '', rules: null, rulesLoading: false, rulesError: '', rulesBusy: '', rulesClear: false, error: '' },
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
@@ -471,6 +471,12 @@ const currentProjectId = () => state.project || selectedThread()?.workspaceId ||
 
 function setProjectTab(tab) {
   state.projectDialog.tab = tab
+  // An armed clear or scope confirmation belongs to the rules tab; leaving it disarms both, so a
+  // later visit cannot act on a click made in another context.
+  if (tab !== 'rules') {
+    state.projectDialog.rulesClear = false
+    state.projectDialog.rulesScopeConfirm = false
+  }
   for (const name of ['card', 'config', 'agents', 'plan', 'rules']) {
     const chosen = name === tab
     $(`tab-${name}`).setAttribute('aria-selected', String(chosen))
@@ -1130,6 +1136,18 @@ function renderRules() {
   const error = $('rules-error')
   error.textContent = dialogState.rulesError
   error.hidden = !dialogState.rulesError
+  // Clearing everything is one action with two clicks: it revokes every rule, turns the switch off
+  // and returns the scope to the narrow default, so it never happens on a single stray click.
+  const clear = $('rules-clear')
+  if (clear) {
+    const hasSomething = Boolean(rules) && (rules.rules.length > 0 || rules.enabled || approvalScopeOf(rules) === 'readonly')
+    const armed = Boolean(rules) && dialogState.rulesClear
+    clear.hidden = !hasSomething
+    clear.textContent = armed ? '再点一次：清除全部并关闭自动批准' : '清除全部规则'
+    clear.classList.toggle('armed', armed)
+    clear.disabled = !hasSomething || busy
+    clear.setAttribute('aria-label', armed ? '再点一次清除全部规则、关闭自动批准并恢复为仅记住的命令范围' : '清除全部规则')
+  }
   // Scope radios: choosing the broader "read-only" scope only arms a confirmation; the risk text is
   // displayed and nothing is written until the person presses the confirm button a second time.
   const mode = $('rules-mode')
@@ -1333,6 +1351,19 @@ async function writeRules(request, input, feedback) {
 const addRule = operation => writeRules('alma.approval.rule.add', { operation }, '已添加批准规则')
 const removeRule = ruleId => writeRules('alma.approval.rule.remove', { ruleId }, '已撤销批准规则')
 const toggleRulesEnabled = enabled => writeRules('alma.approval.rules.enable', { enabled }, enabled ? '已启用批准规则' : '已关闭批准规则')
+// Clearing every rule is two clicks: the first only arms the label, the second writes. It revokes the
+// rules, turns the switch off and resets the scope, so re-enabling later starts narrow.
+function requestClearRules() {
+  const dialogState = state.projectDialog
+  if (!dialogState.rules || dialogState.rulesBusy) return
+  if (!dialogState.rulesClear) {
+    dialogState.rulesClear = true
+    renderRules()
+    return
+  }
+  dialogState.rulesClear = false
+  void writeRules('alma.approval.rules.clear', {}, '已清除全部规则；自动批准已关闭，范围已恢复为仅记住的命令')
+}
 // First click arms the risk explanation; only the explicit confirm button writes the broader scope.
 function chooseRulesScope(scope, confirmed = false) {
   const dialogState = state.projectDialog
@@ -1378,6 +1409,7 @@ function openProjectDialog(tab = 'card') {
   dialogState.rulesError = ''
   dialogState.rulesBusy = ''
   dialogState.rulesScopeConfirm = false
+  dialogState.rulesClear = false
   dialogState.saving = false
   if (changed) {
     $('project-title').textContent = projectFor(id)?.name || '项目'
@@ -5675,7 +5707,13 @@ function applyApprovalList(list) {
 async function refreshApprovals() {
   try {
     applyApprovalList(await call('alma.approvals'))
-  } catch { /* Alma without the approval endpoint shows none; the rest of the panel still works. */ }
+    state.approvalsError = ''
+  } catch (error) {
+    // Alma older than the approval endpoint has none; that is not an error worth a banner. Every other
+    // failure is shown, because a request waiting in Alma would otherwise leave no trace here.
+    state.approvalsError = /404|not found|未知请求|unknown request/i.test(errorText(error)) ? '' : errorText(error)
+  }
+  renderApprovals()
 }
 
 function approvalThread(approval) {
@@ -5687,10 +5725,11 @@ function approvalThread(approval) {
 function renderApprovals() {
   const container = $('approvals')
   // An armed "remember" belongs to a request; once that request is settled (here or elsewhere) the
-  // confirmation disappears with its card.
+  // confirmation disappears with its card. The same holds for an armed denial reason.
   if (state.approvalRemember && !state.approvals.has(state.approvalRemember.requestId)) state.approvalRemember = null
+  if (state.approvalDeny && !state.approvals.has(state.approvalDeny.requestId)) state.approvalDeny = null
   const list = [...state.approvals.values()]
-  if (!list.length) {
+  if (!list.length && !state.approvalsError) {
     container.hidden = true
     container.replaceChildren()
     return
@@ -5698,7 +5737,16 @@ function renderApprovals() {
   // The thread on screen first: its request is the one a send is waiting on.
   list.sort((a, b) => Number(b.threadId === state.selected) - Number(a.threadId === state.selected))
   container.hidden = false
-  container.replaceChildren(...list.map(approvalCard))
+  const nodes = list.map(approvalCard)
+  // A failed read is visible and retryable: otherwise a request waiting in Alma would look like none.
+  if (state.approvalsError) {
+    const notice = make('div', '', 'approval-load-error')
+    notice.append(make('span', `审批列表读取失败：${state.approvalsError}`, 'approval-load-text'))
+    const retry = button('重试', 'approval-load-retry', () => void refreshApprovals())
+    notice.append(retry)
+    nodes.unshift(notice)
+  }
+  container.replaceChildren(...nodes)
 }
 
 // Remembering a command is two clicks: the first only reveals the exact text that would be saved, the
@@ -5794,8 +5842,15 @@ function approvalCard(approval) {
   card.append(head)
   if (approval.message) card.append(make('pre', approval.message, 'approval-message'))
   const busy = state.approvalBusy === approval.requestId
+  const denyState = state.approvalDeny?.requestId === approval.requestId ? state.approvalDeny : null
   const actions = make('div', '', 'approval-actions')
-  const deny = button(approval.cancelLabel || '拒绝', 'approval-deny', () => void respondApproval(approval, 'deny'))
+  // Denying can carry a reason to Alma. The first click only opens that box; the box offers a plain
+  // deny too, so an explanation stays optional and nothing is decided by opening it.
+  const deny = button(approval.cancelLabel || '拒绝', 'approval-deny', () => {
+    state.approvalDeny = denyState ? null : { requestId: approval.requestId, reason: '' }
+    renderApprovals()
+  })
+  deny.title = denyState ? '收起理由输入' : '拒绝；可以先说明理由再拒绝'
   // Alma's own grant is keyed by thread id, so "always" lasts only for this session. Say so on the
   // button itself: the plugin's remember rule is the option that spans sessions.
   const always = button('本会话始终允许', 'approval-always', () => void respondApproval(approval, 'allow_always'))
@@ -5811,17 +5866,59 @@ function approvalCard(approval) {
   // Only a request the worker would accept as a rule offers this: local bash, medium risk, non-write,
   // one bounded line. The button never approves the request by itself.
   if (approval.rememberCommand) card.append(approvalRememberControls(approval, busy))
+  if (denyState) card.append(approvalDenyControls(approval, busy, denyState))
   return card
 }
 
-async function respondApproval(approval, action) {
+// The denial reason is optional and capped like Alma's own (it trims and slices at 800). Empty text
+// falls back to a plain `deny`, so the box can never send a meaningless `deny_with_reason`.
+function approvalDenyControls(approval, busy, denyState) {
+  const box = make('div', '', 'approval-deny-box')
+  const input = make('input', '', 'approval-deny-reason')
+  input.type = 'text'
+  input.maxLength = 800
+  input.placeholder = '告诉 Alma 为什么拒绝（可留空，直接拒绝）'
+  input.setAttribute('aria-label', '拒绝理由')
+  input.value = denyState.reason
+  input.oninput = () => { denyState.reason = input.value }
+  input.onkeydown = event => {
+    if (event.key === 'Escape') { state.approvalDeny = null; renderApprovals() }
+    else if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault()
+      void respondApproval(approval, 'deny_with_reason', denyState.reason)
+    }
+  }
+  const row = make('div', '', 'approval-deny-actions')
+  const cancel = button('取消', 'approval-deny-cancel', () => { state.approvalDeny = null; renderApprovals() })
+  const plain = button('直接拒绝', 'approval-deny', () => void respondApproval(approval, 'deny'))
+  const explained = button('拒绝并说明', 'approval-deny-confirm', () => void respondApproval(approval, 'deny_with_reason', denyState.reason))
+  for (const item of [cancel, plain, explained]) item.disabled = busy
+  row.append(cancel, plain, explained)
+  box.append(input, row)
+  // Focus after the box is in the document, so typing can start immediately.
+  setTimeout(() => { if (input.isConnected) input.focus() }, 0)
+  return box
+}
+
+async function respondApproval(approval, action, reason = '') {
   if (state.approvalBusy) return
+  const note = typeof reason === 'string' ? reason.trim().slice(0, 800) : ''
+  // An explanation is optional: denying with empty text is a plain deny rather than a reason nobody
+  // typed.
+  const decided = action === 'deny_with_reason' && !note ? 'deny' : action
   state.approvalBusy = approval.requestId
   renderApprovals()
   try {
-    await call('alma.approval.respond', { requestId: approval.requestId, action })
+    await call('alma.approval.respond', {
+      requestId: approval.requestId,
+      action: decided,
+      ...(decided === 'deny_with_reason' ? { reason: note } : {})
+    })
     state.approvals.delete(approval.requestId)
-    const done = action === 'deny' ? '已拒绝' : action === 'allow_always' ? '已在本会话始终允许（其他会话仍会询问）' : '已允许'
+    const done = decided === 'deny_with_reason' ? '已拒绝并说明理由'
+      : decided === 'deny' ? '已拒绝'
+      : decided === 'allow_always' ? '已在本会话始终允许（其他会话仍会询问）'
+      : '已允许'
     showFeedback(`${done}：${approval.title}`)
   } catch (error) {
     showFeedback(errorText(error), true)
@@ -5829,6 +5926,7 @@ async function respondApproval(approval, action) {
     if (/已处理|已过期/.test(errorText(error))) state.approvals.delete(approval.requestId)
   } finally {
     state.approvalBusy = ''
+    state.approvalDeny = null
     renderApprovals()
   }
 }
@@ -5852,7 +5950,12 @@ function applyQuestionList(list) {
 async function refreshQuestions() {
   try {
     applyQuestionList(await call('alma.questions'))
-  } catch { /* Alma without the question endpoint shows none; the rest of the panel still works. */ }
+    state.questionsError = ''
+  } catch (error) {
+    // Same rule as approvals: an Alma without the endpoint is silent, any other failure is shown.
+    state.questionsError = /404|not found|未知请求|unknown request/i.test(errorText(error)) ? '' : errorText(error)
+  }
+  renderQuestions()
 }
 
 function questionThread(request) {
@@ -5864,7 +5967,7 @@ function questionThread(request) {
 function renderQuestions() {
   const container = $('questions')
   const list = [...state.questions.values()]
-  if (!list.length) {
+  if (!list.length && !state.questionsError) {
     container.hidden = true
     container.replaceChildren()
     return
@@ -5872,7 +5975,14 @@ function renderQuestions() {
   // The thread on screen first: its question is the one a send is waiting on.
   list.sort((a, b) => Number(b.request.threadId === state.selected) - Number(a.request.threadId === state.selected))
   container.hidden = false
-  container.replaceChildren(...list.map(questionCard))
+  const nodes = list.map(questionCard)
+  if (state.questionsError) {
+    const notice = make('div', '', 'approval-load-error')
+    notice.append(make('span', `提问列表读取失败：${state.questionsError}`, 'approval-load-text'))
+    notice.append(button('重试', 'approval-load-retry', () => void refreshQuestions()))
+    nodes.unshift(notice)
+  }
+  container.replaceChildren(...nodes)
 }
 
 const answersComplete = entry => entry.answers.every(answer => answer.selected.length > 0 || answer.custom.trim())
@@ -6870,6 +6980,7 @@ $('tab-rules').onclick = () => {
   else renderRules()
 }
 $('rules-enabled').onchange = event => void toggleRulesEnabled(event.target.checked)
+$('rules-clear').onclick = () => requestClearRules()
 $('rules-mode-rules').onchange = () => {
   if ($('rules-mode-rules').checked) chooseRulesScope('rules')
 }
@@ -7034,6 +7145,7 @@ host.plugin.on('alma.approval.rules.changed', rules => {
   dialogState.rulesError = ''
   // The worker has just confirmed the stored scope, so any pending confirmation is stale.
   dialogState.rulesScopeConfirm = false
+  dialogState.rulesClear = false
   renderRules()
 })
 // A request answered by a project rule leaves the pending list; say which rule acted and why not.

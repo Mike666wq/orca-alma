@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.43.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.44.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -260,7 +260,14 @@ buttons:
   writes, and it is keyed per thread: the same command in another thread asks again. The label
   says so, because the plugin's own project rules (below) are what carry across threads.
 - **拒绝 / Deny** (`deny`) — the tool call fails with `Command denied by user.` and the turn
-  continues.
+  continues. Denying first opens a small box: **直接拒绝** sends the plain deny, and
+  **拒绝并说明** sends `deny_with_reason` with what you typed (trimmed, at most 800 characters,
+  as Alma itself caps it). Opening the box decides nothing, and empty text falls back to a
+  plain deny.
+
+If the pending list cannot be read, the panel now says so above the composer with a **重试**
+button instead of showing nothing; an Alma too old to have the endpoint stays silent. The same
+applies to the question list.
 
 A request from another thread is still listed, with its thread title as a button that switches
 to it. The status bar shows `Alma · 待批准 N` while anything waits, and the decision is posted
@@ -331,7 +338,10 @@ affect a stored command. Every thread of that project on that Alma service is co
 from another project or another service is. Once the project switch is on, an identical command
 is answered with exactly one `allow_once`, exactly as a catalog rule is, and a revoke or **清除**
 returns that text immediately to manual approval. The rules tab lists stored commands with
-**记住的命令** and their full command, and **撤销** removes one.
+**记住的命令** and their full command, and **撤销** removes one. **清除全部规则** takes two
+clicks: it revokes every rule, turns the project switch off and returns the scope to
+仅记住的命令, so re-enabling later starts from the narrow default. The control only appears when
+there is something to clear.
 
 ##### The two scopes
 
@@ -1338,6 +1348,28 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.44.0 — approvals you can explain, rules you can clear, failures you can see
+
+- **拒绝并说明**: denying a tool request now opens a small inline box instead of deciding at
+  once. **直接拒绝** sends the plain `deny`; **拒绝并说明** sends `deny_with_reason` with the
+  text you typed (trimmed, at most 800 characters, matching Alma's own cap). Opening the box
+  decides nothing, Escape or 取消 closes it, and empty text falls back to a plain deny, so the
+  box can never send a meaningless `deny_with_reason`. Enter submits the reasoned denial.
+- **清除全部规则**: the project rules tab now has the clear-all control that the worker always
+  had. It takes two clicks, revokes every rule, turns the project switch off and returns the
+  scope to 仅记住的命令, so re-enabling later starts narrow. It only appears when there is
+  something to clear, and leaving the tab disarms it.
+- **Pending reads are visible**: a failed `GET /api/handoff/tool-approvals` or
+  `/api/handoff/user-questions` used to look exactly like "nothing is waiting". Each channel now
+  draws its error above the composer with a **重试** button; an Alma without the endpoint stays
+  silent, as before.
+- An armed clear or scope confirmation is dropped when the project tab changes or the worker
+  broadcasts a new policy, so a stale click cannot act on a state the person did not see.
+- Verified 2026-12-03 from this tree: `orca plugin check plugin` valid for 0.44.0, `tsc` clean,
+  the startup harness **33 checks** (new: the deny box, the clear-all two clicks, the pending
+  read error and retry), the live browser harness **29 checks**, and **173** plugin unit tests
+  unchanged — the worker already accepted `deny_with_reason` and `rules.clear`.
 
 ### 0.43.0 — a wider approval scope, still gated
 
@@ -2875,7 +2907,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0` and `v0.42.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0` and `v0.43.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

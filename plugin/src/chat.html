@@ -241,7 +241,10 @@
         <p class="rules-note">默认关闭；在审批卡片上「记住此命令，以后自动通过」会自动打开它。开启后，规则对本项目在当前服务上的<strong>所有开发线程</strong>生效（包括 <code>alma thread send</code> / <code>spawn</code> 发起的 thread-send 回合），不限于当前会话。Alma 原生的「本会话始终允许」只对当前线程有效，这些规则则跨会话、跨重启生效。目录类规则绑定 Alma 报告的绝对目录，项目移动后失效；从审批卡片记住的命令只匹配保存时的完整文本，项目路径变化不影响。切换 Alma 地址后，另一个服务上的同名项目不会继承这些规则。</p>
         <div id="rules-error" class="dialog-error" role="alert" hidden></div>
         <div class="project-field">
-          <span>已启用的规则</span>
+          <div class="rules-field-head">
+            <span>已启用的规则</span>
+            <button type="button" id="rules-clear" class="rules-clear" hidden>清除全部规则</button>
+          </div>
           <div id="rules-list" class="rules-list" role="list"></div>
         </div>
         <div id="rules-coverage" class="rules-coverage"></div>
