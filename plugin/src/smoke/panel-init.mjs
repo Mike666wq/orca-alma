@@ -148,6 +148,31 @@ const shim = mode => `(() => {
           running: 1, completed: 257, failed: 29
         }
         ` : ''}
+        ${mode === 'plan' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.project.info') return {
+          id: input?.workspaceId, name: 'Smoke project', path: '/tmp/smoke-project',
+          card: { brief: '一个烟雾测试项目', focus: '验证任务图', resume: [], updatedAt: 1700000000000 },
+          config: null
+        }
+        if (name === 'alma.plan') {
+          // The first read draws a full graph; the refresh then answers that no plan exists.
+          const reads = calls.filter(([kind, request]) => kind === 'request' && request === 'alma.plan').length
+          if (reads > 1) return { exists: false, title: '', goal: '', tasks: [], current: null, hasFeedback: false, progress: { done: 0, total: 0 }, updatedAt: null }
+          return {
+            exists: true, title: '迭代计划', goal: '把任务图搬进面板',
+            tasks: [
+              { id: 'T1', title: '读代码', status: 'done', deps: [], blocks: [
+                { ref: 'T1:B1', type: 'implementation', title: '读 worker', status: 'done', runs: 2, cycles: 0, maxReviewCycles: 3, outcome: 'ok', blockedReason: null },
+                { ref: 'T1:B2', type: 'review', title: '评审', status: 'blocked', runs: 1, cycles: 1, maxReviewCycles: 3, outcome: null, blockedReason: '还有意见' }
+              ] },
+              { id: 'T2', title: '实现任务图', status: 'in_progress', deps: ['T1'], blocks: [] }
+            ],
+            current: 'T2:B1', hasFeedback: true, progress: { done: 1, total: 2 }, updatedAt: 1700000300000
+          }
+        }
+        ` : ''}
         ${mode === 'context' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -316,7 +341,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -346,6 +371,7 @@ const labels = {
   messages: 'per-message actions with a history-bearing worker shim',
   attachments: 'attachments with a history-bearing worker shim',
   project: 'project card, run configuration and agent list with a worker shim',
+  plan: 'read-only task graph with a worker shim',
   skills: 'skill library with a worker shim',
   context: 'context usage meter and manual compaction with a worker shim',
   usage: 'usage totals, period switch and daily columns with a worker shim',
@@ -911,6 +937,64 @@ async function checkProject() {
   }
 }
 
+// The task graph tab: progress, title, tasks and blocks with their statuses, the feedback line and
+// the empty state, all read-only. The refresh must ask for the plan again and 保存 must stay hidden.
+async function checkPlan() {
+  const label = 'task graph'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const planReads = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => name === 'alma.plan').length)
+  try {
+    await page.goto(`${origin}/chat.html?mode=plan`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.click('#hide-explorer')
+    await page.click('#project-info')
+    await page.waitForFunction(() => document.querySelector('#project-dialog')?.open, null, { timeout: 5000 })
+    await page.click('#tab-plan')
+    const drawn = await page.waitForFunction(() => (document.querySelector('#plan-progress-text')?.textContent || '').includes('已完成 1 / 2'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!drawn) return fail('the plan did not load into the tab')
+    if (!(await page.evaluate(() => document.querySelector('#project-save')?.hidden))) return fail('保存 was not hidden on the read-only tab')
+    const bar = await page.evaluate(() => { const element = document.querySelector('#plan-bar'); return { value: element?.value, max: element?.max } })
+    if (bar.value !== 1 || bar.max !== 2) return fail(`unexpected progress bar ${JSON.stringify(bar)}`)
+    const summary = await page.textContent('#plan-summary')
+    if (!summary.includes('迭代计划') || !summary.includes('把任务图搬进面板') || !summary.includes('进行中：T2:B1')) return fail(`unexpected summary ${JSON.stringify(summary)}`)
+    if (!summary.includes('有未处理的评审反馈')) return fail('the open feedback line was not drawn')
+    const list = await page.textContent('#plan-list')
+    for (const needle of ['T1', '读代码', '依赖：T1', '实现', '评审', '读 worker', '第 2 次', '评审 1 次', '受阻：还有意见']) {
+      if (!list.includes(needle)) return fail(`the plan list lost ${JSON.stringify(needle)}`)
+    }
+    const chips = await page.evaluate(() => [...document.querySelectorAll('#plan-list .plan-status')].map(chip => [chip.dataset.status, chip.textContent]))
+    if (JSON.stringify(chips) !== JSON.stringify([['done', '完成'], ['done', '完成'], ['blocked', '受阻'], ['in_progress', '进行中']])) return fail(`unexpected status chips ${JSON.stringify(chips)}`)
+    // The shim answers the refresh with no plan, so the empty state is what a second read draws.
+    const before = await planReads()
+    await page.click('#project-refresh')
+    const empty = await page.waitForFunction(() => {
+      const reads = window.__smoke.requests().filter(([name]) => name === 'alma.plan').length
+      return reads > 1 && (document.querySelector('#plan-list')?.textContent || '').includes('这个项目还没有任务计划')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('the refresh did not re-read the plan into its empty state')
+    if (await planReads() <= before) return fail('the refresh did not ask for the plan again')
+    // Nothing write-shaped ever leaves this tab: only `alma.plan` is asked for.
+    const writes = await page.evaluate(() => window.__smoke.requests().filter(([name, input]) => /\/plan\/(claim|submit|review|block|reset|archive)/.test(JSON.stringify({ name, input }))))
+    if (writes.length) return fail(`a write-shaped request was made ${JSON.stringify(writes)}`)
+    await page.click('#close-project')
+    console.log(`ok    ${label}: plan, progress, statuses, deps, feedback, empty state and refresh are read-only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 // The skills dialog: grouped rows from Alma's library, a live search, the enabled toggle, the
 // read-only body from the detail read, and a rescan.
 async function checkSkills() {
@@ -1322,6 +1406,7 @@ try {
   await checkMessages()
   await checkAttachments()
   await checkProject()
+  await checkPlan()
   await checkSkills()
   await checkContext()
   await checkUsage()

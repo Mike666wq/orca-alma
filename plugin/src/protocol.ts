@@ -195,6 +195,39 @@ export type AlmaRoutineRun = {
   threadId: string
 }
 export type AlmaRoutines = { jobs: AlmaRoutine[] }
+// One block of a project's task graph: what Alma's plan mode would claim, work and review. The panel
+// draws it read-only, so the worker maps only what it shows and clamps the counters.
+export type AlmaPlanBlock = {
+  ref: string
+  type: string        // 'implementation' | 'review' | as Alma sent it
+  title: string
+  status: string      // 'pending' | 'ready' | 'in_progress' | 'blocked' | 'done'
+  runs: number
+  cycles: number
+  maxReviewCycles: number | null
+  outcome: string | null
+  blockedReason: string | null
+}
+export type AlmaPlanTask = {
+  id: string
+  title: string
+  status: string
+  deps: string[]
+  blocks: AlmaPlanBlock[]
+}
+// A project's task graph as the panel draws it. `current` names the block in progress (`T1:B1`);
+// `hasFeedback` says an open review note waits, without exposing its text. `progress` is clamped so
+// a broken row cannot draw a bar past its total.
+export type AlmaPlan = {
+  exists: boolean
+  title: string
+  goal: string
+  tasks: AlmaPlanTask[]
+  current: string | null
+  hasFeedback: boolean
+  progress: { done: number; total: number }
+  updatedAt: string | null
+}
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -351,6 +384,8 @@ export type AlmaRequests = {
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
   // The project's card and run configuration, read together as Alma's own sidebar shows them.
   'alma.project.info': { input: { workspaceId: string }; output: AlmaProjectInfo }
+  // The project's task graph, read read-only from Alma's plan route for that workspace directory.
+  'alma.plan': { input: { workspaceId: string }; output: AlmaPlan }
   // A confirmed card write: the same PUT Alma's own card UI makes, so the next thread reads it.
   'alma.project.card.save': {
     input: { workspaceId: string; brief: string; focus: string; resume?: AlmaProjectResume[] }

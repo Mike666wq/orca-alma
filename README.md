@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.16.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.17.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -47,7 +47,8 @@ contain Alma; it only talks to it.
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
-| Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
+| Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
+| Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -326,7 +327,7 @@ writes cannot race. Alma's own window and this panel stay in step through the us
 ### Project card and run configuration
 
 The header's `▤` button (and **项目卡片与设置** in the thread menu) opens the active project's
-Alma-native settings in three tabs. Everything it shows is what Alma itself stores; the
+Alma-native settings in four tabs. Everything it shows is what Alma itself stores; the
 plugin writes it back through the same endpoints Alma's own window uses.
 
 - **项目卡片** — the brief, the focus, and the resume links Alma keeps for a project. Each
@@ -347,6 +348,28 @@ plugin writes it back through the same endpoints Alma's own window uses.
   completed and failed counts. Profiles are **read-only here on purpose**: Alma writes them
   only by replacing its whole settings object, which also holds relay tokens, so the panel
   points to Alma's own settings instead of carrying that write.
+
+### 任务图 (task graph)
+
+**任务图** is the project dialog's fourth tab, read-only: it shows Alma's per-project task
+graph without offering to change it. The worker reads the workspace row first
+(`GET /api/workspaces/:id`) for its absolute `path`, then asks
+`GET /api/plan?dir=<encodeURIComponent(path)>`; an unknown directory answers `exists:false`,
+while a 400 or 404 from the plan route is reported as a failure rather than as "no plan".
+
+- Progress is `已完成 done / total` with a matching bar. The summary carries Alma's plan
+  title, its goal, and the block in progress (`进行中：T2:B1`). Each task shows a status chip,
+  its id, its title and `依赖：…` for its dependencies. Each block shows a status chip, its
+  type (`实现` / `评审`), its title, `第 n 次` once it has run, `评审 n 次` for a review block,
+  and its blocked reason when Alma reports one. An open review note is reduced to
+  `有未处理的评审反馈`: the note's own text never reaches the panel.
+- The tab never claims, submits, reviews, blocks, resets or archives a plan, and it never
+  creates one — those writes live in Alma. **保存** is hidden on the tab, and **刷新**
+  re-reads the plan.
+- The worker maps defensively: a task without an id, or a block without a ref and a title, is
+  dropped, counters and progress are clamped to non-negative integers, and one malformed row
+  cannot hide the rest of the plan. A project whose Alma row has no directory returns an
+  empty plan instead of guessing one.
 
 ### Skill library
 
@@ -537,6 +560,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
+        │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
@@ -698,6 +722,29 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.17.0 — task graph
+
+- **任务图** is the project dialog's fourth tab: Alma's per-project plan, read-only. It draws
+  progress (`已完成 done / total`) with a bar, the plan's title and goal, the block in progress,
+  each task's status chip, id, title and dependencies, and each block's status, type
+  (`实现` / `评审`), run count, review count and blocked reason. An open review note is shown
+  only as `有未处理的评审反馈`; its text never leaves the worker. **保存** is hidden on the tab,
+  and **刷新** re-reads the plan.
+- The new worker request `alma.plan` reads `GET /api/workspaces/:id` for the workspace's
+  absolute `path`, then `GET /api/plan?dir=<encodeURIComponent(path)>`. A missing workspace
+  is `项目不存在或已被删除`, a 400 or 404 from the plan route is `读取任务计划失败`, and a
+  workspace without a path answers an empty plan without asking. The worker drops a task
+  without an id and a block without a ref and a title, clamps counters and progress to
+  non-negative integers, and never exposes the feedback object. Nothing writes a plan.
+- Verified 2026-12-02 from this worktree: 67 plugin tests passed (three new: the path lookup
+  with the encoded `dir`, defensive mapping and feedback secrecy; the missing-plan and
+  pathless-workspace answer; and the deleted-workspace, 400/404 and empty-id paths).
+  TypeScript reported zero errors. `orca plugin check` was valid with no errors or warnings.
+  All twenty startup checks passed, including the new task-graph check (the tab opens with
+  **保存** hidden, progress, title, statuses, dependencies, the feedback line and the empty
+  state render, refresh re-reads the plan, and no write-shaped request is made). The live
+  browser smoke run is run by the coordinator after merge; it did not run here.
 
 ### 0.16.0 — routines and steering
 
@@ -1171,7 +1218,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0` and `v0.16.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0` and `v0.17.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

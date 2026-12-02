@@ -37,7 +37,7 @@ const state = {
   attach: {},
   // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
   // being edited (kept in the frame, written only on 保存).
-  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', error: '' },
+  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', error: '' },
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
@@ -416,12 +416,13 @@ const currentProjectId = () => state.project || selectedThread()?.workspaceId ||
 
 function setProjectTab(tab) {
   state.projectDialog.tab = tab
-  for (const name of ['card', 'config', 'agents']) {
+  for (const name of ['card', 'config', 'agents', 'plan']) {
     const chosen = name === tab
     $(`tab-${name}`).setAttribute('aria-selected', String(chosen))
     $(`panel-${name}`).hidden = !chosen
   }
-  $('project-save').hidden = tab === 'agents'
+  // The task graph is read-only, so it has nothing to save.
+  $('project-save').hidden = tab === 'agents' || tab === 'plan'
 }
 
 function setProjectError(message = '') {
@@ -566,6 +567,7 @@ async function loadProjectDialog(id) {
     }
   }
   if (dialogState.id === id && dialogState.tab === 'agents' && !dialogState.agents) void loadProjectAgents()
+  if (dialogState.id === id && dialogState.tab === 'plan' && !dialogState.plan) void loadPlan(id)
 }
 
 async function loadProjectAgents() {
@@ -584,6 +586,113 @@ async function loadProjectAgents() {
   renderProjectAgents()
 }
 
+// The task graph: Alma's per-project plan, drawn read-only. Statuses come from Alma as strings; the
+// labels below are only for known ones, and an unknown status is shown as Alma sent it.
+const planStatusLabels = { pending: '待办', ready: '就绪', in_progress: '进行中', blocked: '受阻', done: '完成' }
+const planBlockTypes = { implementation: '实现', review: '评审' }
+
+function planStatus(status) {
+  const chip = make('span', planStatusLabels[status] || status, 'plan-status')
+  chip.dataset.status = status
+  return chip
+}
+
+function planBlockRow(block) {
+  const row = make('div', '', 'plan-block')
+  const head = make('div', '', 'plan-block-head')
+  head.append(planStatus(block.status))
+  const type = planBlockTypes[block.type] || block.type
+  if (type) head.append(make('span', type, 'plan-block-type'))
+  head.append(make('span', block.title, 'plan-block-title'))
+  const meta = []
+  if (block.runs > 0) meta.push(`第 ${block.runs} 次`)
+  if (block.type === 'review') meta.push(`评审 ${block.cycles} 次`)
+  if (meta.length) head.append(make('span', meta.join(' · '), 'plan-meta'))
+  row.append(head)
+  if (block.blockedReason) row.append(make('div', `受阻：${block.blockedReason}`, 'plan-block-reason'))
+  return row
+}
+
+function planTaskRow(task) {
+  const row = make('div', '', 'plan-task')
+  const head = make('div', '', 'plan-task-head')
+  head.append(planStatus(task.status), make('span', task.id, 'plan-task-id'), make('span', task.title, 'plan-task-title'))
+  row.append(head)
+  if (task.deps.length) row.append(make('div', `依赖：${task.deps.join('、')}`, 'plan-deps'))
+  for (const block of task.blocks) row.append(planBlockRow(block))
+  return row
+}
+
+function renderPlan() {
+  const dialogState = state.projectDialog
+  const plan = dialogState.plan
+  const planError = $('plan-error')
+  planError.textContent = dialogState.planError
+  planError.hidden = !dialogState.planError
+  const progressText = $('plan-progress-text')
+  const bar = $('plan-bar')
+  const summary = $('plan-summary')
+  const list = $('plan-list')
+  $('plan-stamp').textContent = ''
+  if (dialogState.planLoading && !plan) {
+    progressText.textContent = ''
+    bar.hidden = true
+    summary.replaceChildren()
+    list.replaceChildren(make('div', '正在读取任务计划…', 'plan-empty'))
+    return
+  }
+  if (!plan) {
+    progressText.textContent = ''
+    bar.hidden = true
+    summary.replaceChildren()
+    list.replaceChildren()
+    return
+  }
+  if (!plan.exists) {
+    progressText.textContent = ''
+    bar.hidden = true
+    summary.replaceChildren()
+    list.replaceChildren(make('div', '这个项目还没有任务计划。可以在 Alma 里用计划模式创建。', 'plan-empty'))
+    return
+  }
+  const total = plan.progress.total
+  progressText.textContent = `已完成 ${plan.progress.done} / ${total}`
+  bar.hidden = false
+  bar.max = total || 1
+  bar.value = plan.progress.done
+  summary.replaceChildren()
+  if (plan.title) summary.append(make('div', plan.title, 'plan-title'))
+  if (plan.goal) summary.append(make('p', plan.goal, 'plan-goal'))
+  if (plan.current) summary.append(make('div', `进行中：${plan.current}`, 'plan-current'))
+  if (plan.hasFeedback) summary.append(make('div', '有未处理的评审反馈', 'plan-feedback'))
+  const rows = plan.tasks.map(planTaskRow)
+  list.replaceChildren(...(rows.length ? rows : [make('div', '任务计划还没有任务。', 'plan-empty')]))
+  const updated = plan.updatedAt ? new Date(plan.updatedAt) : null
+  $('plan-stamp').textContent = updated && !Number.isNaN(updated.getTime()) ? `任务计划更新：${updated.toLocaleString()}` : ''
+}
+
+async function loadPlan(id) {
+  const dialogState = state.projectDialog
+  if (!id) return
+  dialogState.planLoading = true
+  dialogState.planError = ''
+  renderPlan()
+  try {
+    const plan = await call('alma.plan', { workspaceId: id })
+    // The dialog may have switched project while the read was in flight: a stale plan must not land.
+    if (dialogState.id !== id) return
+    dialogState.plan = plan
+  } catch (error) {
+    if (dialogState.id !== id) return
+    dialogState.planError = errorText(error)
+  } finally {
+    if (dialogState.id === id) {
+      dialogState.planLoading = false
+      renderPlan()
+    }
+  }
+}
+
 function openProjectDialog(tab = 'card') {
   const id = currentProjectId()
   toggleThreadMenu(false)
@@ -597,6 +706,9 @@ function openProjectDialog(tab = 'card') {
   dialogState.info = changed ? null : dialogState.info
   dialogState.agents = changed ? null : dialogState.agents
   dialogState.agentsError = ''
+  dialogState.plan = changed ? null : dialogState.plan
+  dialogState.planLoading = false
+  dialogState.planError = ''
   dialogState.saving = false
   if (changed) {
     $('project-title').textContent = projectFor(id)?.name || '项目'
@@ -607,6 +719,7 @@ function openProjectDialog(tab = 'card') {
     $('card-stamp').textContent = ''
     $('config-stamp').textContent = ''
     renderProjectAgents()
+    renderPlan()
   }
   setProjectTab(tab)
   setProjectError()
@@ -615,6 +728,7 @@ function openProjectDialog(tab = 'card') {
   $('project-refresh').disabled = false
   if (!dialogState.info || changed) void loadProjectDialog(id)
   else if (tab === 'agents' && !dialogState.agents) void loadProjectAgents()
+  else if (tab === 'plan' && !dialogState.plan) void loadPlan(id)
   else if (tab === 'card') $('card-brief').focus()
 }
 
@@ -3099,6 +3213,11 @@ $('tab-agents').onclick = () => {
   if (!state.projectDialog.agents && !state.projectDialog.agentsError) void loadProjectAgents()
   else renderProjectAgents()
 }
+$('tab-plan').onclick = () => {
+  setProjectTab('plan')
+  if (!state.projectDialog.plan) void loadPlan(state.projectDialog.id)
+  else renderPlan()
+}
 $('resume-add').onclick = addResume
 $('resume-uri').onkeydown = event => {
   if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); addResume() }
@@ -3111,6 +3230,9 @@ $('project-refresh').onclick = () => {
   if (!id) return
   state.projectDialog.agents = null
   state.projectDialog.agentsError = ''
+  state.projectDialog.plan = null
+  state.projectDialog.planError = ''
+  if (state.projectDialog.tab === 'plan') renderPlan()
   void loadProjectDialog(id)
 }
 $('project-form').onsubmit = event => { event.preventDefault(); void saveProjectDialog() }

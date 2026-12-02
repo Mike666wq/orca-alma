@@ -6,7 +6,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
-  AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
+  AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
+  AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
   AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
@@ -454,6 +455,87 @@ async function getProjectInfo(base: string, id: string): Promise<AlmaProjectInfo
     path: workspace?.path || '',
     card: mapProjectCard(parse(workspace?.projectCard)),
     config: mapProjectConfig(parse(workspace?.projectConfig))
+  }
+}
+
+// A plan's own statuses are free-form strings; a missing one reads as `pending` rather than blank.
+const planStatus = (value: unknown): string => text(value).trim() || 'pending'
+// Counters on a plan are non-negative integers; a bad value reads as zero, never `undefined`.
+const planCount = (value: unknown): number => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0
+
+function mapPlanBlock(taskId: string, block: any): AlmaPlanBlock | null {
+  if (!block || typeof block !== 'object') return null
+  const title = text(block.title).trim()
+  if (!title) return null
+  const id = text(block.id).trim()
+  // Alma normally sends `ref`; a row that only has an id is still drawable under the task it belongs to.
+  const ref = text(block.ref).trim() || (id ? `${taskId}:${id}` : '')
+  if (!ref) return null
+  // `null`/missing means Alma has no review cap for this block; it is not a cap of zero.
+  const max = block.maxReviewCycles === null || block.maxReviewCycles === undefined || block.maxReviewCycles === '' ? NaN : Number(block.maxReviewCycles)
+  return {
+    ref,
+    type: text(block.type).trim(),
+    title,
+    status: planStatus(block.status),
+    runs: planCount(block.runs),
+    cycles: planCount(block.cycles),
+    maxReviewCycles: Number.isFinite(max) && max >= 0 ? Math.trunc(max) : null,
+    outcome: text(block.outcome).trim() || null,
+    blockedReason: text(block.blockedReason).trim() || null
+  }
+}
+
+// One task of the graph. A task without an id, or a block without a ref and a title, is dropped so one
+// broken row cannot hide the rest of the plan.
+function mapPlanTask(task: any): AlmaPlanTask | null {
+  if (!task || typeof task !== 'object') return null
+  const id = text(task.id).trim()
+  if (!id) return null
+  const blocks: AlmaPlanBlock[] = Array.isArray(task.blocks)
+    ? task.blocks.map((block: any) => mapPlanBlock(id, block)).filter((block: AlmaPlanBlock | null): block is AlmaPlanBlock => block !== null)
+    : []
+  return {
+    id,
+    title: text(task.title).trim() || id,
+    status: planStatus(task.status),
+    deps: stringList(task.deps),
+    blocks
+  }
+}
+
+// The project's task graph, read read-only from Alma's plan route. `dir` is the workspace's own
+// directory, which is why the workspace row is read first: without one there is no plan to ask about,
+// and an empty answer says so rather than guessing a folder.
+async function getPlan(base: string, workspaceId: string): Promise<AlmaPlan> {
+  const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(workspaceId)}`).catch((error: unknown) => {
+    throw missing(error) ? new Error('项目不存在或已被删除') : error
+  })
+  const path = text(workspace?.path).trim()
+  if (!path) {
+    return { exists: false, title: '', goal: '', tasks: [], current: null, hasFeedback: false, progress: { done: 0, total: 0 }, updatedAt: null }
+  }
+  const data = await api<any>(base, `/api/plan?dir=${encodeURIComponent(path)}`).catch((error: unknown) => {
+    // The plan route answers 400/404 for a directory it will not read; that is a failure, not "no plan".
+    throw missing(error) || (error instanceof AlmaError && error.status === 400) ? new Error('读取任务计划失败') : error
+  })
+  const tasks: AlmaPlanTask[] = Array.isArray(data?.tasks)
+    ? data.tasks.map(mapPlanTask).filter((task: AlmaPlanTask | null): task is AlmaPlanTask => task !== null)
+    : []
+  const total = planCount(data?.progress?.total)
+  const title = text(data?.title).trim()
+  return {
+    // Alma may answer `exists:true` for a plan it has not titled yet: a plan with neither a title nor a
+    // task is not something the panel can draw, so it reads as absent.
+    exists: data?.exists === true && (!!title || tasks.length > 0),
+    title,
+    goal: text(data?.goal).trim(),
+    tasks,
+    current: text(data?.current).trim() || null,
+    // Only the presence of open feedback is exposed: its notes are the person's own review text.
+    hasFeedback: Boolean(data?.openFeedback),
+    progress: { done: Math.min(total, planCount(data?.progress?.done)), total },
+    updatedAt: text(data?.updatedAt).trim() || null
   }
 }
 
@@ -1572,6 +1654,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.project.info', async ({ workspaceId }) => {
     return getProjectInfo(await baseUrl(orca), required(workspaceId, '项目 '))
   })
+  // Read-only: the panel never claims, submits, reviews, blocks or resets a plan.
+  orca.panels.handle('alma.plan', async ({ workspaceId }) => getPlan(await baseUrl(orca), required(workspaceId, '项目 ')))
   // The card is the user's own note about the project; writing it is the same PUT Alma's card UI makes,
   // and an empty brief and focus clear it. `resume` links are checked against `alma://kind/id`.
   orca.panels.handle('alma.project.card.save', async ({ workspaceId, brief, focus, resume }) => {
