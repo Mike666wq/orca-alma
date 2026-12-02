@@ -108,6 +108,22 @@ export type AlmaAgents = {
   completed: number
   failed: number
 }
+// One skill Alma's skill library holds: a folder with a SKILL.md, discovered from Alma's bundled
+// collection, Claude Code's `~/.claude/skills`, or the person's own Alma skills folder.
+export type AlmaSkill = {
+  id: string
+  name: string
+  description: string
+  source: string
+  enabled: boolean
+  path: string
+  updatedAt: number | null
+  alwaysInject: boolean
+  allowedTools: string[]
+}
+// The same skill plus its markdown body, which only the detail endpoint returns.
+export type AlmaSkillDetail = AlmaSkill & { body: string }
+export type AlmaSkills = { skills: AlmaSkill[]; personalPath: string | null }
 
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
@@ -238,6 +254,13 @@ export type AlmaRequests = {
   }
   // Alma's own agent runtime: the coding CLIs it found, its managed agent profiles, and its task counts.
   'alma.agents': { input: Record<string, never>; output: AlmaAgents }
+  // Alma's skill library, optionally scanned with a project's folder in scope.
+  'alma.skills': { input: { workspacePath?: string }; output: AlmaSkills }
+  'alma.skill': { input: { id: string }; output: AlmaSkillDetail }
+  // The one field Alma's own skills screen writes: whether a skill is offered to a run.
+  'alma.skill.toggle': { input: { id: string; enabled: boolean }; output: AlmaSkill }
+  // Re-scan the skill folders, as Alma's own refresh does after files change on disk.
+  'alma.skills.refresh': { input: { workspacePath?: string }; output: AlmaSkill[] }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

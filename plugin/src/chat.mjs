@@ -9,6 +9,7 @@ const transcript = $('transcript')
 const draft = $('draft')
 const dialog = $('edit-dialog')
 const projectDialog = $('project-dialog')
+const skillsDialog = $('skills-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -34,6 +35,9 @@ const state = {
   // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
   // being edited (kept in the frame, written only on 保存).
   projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', error: '' },
+  // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
+  // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
+  skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -644,6 +648,187 @@ function closeProjectDialog() {
   if (state.projectDialog.saving) return
   projectDialog.close()
   $('project-info').focus()
+}
+
+// The skills dialog: Alma's skill library as its own Skills screen reads it. Rows come from one list
+// call; the markdown body only from the detail read, because the list endpoint strips it.
+const sourceLabels = { bundled: '内置', personal: '个人', 'claude-code': 'Claude Code' }
+const sourceOrder = { bundled: 0, personal: 1, 'claude-code': 2 }
+
+function skillMatches(skill, query) {
+  if (!query) return true
+  return `${skill.name} ${skill.description} ${skill.source}`.toLowerCase().includes(query.toLowerCase())
+}
+
+function skillRow(skill) {
+  const saving = state.skillsDialog.savingId === skill.id
+  const row = make('div', '', `skill-row${skill.enabled ? '' : ' disabled'}`)
+  row.setAttribute('role', 'listitem')
+  const toggle = make('label', '', 'skill-toggle')
+  toggle.title = skill.enabled ? '停用这个技能' : '启用这个技能'
+  const input = document.createElement('input')
+  input.type = 'checkbox'
+  input.checked = skill.enabled
+  input.disabled = !!saving
+  input.addEventListener('change', () => void toggleSkill(skill, input.checked))
+  toggle.append(input)
+  const main = button('', 'skill-main', () => void openSkillDetail(skill))
+  const head = make('span', '', 'skill-name-row')
+  head.append(make('span', skill.name, 'skill-name'), make('span', sourceLabels[skill.source] || skill.source, 'skill-source'))
+  main.append(head)
+  if (skill.description) main.append(make('span', skill.description, 'skill-desc'))
+  row.append(toggle, main)
+  return row
+}
+
+function renderSkillDetail() {
+  const dialogState = state.skillsDialog
+  const detail = dialogState.detail
+  const head = dialogState.skills.find(skill => skill.id === dialogState.detailId)
+  $('skill-title').textContent = detail?.name || head?.name || '技能'
+  if (!detail) {
+    $('skill-meta').textContent = ''
+    $('skill-detail-toggle').hidden = true
+    $('skill-body').replaceChildren(...(dialogState.detailError
+      ? [make('div', dialogState.detailError, 'nav-empty project-error')]
+      : [make('div', '正在读取技能正文…', 'nav-empty project-loading')]))
+    return
+  }
+  const meta = [
+    sourceLabels[detail.source] || detail.source,
+    detail.path,
+    detail.updatedAt ? `更新于 ${new Date(detail.updatedAt).toLocaleString()}` : ''
+  ].filter(Boolean)
+  $('skill-meta').textContent = meta.join(' · ')
+  $('skill-meta').title = detail.path
+  $('skill-detail-toggle').hidden = false
+  const box = $('skill-enabled')
+  box.checked = detail.enabled
+  box.disabled = dialogState.savingId === detail.id
+  const body = detail.body ? renderMarkdown(detail.body) : make('div', '这个技能没有正文', 'nav-empty')
+  $('skill-body').replaceChildren(body)
+  if (detail.allowedTools.length) $('skill-body').append(make('p', `允许的工具：${detail.allowedTools.join('、')}`, 'project-hint'))
+}
+
+function renderSkills() {
+  const dialogState = state.skillsDialog
+  $('skills-error').textContent = dialogState.error
+  $('skills-error').hidden = !dialogState.error
+  const detailOpen = !!dialogState.detailId
+  $('skills-list').hidden = detailOpen
+  $('skill-detail').hidden = !detailOpen
+  if (detailOpen) {
+    renderSkillDetail()
+    return
+  }
+  const enabled = dialogState.skills.filter(skill => skill.enabled).length
+  $('skills-summary').textContent = dialogState.loading ? '正在读取…' : `${dialogState.skills.length} 个技能 · ${enabled} 个启用`
+  const shown = dialogState.skills.filter(skill => skillMatches(skill, dialogState.query.trim()))
+  if (dialogState.loading && !dialogState.skills.length) {
+    $('skills-list').replaceChildren(make('div', '正在读取 Alma 的技能…', 'nav-empty project-loading'))
+    return
+  }
+  if (!shown.length) {
+    $('skills-list').replaceChildren(make('div', dialogState.skills.length ? '没有匹配的技能' : 'Alma 里还没有技能', 'nav-empty'))
+    return
+  }
+  const groups = new Map()
+  for (const skill of shown) {
+    if (!groups.has(skill.source)) groups.set(skill.source, [])
+    groups.get(skill.source).push(skill)
+  }
+  const order = [...groups.keys()].sort((a, b) => (sourceOrder[a] ?? 9) - (sourceOrder[b] ?? 9) || a.localeCompare(b))
+  const fragment = document.createDocumentFragment()
+  for (const source of order) {
+    fragment.append(make('div', sourceLabels[source] || source, 'skill-group-title'), ...groups.get(source).map(skillRow))
+  }
+  $('skills-list').replaceChildren(fragment)
+}
+
+async function loadSkills(refresh = false) {
+  const dialogState = state.skillsDialog
+  if (dialogState.loading) return
+  dialogState.loading = true
+  dialogState.error = ''
+  renderSkills()
+  try {
+    // The active project's folder is in scope, the same way Alma's own screen scans it.
+    const workspacePath = currentProject()?.path || ''
+    if (refresh) {
+      dialogState.skills = await call('alma.skills.refresh', { workspacePath })
+      showFeedback(`已重新扫描：${dialogState.skills.length} 个技能`)
+    } else {
+      const result = await call('alma.skills', { workspacePath })
+      dialogState.skills = result.skills
+      dialogState.personalPath = result.personalPath || ''
+      dialogState.detailId = ''
+      dialogState.detail = null
+    }
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.loading = false
+    renderSkills()
+  }
+}
+
+function openSkillsDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.skillsDialog
+  dialogState.error = ''
+  dialogState.detailId = ''
+  dialogState.detail = null
+  dialogState.detailError = ''
+  dialogState.query = ''
+  $('skill-search').value = ''
+  renderSkills()
+  if (!skillsDialog.open) skillsDialog.showModal()
+  if (!dialogState.skills.length && !dialogState.loading) void loadSkills()
+  else $('skill-search').focus()
+}
+
+async function openSkillDetail(skill) {
+  const dialogState = state.skillsDialog
+  dialogState.detailId = skill.id
+  dialogState.detail = null
+  dialogState.detailError = ''
+  renderSkills()
+  try {
+    const detail = await call('alma.skill', { id: skill.id })
+    if (dialogState.detailId !== detail.id) return
+    dialogState.detail = detail
+  } catch (error) {
+    if (dialogState.detailId !== skill.id) return
+    dialogState.detailError = errorText(error)
+  }
+  renderSkills()
+}
+
+async function toggleSkill(skill, enabled) {
+  const dialogState = state.skillsDialog
+  if (dialogState.savingId) return
+  dialogState.savingId = skill.id
+  dialogState.error = ''
+  renderSkills()
+  try {
+    const updated = await call('alma.skill.toggle', { id: skill.id, enabled })
+    const index = dialogState.skills.findIndex(item => item.id === updated.id)
+    if (index >= 0) dialogState.skills[index] = updated
+    if (dialogState.detailId === updated.id && dialogState.detail) dialogState.detail = { ...dialogState.detail, enabled: updated.enabled }
+    showFeedback(enabled ? `已启用 ${updated.name}` : `已停用 ${updated.name}`)
+  } catch (error) {
+    dialogState.error = errorText(error)
+  } finally {
+    dialogState.savingId = ''
+    renderSkills()
+  }
+}
+
+function closeSkillsDialog() {
+  state.skillsDialog.detailId = ''
+  state.skillsDialog.detail = null
+  skillsDialog.close()
+  $('thread-actions').focus()
 }
 
 function busy() {
@@ -1709,6 +1894,30 @@ transcript.onscroll = () => { $('latest').hidden = nearBottom() }
 $('new-project').onclick = () => openEditor('project')
 $('project-info').onclick = () => openProjectDialog('card')
 $('open-project').onclick = () => openProjectDialog('card')
+$('open-skills').onclick = openSkillsDialog
+$('close-skills').onclick = closeSkillsDialog
+$('skills-refresh').onclick = () => void loadSkills(true)
+$('skill-search').oninput = event => {
+  state.skillsDialog.query = event.target.value
+  renderSkills()
+}
+$('skill-close').onclick = () => {
+  state.skillsDialog.detailId = ''
+  state.skillsDialog.detail = null
+  renderSkills()
+  $('skill-search').focus()
+}
+$('skill-enabled').onchange = event => {
+  if (state.skillsDialog.detail) void toggleSkill(state.skillsDialog.detail, event.target.checked)
+}
+skillsDialog.addEventListener('cancel', event => {
+  if (state.skillsDialog.savingId) {
+    event.preventDefault()
+    return
+  }
+  state.skillsDialog.detailId = ''
+  state.skillsDialog.detail = null
+})
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
 $('tab-config').onclick = () => { setProjectTab('config'); renderProjectAgents() }
@@ -1771,7 +1980,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }

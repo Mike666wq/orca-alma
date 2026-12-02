@@ -7,7 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun,
-  AlmaSearchHit, AlmaThread, AlmaWorkspace
+  AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -490,6 +490,51 @@ function mapAgents(discovered: any, profiles: unknown, stats: any): AlmaAgents {
     running: count(stats?.totalRunning),
     completed: count(stats?.totalCompleted),
     failed: count(stats?.totalFailed)
+  }
+}
+
+// One row of Alma's skill library. `content`/`fullContent` are dropped by the list endpoint; the
+// detail read maps `content` to a body and never sends `fullContent` (the same text plus frontmatter).
+function mapSkill(item: any): AlmaSkill | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+  const id = text(item.id).trim()
+  const name = text(item.name).trim()
+  if (!id || !name) return null
+  return {
+    id,
+    name,
+    description: text(item.description).trim(),
+    source: text(item.source).trim() || 'personal',
+    enabled: item.enabled !== false,
+    path: text(item.path).trim(),
+    updatedAt: stamp(item.updatedAt),
+    alwaysInject: item.alwaysInject === true,
+    allowedTools: stringList(item.allowedTools)
+  }
+}
+
+function mapSkills(rows: unknown): AlmaSkill[] {
+  return Array.isArray(rows)
+    ? rows.map(mapSkill).filter((skill): skill is AlmaSkill => skill !== null)
+    : []
+}
+
+function mapSkillDetail(item: any): AlmaSkillDetail {
+  const skill = mapSkill(item)
+  if (!skill) throw new Error('Alma 返回的技能无法读取')
+  return { ...skill, body: text(item.content).trim() }
+}
+
+// The list and the personal-skills folder are separate reads; a missing folder is not an error.
+async function getSkills(base: string, workspacePath: string | undefined): Promise<AlmaSkills> {
+  const query = workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : ''
+  const [list, folder] = await Promise.all([
+    api<{ skills?: unknown }>(base, `/api/skills${query}`),
+    api<{ personalPath?: unknown }>(base, '/api/skills-path').catch(() => null)
+  ])
+  return {
+    skills: mapSkills(list?.skills),
+    personalPath: text(folder?.personalPath).trim() || null
   }
 }
 
@@ -1297,6 +1342,37 @@ export default function activate(orca: OrcaWorkerApi): void {
       api<{ agents?: { profiles?: unknown } }>(base, '/api/settings').catch(() => null)
     ])
     return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats)
+  })
+  // Alma's skill library: the list plus the folder where personal skills go.
+  orca.panels.handle('alma.skills', async ({ workspacePath }) => {
+    const base = await baseUrl(orca)
+    return getSkills(base, optional(workspacePath, '项目路径'))
+  })
+  orca.panels.handle('alma.skill', async ({ id }) => {
+    const base = await baseUrl(orca)
+    const skillId = required(id, '技能 ID ')
+    const skill = await api<any>(base, `/api/skills/${encodeURIComponent(skillId)}`).catch((error: unknown) => {
+      throw missing(error) ? new Error('技能不存在或已被删除') : error
+    })
+    return mapSkillDetail(skill)
+  })
+  // Alma's own skills screen only writes `enabled` and `sortOrder` per skill; the panel toggles the
+  // first, and re-reads the list afterwards so it shows what Alma stored.
+  orca.panels.handle('alma.skill.toggle', async ({ id, enabled }) => {
+    const base = await baseUrl(orca)
+    const skillId = required(id, '技能 ID ')
+    if (typeof enabled !== 'boolean') throw new Error('启用状态必须是布尔值')
+    const skill = await api<any>(base, `/api/skills/${encodeURIComponent(skillId)}`, 'PUT', { enabled }).catch((error: unknown) => {
+      throw missing(error) ? new Error('技能不存在或已被删除') : error
+    })
+    const mapped = mapSkill(skill)
+    if (!mapped) throw new Error('Alma 返回的技能无法读取')
+    return mapped
+  })
+  orca.panels.handle('alma.skills.refresh', async ({ workspacePath }) => {
+    const base = await baseUrl(orca)
+    const result = await api<{ skills?: unknown }>(base, '/api/skills/refresh', 'POST', json({ workspacePath: optional(workspacePath, '项目路径') }))
+    return mapSkills(result?.skills)
   })
 
   orca.panels.handle('alma.approvals', async () => {

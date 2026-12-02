@@ -86,6 +86,15 @@ const state = async () => control('state')
 const dump = async () => control('storage-dump')
 const mark = async () => (await state()).requests.at(-1)?.id || 0
 const since = async (name, id) => (await state()).requests.filter(entry => entry.name === name && entry.id > id)
+// The harness records an entry when a request starts, so a step waits for the answer, not the entry.
+const settled = async (name, id) => {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const found = (await since(name, id))[0]
+    if (found && found.ok !== undefined) return found
+    await sleep(100)
+  }
+  return undefined
+}
 
 const browser = await chromium.launch({ executablePath: chrome, headless: true })
 const page = await browser.newPage({ viewport: { width: 1280, height: 860 } })
@@ -263,15 +272,6 @@ try {
   })
 
   await step('project card and run configuration round-trip through Alma', async () => {
-    // The harness records a request when it starts, so wait for the answer, not the entry.
-    const settled = async (name, id) => {
-      for (let attempt = 0; attempt < 200; attempt++) {
-        const found = (await since(name, id))[0]
-        if (found && found.ok !== undefined) return found
-        await sleep(100)
-      }
-      return undefined
-    }
     const id = await mark()
     await page.click('#project-info')
     await page.waitForFunction(() => document.querySelector('#project-dialog')?.open, null, { timeout: 10000 })
@@ -324,6 +324,62 @@ try {
       card: stored.card.brief, focus: stored.card.focus, resume: stored.card.resume.length,
       agents: stored.config.preferredAgents, boundary: stored.config.restricted.tools,
       clis: agents.result.clis.map(cli => `${cli.name}${cli.installed ? '' : ' (missing)'}`)
+    }
+  })
+
+  await step('skill library lists Alma skills, reads a body, and a toggle round-trips', async () => {
+    const listed = await mark()
+    await page.click('#thread-actions')
+    await page.click('#open-skills')
+    await page.waitForFunction(() => document.querySelector('#skills-dialog')?.open, null, { timeout: 10000 })
+    const list = await settled('alma.skills', listed)
+    assert(list?.ok, `alma.skills failed: ${list?.error}`)
+    assert(Array.isArray(list.result.skills) && list.result.skills.length > 0, `no skills in ${JSON.stringify(list.result).slice(0, 200)}`)
+    await page.waitForFunction(() => document.querySelectorAll('.skill-row').length > 0, null, { timeout: 10000 })
+    // The dialog groups rows by source, so the first drawn row need not be the first row Alma listed.
+    const firstName = (await page.locator('.skill-row .skill-name').first().innerText()).trim()
+    const target = list.result.skills.find(skill => skill.name === firstName)
+    assert(target, `the first drawn row is not in the list: ${firstName}`)
+    const before = target.enabled
+    const restore = async () => {
+      await fetch(`${baseUrl}/api/skills/${encodeURIComponent(target.id)}`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: before })
+      }).catch(() => undefined)
+    }
+    try {
+      // Flip the first row's switch: the panel PUTs `enabled`, and Alma's own endpoint agrees.
+      const toggleMark = await mark()
+      await page.locator('.skill-row').first().locator('input[type=checkbox]').evaluate(input => {
+        input.checked = !input.checked
+        input.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      const toggled = await settled('alma.skill.toggle', toggleMark)
+      assert(toggled?.ok, `alma.skill.toggle failed: ${toggled?.error}`)
+      assert(toggled.result.enabled === !before, `toggle stored ${toggled.result.enabled}`)
+      const stored = await (await fetch(`${baseUrl}/api/skills/${encodeURIComponent(target.id)}`)).json()
+      assert(stored.enabled === !before, `Alma stored enabled=${stored.enabled}`)
+      await shot('06a-skills')
+      // The detail read is the only one that carries the body.
+      const detailMark = await mark()
+      await page.locator('.skill-row').first().locator('.skill-main').click()
+      const detail = await settled('alma.skill', detailMark)
+      assert(detail?.ok, `alma.skill failed: ${detail?.error}`)
+      assert(detail.result.id === target.id && typeof detail.result.body === 'string', `detail ${JSON.stringify(detail.result).slice(0, 200)}`)
+      await page.waitForFunction(() => (document.querySelector('#skill-body')?.textContent || '').length > 0, null, { timeout: 10000 })
+      await shot('06b-skill-detail')
+      await page.click('#skill-close')
+      // Re-scanning the folders returns the same library, not a broken list.
+      const refreshed = await mark()
+      await page.click('#skills-refresh')
+      const scan = await settled('alma.skills.refresh', refreshed)
+      assert(scan?.ok && Array.isArray(scan.result), `alma.skills.refresh failed: ${scan?.error}`)
+      assert(scan.result.length === list.result.skills.length, `rescan returned ${scan.result.length} of ${list.result.skills.length}`)
+      await page.click('#close-skills')
+      await page.waitForFunction(() => !document.querySelector('#skills-dialog')?.open, null, { timeout: 10000 })
+      return { skills: list.result.skills.length, toggled: `${target.name} → ${toggled.result.enabled}`, body: detail.result.body.length }
+    } finally {
+      // Leave the library exactly as it was found, even if a check in between failed.
+      await restore()
     }
   })
 

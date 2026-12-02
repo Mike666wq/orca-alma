@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.10.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.11.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -41,6 +41,7 @@ contain Alma; it only talks to it.
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
+| Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
@@ -342,6 +343,24 @@ plugin writes it back through the same endpoints Alma's own window uses.
   only by replacing its whole settings object, which also holds relay tokens, so the panel
   points to Alma's own settings instead of carrying that write.
 
+### Skill library
+
+**技能库** in the thread menu opens Alma's skill library. Rows are grouped by where Alma
+found them: **内置** (bundled with Alma), **个人** (the person's own Alma skills folder),
+and **Claude Code** (`~/.claude/skills`). The search box narrows the rows as you type.
+
+- The list comes from `GET /api/skills`, scanned with the active project's folder in scope —
+  the same call Alma's own Skills screen makes. A row's **body** comes only from
+  `GET /api/skills/:id`, because the list endpoint strips it; it is drawn read-only as
+  markdown with the same sanitizer the transcript uses.
+- Each row's switch writes the one field Alma's own screen writes: `PUT /api/skills/:id`
+  with `{enabled}`. The panel disables the switch while the write is in flight and keeps the
+  row Alma returns. **Recan** (`↻`) posts `POST /api/skills/refresh` so skills added on disk
+  appear without restarting Alma.
+- Nothing is cached between open and reopen: every open re-reads the library. Deleting a
+  skill is not offered — that removes files from disk, and Alma's own screen is the place
+  for it.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -397,6 +416,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
+        │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -550,6 +570,26 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.11.0 — skill library
+
+- **技能库** in the thread menu browses Alma's skill library: rows grouped by source
+  (bundled, personal, Claude Code), a live search over name and description, the markdown
+  body in a read-only view, and a switch per skill.
+- Reads are `GET /api/skills` (scanned with the active project's folder in scope, as Alma's
+  own screen does) and `GET /api/skills/:id` for the body, which the list endpoint strips.
+  The switch writes `{enabled}` through `PUT /api/skills/:id` and keeps the row Alma
+  returns; **重新扫描** posts `POST /api/skills/refresh` so skills added on disk appear.
+  Deleting a skill is left to Alma's own screen: it removes files from disk.
+- Verified 2026-12-02: 53 plugin tests passed (three new: the list with a malformed row
+  dropped and the personal folder read in parallel; a detail read that keeps the body and
+  never `fullContent`, plus a 404; and a toggle that PUTs only `enabled` beside a refresh
+  that re-scans). TypeScript reported zero errors; `orca plugin check` was clean; all
+  fourteen startup checks passed (the new one groups the rows, filters by search, flips a
+  switch, opens a body and rescans); and the live browser smoke run passed all 17 checks,
+  including a new one that lists this machine's 53 skills, toggles the first one off, reads
+  the same state back from Alma, opens its body and rescans — then restores the switch
+  (`06a-skills.png`, `06b-skill-detail.png` in the ignored shots directory).
 
 ### 0.10.0 — project card, run configuration and Alma agents
 
@@ -885,7 +925,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0` and `v0.10.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0` and `v0.11.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

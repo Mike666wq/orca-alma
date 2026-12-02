@@ -1136,3 +1136,81 @@ test('alma.agents maps discovered CLIs, managed profiles and task counts', async
   assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, completed: 0, failed: 0 })
   assert.deepEqual(worker.refusals, [])
 })
+
+test('alma.skills reads the library and the personal folder, and drops rows Alma cannot draw', async () => {
+  const skill = (id: string, extra: Record<string, unknown> = {}) => ({
+    id, name: `skill-${id}`, description: '  does things  ', source: 'claude-code', enabled: false,
+    path: `/Users/x/.claude/skills/${id}`, updatedAt: '2026-04-04T00:00:00.000Z', alwaysInject: true,
+    allowedTools: ['Bash', '', 7], content: 'secret body', fullContent: '---\nname: x\n---\nsecret body', ...extra
+  })
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/skills$/, (body, url) => {
+      assert.equal(url.searchParams.get('workspacePath'), '/tmp/orca-smoke')
+      return ok({ skills: [skill('s1'), skill('s2', { source: '' }), { name: 'no id' }, { id: 'no-name' }, { id: 'ok-defaults', name: 'plain', enabled: undefined, allowedTools: 'nope' }] })
+    }],
+    [/^GET \/api\/skills-path$/, () => ok({ personalPath: '/Users/x/.alma/skills' })]
+  ])
+  const result = await entry.worker.request('alma.skills', { workspacePath: '/tmp/orca-smoke' })
+  assert.equal(result.personalPath, '/Users/x/.alma/skills')
+  assert.deepEqual(result.skills.map(item => item.id), ['s1', 's2', 'ok-defaults'])
+  assert.deepEqual(result.skills[0], {
+    id: 's1', name: 'skill-s1', description: 'does things', source: 'claude-code', enabled: false,
+    path: '/Users/x/.claude/skills/s1', updatedAt: Date.parse('2026-04-04T00:00:00.000Z'),
+    alwaysInject: true, allowedTools: ['Bash']
+  })
+  // A blank source falls back to "personal", an absent `enabled` reads as enabled, and list fields are
+  // filtered; the list endpoint's stripped body never reaches the reply.
+  assert.equal(result.skills[1].source, 'personal')
+  assert.equal(result.skills[2].enabled, true)
+  assert.deepEqual(result.skills[2].allowedTools, [])
+  assert.equal('body' in result.skills[0], false)
+  // No folder endpoint at all: the list still works and the folder reads as unknown.
+  const bare = await mount([...catalogRoutes(), [/^GET \/api\/skills$/, () => ok({ skills: [] })]])
+  assert.deepEqual(await bare.worker.request('alma.skills', {}), { skills: [], personalPath: null })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.skill returns the markdown body only, and names a skill Alma does not have', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/skills\/s1$/, () => ok({
+      id: 's1', name: 'dev', description: 'development', source: 'personal', enabled: true, path: '/skills/dev',
+      updatedAt: '2026-04-04T00:00:00.000Z', content: '# Dev\n\nread this', fullContent: '---\nname: dev\n---\n# Dev\n\nread this'
+    })],
+    [/^GET \/api\/skills\/gone$/, () => ok({ error: 'Skill not found' }, 404)]
+  ])
+  const detail = await entry.worker.request('alma.skill', { id: 's1' })
+  assert.equal(detail.body, '# Dev\n\nread this')
+  assert.equal('fullContent' in detail, false)
+  assert.equal(detail.name, 'dev')
+  assert.equal(await entry.worker.request('alma.skill', { id: 'gone' }).catch((error: Error) => error.message), '技能不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.skill', bad<{ id: string }>({ id: '  ' })).catch((error: Error) => error.message), '技能 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.skill.toggle PUTs the one field Alma writes, and refresh re-scans the folders', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/skills$/, () => ok({ skills: [] })],
+    [/^PUT \/api\/skills\/s1$/, body => {
+      assert.deepEqual(body, { enabled: false })
+      return ok({ id: 's1', name: 'dev', description: '', source: 'personal', enabled: false, path: '/skills/dev', updatedAt: null })
+    }],
+    [/^PUT \/api\/skills\/gone$/, () => ok({ error: 'Skill not found' }, 404)],
+    [/^POST \/api\/skills\/refresh$/, body => {
+      assert.deepEqual(body, { workspacePath: '/tmp/orca-smoke' })
+      return ok({ skills: [{ id: 'r1', name: 'rescanned', source: 'bundled', enabled: true }] })
+    }]
+  ])
+  const before = entry.calls.length
+  const updated = await entry.worker.request('alma.skill.toggle', { id: 's1', enabled: false })
+  assert.equal(updated.enabled, false)
+  assert.equal(updated.name, 'dev')
+  assert.deepEqual(entry.calls.slice(before).map(call => `${call.method} ${call.path}`), ['PUT /api/skills/s1'])
+  assert.equal(await entry.worker.request('alma.skill.toggle', bad<{ id: string; enabled: boolean }>({ id: 's1', enabled: 'no' })).catch((error: Error) => error.message), '启用状态必须是布尔值')
+  assert.equal(await entry.worker.request('alma.skill.toggle', { id: 'gone', enabled: true }).catch((error: Error) => error.message), '技能不存在或已被删除')
+  const rescanned = await entry.worker.request('alma.skills.refresh', { workspacePath: '/tmp/orca-smoke' })
+  assert.deepEqual(rescanned.map(skill => skill.id), ['r1'])
+  assert.deepEqual(entry.worker.refusals, [])
+})

@@ -148,6 +148,27 @@ const shim = mode => `(() => {
           running: 1, completed: 257, failed: 29
         }
         ` : ''}
+        ${mode === 'skills' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        const skills = [
+          { id: 's1', name: 'dev', description: '开发工作流', source: 'claude-code', enabled: true, path: '/tmp/skills/dev', updatedAt: 1700000000000, alwaysInject: false, allowedTools: [] },
+          { id: 's2', name: 'bees', description: '蜂群工作流', source: 'personal', enabled: false, path: '/tmp/skills/bees', updatedAt: null, alwaysInject: true, allowedTools: ['Bash'] }
+        ]
+        if (name === 'alma.skills') return { skills, personalPath: '/tmp/smoke-skills' }
+        if (name === 'alma.skill') return {
+          ...(input?.id === 's2' ? skills[1] : skills[0]),
+          body: input?.id === 's2' ? '# Bees\\n\\n派出工蜂。' : '# Dev\\n\\n读这个。'
+        }
+        if (name === 'alma.skill.toggle') return {
+          ...(input?.id === 's2' ? skills[1] : skills[0]),
+          enabled: input?.enabled === true
+        }
+        if (name === 'alma.skills.refresh') return [
+          ...skills,
+          { id: 's3', name: 'rescanned', description: '重新扫描到的技能', source: 'bundled', enabled: true, path: '/tmp/skills/rescanned', updatedAt: null, alwaysInject: false, allowedTools: [] }
+        ]
+        ` : ''}
         return never()
       },
       on: (name, listener) => {
@@ -180,7 +201,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -209,7 +230,8 @@ const labels = {
   none: 'no document facade (control)',
   messages: 'per-message actions with a history-bearing worker shim',
   attachments: 'attachments with a history-bearing worker shim',
-  project: 'project card, run configuration and agent list with a worker shim'
+  project: 'project card, run configuration and agent list with a worker shim',
+  skills: 'skill library with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -769,6 +791,74 @@ async function checkProject() {
   }
 }
 
+// The skills dialog: grouped rows from Alma's library, a live search, the enabled toggle, the
+// read-only body from the detail read, and a rescan.
+async function checkSkills() {
+  const label = 'skill library'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=skills`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't1', title: 'Skills chat', workspaceId: 'w1', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    // Choosing a thread closes the narrow explorer by itself, so the header is already clear.
+    await page.locator('.nav-item', { hasText: 'Skills chat' }).click()
+    await page.click('#thread-actions')
+    await page.click('#open-skills')
+    const opened = await page.waitForFunction(() => {
+      const list = document.querySelector('#skills-list')?.textContent || ''
+      return document.querySelector('#skills-dialog')?.open && list.includes('dev') && list.includes('bees')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the library did not load into the dialog')
+    // The active project's folder is in scope, as Alma's own screen scans it.
+    const askedSkills = (await asked('alma.skills')).at(-1)?.[1]
+    if (askedSkills?.workspacePath !== '/tmp/smoke-project') return fail(`alma.skills asked for ${JSON.stringify(askedSkills)}`)
+    if (!(await page.textContent('#skills-list')).includes('Claude Code')) return fail('the source group label is missing')
+    // Search narrows the drawn rows without another read.
+    await page.fill('#skill-search', 'bees')
+    if (await page.locator('.skill-row').count() !== 1) return fail('the search did not narrow the list')
+    await page.fill('#skill-search', '')
+    // The toggle writes the one field Alma owns.
+    await page.locator('.skill-row', { hasText: 'dev' }).locator('input[type=checkbox]').evaluate(input => {
+      input.checked = false
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const toggled = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.skill.toggle' && input?.id === 's1' && input?.enabled === false), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!toggled) return fail('the enabled toggle did not reach the worker')
+    // A row opens its body from the detail read, drawn as markdown.
+    await page.locator('.skill-row', { hasText: 'bees' }).locator('.skill-main').click()
+    const body = await page.waitForFunction(() => (document.querySelector('#skill-body')?.textContent || '').includes('派出工蜂'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!body) return fail('the skill body did not render')
+    if (!(await page.textContent('#skill-meta')).includes('/tmp/skills/bees')) return fail('the detail meta is missing the path')
+    await page.click('#skill-close')
+    // The rescan replaces the list with what Alma returns.
+    await page.click('#skills-refresh')
+    const rescanned = await page.waitForFunction(() => (document.querySelector('#skills-list')?.textContent || '').includes('rescanned'), null, { timeout: 5000 })
+      .then(() => true, () => false)
+    if (!rescanned) return fail('the rescanned skill did not appear')
+    if ((await asked('alma.skills.refresh')).length !== 1) return fail('the rescan did not reach the worker once')
+    await page.click('#close-skills')
+    if (await page.locator('#skills-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: grouped rows, search, toggle, body and rescan all reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -780,6 +870,7 @@ try {
   await checkMessages()
   await checkAttachments()
   await checkProject()
+  await checkSkills()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))
