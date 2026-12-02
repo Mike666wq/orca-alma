@@ -25,6 +25,16 @@ const ALMA_BIN = process.env.ALMA_BIN || `${homedir()}/.local/bin/alma`;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
+/** The Alma Console release this bridge ships with; shown by alma_bridge_info. */
+const BRIDGE_VERSION = "0.42.0";
+
+/** Same default as the alma CLI; used only to read a thread back after a model send. */
+const ALMA_API_URL = (process.env.ALMA_API_URL || "http://localhost:23001").replace(/\/+$/, "");
+const READBACK_TIMEOUT_MS = 10_000;
+
+/** Wall-clock start of this process, not of this module, so it dates the running copy. */
+const STARTED_AT = new Date(Date.now() - process.uptime() * 1000);
+
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
@@ -134,6 +144,62 @@ function runAlma(argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   });
 }
 
+/**
+ * Read a thread's current model back from Alma (GET /api/threads/:id).
+ *
+ * The CLI has no subcommand that prints a thread's model, and `thread send`
+ * exiting 0 does not prove the requested model was applied — an older daemon
+ * can ignore --model. This is the check. Any failure here is reported as
+ * unknown, never as a mismatch and never as success: the send may still have
+ * used the requested model.
+ */
+async function readThreadModel(threadId) {
+  const url = `${ALMA_API_URL}/api/threads/${encodeURIComponent(threadId)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), READBACK_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, error: `${url} returned HTTP ${res.status}` };
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      return { ok: false, error: `${url} did not return JSON` };
+    }
+    if (typeof data?.model !== "string" || !data.model) {
+      return { ok: false, error: `${url} has no model field` };
+    }
+    return { ok: true, model: data.model };
+  } catch (e) {
+    const reason =
+      e?.name === "AbortError"
+        ? `timed out after ${READBACK_TIMEOUT_MS} ms`
+        : String(e?.message || e);
+    return { ok: false, error: `could not GET ${url}: ${reason}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Alma may record a model fully qualified as "<provider>:<model>" even when the
+ * request used the bare model id: requesting "mint/auto/hy4flash-free" can read
+ * back as "magpie:mint/auto/hy4flash-free". Remove at most one leading
+ * "<provider>:" token from each side, then require exact equality. This is the
+ * only normalization — a genuinely different model id still fails.
+ */
+function stripProviderPrefix(model) {
+  return String(model).replace(/^[A-Za-z0-9._-]+:/, "");
+}
+
+function modelsMatch(requested, recorded) {
+  return stripProviderPrefix(requested) === stripProviderPrefix(recorded);
+}
+
 /* ------------------------------------------------------------------ */
 /* tool definitions                                                    */
 /* ------------------------------------------------------------------ */
@@ -186,6 +252,30 @@ const TOOLS = [
     () => ({ argv: ["models"] })
   ),
 
+  tool(
+    "alma_bridge_info",
+    "Read-only. Report this bridge process's version, when it started, and whether it supports model dispatch with read-back verification. Call this first when a requested model seems ignored: 'Unknown tool: alma_bridge_info' means the MCP server process predates this tool and is stale, so the client session must be restarted to load the updated bridge.",
+    {},
+    () => ({
+      text: JSON.stringify(
+        {
+          name: "alma-orca-bridge",
+          version: BRIDGE_VERSION,
+          pid: process.pid,
+          started_at: STARTED_AT.toISOString(),
+          uptime_seconds: Math.round(process.uptime()),
+          supports_model_dispatch: true,
+          supports_model_readback: true,
+          model_verification: "after a send with model, GET /api/threads/:id must record the requested model",
+          alma_api_url: ALMA_API_URL,
+          note: "A running MCP server keeps the code it started with. After updating the bridge, start a new client session; compare started_at with the server.mjs modification time.",
+        },
+        null,
+        2
+      ),
+    })
+  ),
+
   /* ---------------- threads ---------------- */
   tool(
     "alma_thread_list",
@@ -209,7 +299,7 @@ const TOOLS = [
   ),
   tool(
     "alma_thread_spawn",
-    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. With model, the thread is created first and its first turn is sent with exactly that model; if the send fails, the error carries the already-created thread id so the same thread can be retried instead of spawning a duplicate. This is the main way to start an Alma agent working on a task.",
+    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. With model, the thread is created first and its first turn is sent with exactly that model; the thread is then read back (GET /api/threads/:id) to confirm the model, comparing after removing one leading provider: prefix so a bare id matches Alma's qualified form, and a genuinely different recorded model is an error that keeps the thread id and does not retry. If the read-back itself fails, the result says verification is unknown rather than claiming success or failure. If the send fails, the error carries the already-created thread id so the same thread can be retried instead of spawning a duplicate. This is the main way to start an Alma agent working on a task.",
     {
       type: "object",
       properties: {
@@ -306,7 +396,36 @@ const TOOLS = [
       }
 
       // The id stays the first line; the send line names the model Alma resolved.
-      return { text: `${threadId}\n${sent.out.trim()}` };
+      // A send exit code alone does not prove --model was applied (an older Alma
+      // daemon ignores it), so read the thread's model back and compare it.
+      // Alma may add the provider prefix to a bare model id, so compare after
+      // removing at most one "<provider>:" from each side.
+      const readback = await readThreadModel(threadId);
+      if (readback.ok && modelsMatch(model, readback.model)) {
+        return { text: `${threadId}\n${sent.out.trim()}` };
+      }
+      if (readback.ok) {
+        return {
+          isError: true,
+          text:
+            `Thread ${threadId} was created and its first message was sent, but the model Alma recorded does not match the request.\n` +
+            `Requested: ${model}\nRecorded:  ${readback.model}\n` +
+            "The thread was kept, and the bridge did not retry and did not send another message. " +
+            "Inspect it with alma_thread_messages; only if this model is still required, continue that same thread " +
+            `with alma_thread_send { "thread_id": "${threadId}", "model": "${model}", "prompt": ... } instead of spawning another thread.\n` +
+            `--- send ---\n${sent.out.trim()}`,
+        };
+      }
+      // The send succeeded; only the verification failed. Report it as unknown
+      // so neither a working nor a broken dispatch is claimed.
+      return {
+        text:
+          `${threadId}\n${sent.out.trim()}\n\n` +
+          `Model dispatch verification: unknown. The message was sent, but the thread's model could not be read back ` +
+          `(${readback.error}), so the bridge cannot confirm that ${model} is the model that ran. ` +
+          "The thread was kept and nothing was retried. Check GET /api/threads/" +
+          `${threadId} or alma_thread_messages before relying on the model.`,
+      };
     }
   ),
   tool(
@@ -843,7 +962,7 @@ const TOOLS = [
 /* ------------------------------------------------------------------ */
 
 const server = new Server(
-  { name: "alma-orca-bridge", version: "1.0.0" },
+  { name: "alma-orca-bridge", version: BRIDGE_VERSION },
   { capabilities: { tools: {} } }
 );
 

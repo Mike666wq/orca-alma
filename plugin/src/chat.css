@@ -177,6 +177,7 @@ h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; 
 .approval-remember-confirm-button { color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, transparent); font-weight: 600; }
 .approval-remember-cancel { color: var(--muted); border: 1px solid var(--line); }
 .approval-remember-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.approval-scope-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
 .approval-remember-command { margin: 0; max-height: 96px; overflow: auto; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--canvas) 65%, transparent); color: var(--ink); font: 10.5px/1.45 var(--orca-font-mono, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Questions: Alma holds the turn until every question is answered. */

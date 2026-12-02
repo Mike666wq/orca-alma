@@ -5636,18 +5636,18 @@ function approvalRememberControls(approval, busy) {
   const box = make('div', '', 'approval-remember-box')
   if (!armed) {
     const actions = make('div', '', 'approval-remember-actions')
-    const remember = button('记住此命令', 'approval-remember', () => armApprovalRemember(approval, false))
-    const rememberAllow = button('记住并允许这一次', 'approval-remember-allow', () => armApprovalRemember(approval, true))
-    remember.title = '把这个待批请求里的完整命令保存为本项目的规则，之后完全相同的命令自动批准'
-    rememberAllow.title = '保存规则，并且只允许当前这一次请求'
+    const remember = button('记住此命令，以后自动通过', 'approval-remember', () => armApprovalRemember(approval, false))
+    const rememberAllow = button('记住并允许，以后自动通过', 'approval-remember-allow', () => armApprovalRemember(approval, true))
+    remember.title = '把这个待批请求里的完整命令保存为本项目的规则，之后本项目所有会话（含重启后）遇到完全相同的命令自动通过；本次请求仍需你决定'
+    rememberAllow.title = '保存本项目规则，并且只允许当前这一次请求；以后本项目相同命令跨会话自动通过'
     for (const item of [remember, rememberAllow]) item.disabled = busy
     actions.append(remember, rememberAllow)
     box.append(actions)
     return box
   }
   box.append(make('p', approve
-    ? '确认记住并只允许这一次？下面这条命令会保存为本项目的规则，自动批准开关会打开；当前请求同时被允许一次。'
-    : '确认记住这条命令？下面这条完整命令会保存为本项目的规则，自动批准开关会打开，之后完全相同的命令在本项目所有会话自动放行；本次请求仍需你决定。',
+    ? '确认记住并只允许这一次？下面这条命令会保存为本项目的规则，自动批准开关会打开，以后本项目相同命令跨会话自动通过；当前请求同时被允许一次。'
+    : '确认记住这条命令？下面这条完整命令会保存为本项目的规则，自动批准开关会打开，之后本项目所有会话（含重启后）遇到完全相同的命令自动通过；本次请求仍需你决定。',
   'approval-remember-note'))
   box.append(make('pre', approval.rememberCommand, 'approval-remember-command'))
   const actions = make('div', '', 'approval-remember-actions')
@@ -5684,11 +5684,11 @@ async function submitApprovalRemember(approval, approve) {
     state.approvalRemember = null
     if (result?.approved) {
       state.approvals.delete(approval.requestId)
-      showFeedback(`已记住并允许这一次：${command}`)
+      showFeedback(`已记住并允许这一次；本项目以后相同命令跨会话自动通过：${command}`)
     } else if (result?.error) {
       showFeedback(result.error, true)
     } else {
-      showFeedback('已记住此命令；本次审批仍需你决定')
+      showFeedback('已记住此命令；本项目以后相同命令跨会话自动通过，本次审批仍需你决定')
     }
   } catch (error) {
     // The rule was not created: the card and its approval stay exactly as they were.
@@ -5716,11 +5716,18 @@ function approvalCard(approval) {
   const busy = state.approvalBusy === approval.requestId
   const actions = make('div', '', 'approval-actions')
   const deny = button(approval.cancelLabel || '拒绝', 'approval-deny', () => void respondApproval(approval, 'deny'))
-  const always = button('始终允许', 'approval-always', () => void respondApproval(approval, 'allow_always'))
+  // Alma's own grant is keyed by thread id, so "always" lasts only for this session. Say so on the
+  // button itself: the plugin's remember rule is the option that spans sessions.
+  const always = button('本会话始终允许', 'approval-always', () => void respondApproval(approval, 'allow_always'))
+  always.title = '由 Alma 记住，仅当前会话（线程）内对相同请求自动允许；其他会话（线程）仍会再次询问'
   const allow = button(approval.confirmLabel || '允许', 'send', () => void respondApproval(approval, 'allow_once'))
   for (const item of [deny, always, allow]) item.disabled = busy
   actions.append(deny, always, allow)
   card.append(actions)
+  card.append(make('p', approval.rememberCommand
+    ? '「本会话始终允许」仅当前会话有效；「记住此命令，以后自动通过」按本项目保存，跨会话和重启后相同命令自动通过。'
+    : '「本会话始终允许」仅当前会话（线程）有效，其他会话仍会再次询问。',
+  'approval-scope-note'))
   // Only a request the worker would accept as a rule offers this: local bash, medium risk, non-write,
   // one bounded line. The button never approves the request by itself.
   if (approval.rememberCommand) card.append(approvalRememberControls(approval, busy))
@@ -5734,7 +5741,7 @@ async function respondApproval(approval, action) {
   try {
     await call('alma.approval.respond', { requestId: approval.requestId, action })
     state.approvals.delete(approval.requestId)
-    const done = action === 'deny' ? '已拒绝' : action === 'allow_always' ? '已始终允许' : '已允许'
+    const done = action === 'deny' ? '已拒绝' : action === 'allow_always' ? '已在本会话始终允许（其他会话仍会询问）' : '已允许'
     showFeedback(`${done}：${approval.title}`)
   } catch (error) {
     showFeedback(errorText(error), true)

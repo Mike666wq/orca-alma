@@ -1283,6 +1283,19 @@ async function checkApprovals() {
       console.error(`FAIL  ${label}: unexpected title ${JSON.stringify(title)}`)
       return
     }
+    // Even without a rememberable command, the always button and the note must say it is session-only.
+    const alwaysLabel = (await page.textContent('.approval-always')).trim()
+    if (alwaysLabel !== '本会话始终允许') {
+      failed = true
+      console.error(`FAIL  ${label}: unexpected allow-always label ${JSON.stringify(alwaysLabel)}`)
+      return
+    }
+    const scopeNote = (await page.textContent('.approval-scope-note')) || ''
+    if (!scopeNote.includes('仅当前会话') || !scopeNote.includes('仍会再次询问')) {
+      failed = true
+      console.error(`FAIL  ${label}: the scope note does not state the session-only limit ${JSON.stringify(scopeNote)}`)
+      return
+    }
     await page.click('.approval-deny')
     const posted = await page.waitForFunction(() => (window.__smoke.requests() || [])
       .some(([name, input]) => name === 'alma.approval.respond' && input?.action === 'deny'), null, { timeout: 5000 })
@@ -1310,8 +1323,10 @@ async function checkApprovals() {
 }
 
 // Remembering a pending command is two clicks and never approves by itself. The first click only
-// reveals the exact text; the second saves the rule. "记住并允许这一次" is a separate two-click
+// reveals the exact text; the second saves the rule. "记住并允许，以后自动通过" is a separate two-click
 // action and still posts no allow decision from the panel (the worker alone answers allow_once).
+// Labels and the scope note must make clear that Alma's own "本会话始终允许" is thread-scoped while a
+// remembered command applies across sessions.
 async function checkApprovalRemember() {
   const label = labels.remember
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -1325,6 +1340,17 @@ async function checkApprovalRemember() {
     const shown = await page.waitForSelector('.approval .approval-remember', { timeout: 5000 }).then(() => true, () => false)
     if (!shown) return fail('a rememberable pending request did not offer the button')
     if (await page.locator('.approval-remember-allow').count() !== 1) return fail('the remember-and-allow action was not offered')
+    // The native grant is session-scoped; the labels and the one-line note must say so.
+    const alwaysLabel = (await page.textContent('.approval-always')).trim()
+    if (alwaysLabel !== '本会话始终允许') return fail(`unexpected allow-always label ${JSON.stringify(alwaysLabel)}`)
+    const alwaysTitle = await page.getAttribute('.approval-always', 'title')
+    if (!/仅当前会话/.test(alwaysTitle || '')) return fail(`the allow-always title does not state its thread scope ${JSON.stringify(alwaysTitle)}`)
+    const scopeNote = (await page.textContent('.approval-scope-note')) || ''
+    if (!scopeNote.includes('仅当前会话') || !scopeNote.includes('跨会话')) return fail(`the scope note does not contrast the two choices ${JSON.stringify(scopeNote)}`)
+    const rememberLabel = (await page.textContent('.approval-remember')).trim()
+    if (rememberLabel !== '记住此命令，以后自动通过') return fail(`unexpected remember label ${JSON.stringify(rememberLabel)}`)
+    const rememberAllowLabel = (await page.textContent('.approval-remember-allow')).trim()
+    if (rememberAllowLabel !== '记住并允许，以后自动通过') return fail(`unexpected remember-and-allow label ${JSON.stringify(rememberAllowLabel)}`)
     // First click: show the exact command, send nothing.
     await page.click('.approval-remember')
     const armed = await page.waitForSelector('.approval-remember-command', { timeout: 5000 }).then(() => true, () => false)
@@ -1346,7 +1372,7 @@ async function checkApprovalRemember() {
       return fail(`the remember body was ${JSON.stringify(input)}`)
     }
     const kept = await page.waitForFunction(() =>
-      document.querySelector('.approval') && (document.querySelector('#feedback')?.textContent || '').includes('已记住此命令；本次审批仍需你决定'),
+      document.querySelector('.approval') && (document.querySelector('#feedback')?.textContent || '').includes('已记住此命令；本项目以后相同命令跨会话自动通过，本次审批仍需你决定'),
     null, { timeout: 5000 }).then(() => true, () => false)
     if (!kept) return fail('remembering alone removed the approval or hid its pending state')
     if ((await requests()).some(([callName]) => callName === 'alma.approval.respond')) {
@@ -1372,7 +1398,7 @@ async function checkApprovalRemember() {
       .then(() => true, () => false)
     if (!gone) return fail('the allowed request stayed on screen')
     const feedback = await page.evaluate(() => document.querySelector('#feedback')?.textContent || '')
-    if (!feedback.includes('已记住并允许这一次：/usr/bin/touch x')) return fail(`unexpected feedback ${JSON.stringify(feedback)}`)
+    if (!feedback.includes('已记住并允许这一次；本项目以后相同命令跨会话自动通过：/usr/bin/touch x')) return fail(`unexpected feedback ${JSON.stringify(feedback)}`)
     if ((await requests()).some(([callName]) => callName === 'alma.approval.respond')) {
       return fail('the panel posted an approval decision instead of the worker answering once')
     }

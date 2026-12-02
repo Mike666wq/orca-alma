@@ -6,6 +6,17 @@ this review was changed in the server.** The only edit the packaging pass made t
 is the removal of a hard-coded home path (`ALMA_BIN` now defaults to `~/.local/bin/alma`
 derived from `os.homedir()`, line 24).
 
+> **0.42.0 addendum (2026-12-03).** The server now lists **76** tools: `alma_bridge_info`
+> was added (read-only, no Alma call). `alma_thread_spawn` with `model` now reads the thread
+> back (`GET /api/threads/:id`) and compares the recorded model after removing at most one
+> leading `<provider>:` token from each side, because Alma may qualify a bare model id with
+> its provider (`mint/auto/hy4flash-free` reads back as
+> `magpie:mint/auto/hy4flash-free`); a genuinely different model is an error that keeps the
+> thread id and does not retry, and a read-back failure is reported as verification unknown.
+> The body below is the unchanged 0.41.0 review snapshot, so its counts (75 tools, 15
+> no-argument tools, 69 never called) describe that version, not the current file. No other
+> tool's behavior changed.
+
 ## Method
 
 - Static read of the server; `tools/list` over stdio; every typed tool's argv compared with

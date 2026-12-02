@@ -208,7 +208,7 @@ try {
     return `${(await text('#connection')).trim()}`
   })
 
-  await step('a pushed bash approval offers 记住此命令 without approving anything', async () => {
+  await step('a pushed bash approval offers 记住此命令，以后自动通过 without approving anything', async () => {
     // The approval is synthetic, broadcast only inside this host: no real pending request is read,
     // clicked or answered. The step never clicks the remember button either.
     const requestId = 'smoke-approval-remember'
@@ -224,7 +224,11 @@ try {
     })
     await page.waitForSelector(`[data-request-id="${requestId}"] .approval-remember`, { timeout: 5000 })
     const label = (await text(`[data-request-id="${requestId}"] .approval-remember`)).trim()
-    assert(label === '记住此命令', `unexpected remember label ${JSON.stringify(label)}`)
+    assert(label === '记住此命令，以后自动通过', `unexpected remember label ${JSON.stringify(label)}`)
+    const alwaysLabel = (await text(`[data-request-id="${requestId}"] .approval-always`)).trim()
+    assert(alwaysLabel === '本会话始终允许', `unexpected allow-always label ${JSON.stringify(alwaysLabel)}`)
+    const scopeNote = (await text(`[data-request-id="${requestId}"] .approval-scope-note`)).trim()
+    assert(scopeNote.includes('仅当前会话') && scopeNote.includes('跨会话'), `the scope note does not contrast the two choices ${JSON.stringify(scopeNote)}`)
     assert(await page.isVisible(`[data-request-id="${requestId}"] .approval-remember-allow`), 'the remember-and-allow action is not visible')
     const touched = (await state()).requests.filter(entry => entry.id > before &&
       (entry.name === 'alma.approval.respond' || entry.name === 'alma.approval.rule.remember'))

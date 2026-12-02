@@ -1,7 +1,7 @@
 # alma-orca-bridge
 
 An MCP (Model Context Protocol) server, over stdio, that exposes the local `alma` CLI as
-**75 tools** so that any MCP client — Claude Code, Codex, an Orca bot — can drive Alma:
+**76 tools** so that any MCP client — Claude Code, Codex, an Orca bot — can drive Alma:
 spawn threads and collect their replies, run managed agents and swarms, open coding chats in
 herdr, work a plan, manage projects, memory and skills.
 
@@ -46,14 +46,14 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   | node bridge/server.mjs 2>/dev/null | tail -n 1 | jq '.result.tools | length'
 ```
 
-`75` means the server starts and answers. It does not mean Alma is reachable; a real call
+`76` means the server starts and answers. It does not mean Alma is reachable; a real call
 such as `alma_health` does.
 
 Targeted `alma_thread_spawn` tests start the same stdio server with a fake `alma`
 executable, so they contact no model and create no thread:
 
 ```bash
-(cd bridge && npm test)    # 16 tests: argv, stdin, inheritance, failures, no retry
+(cd bridge && npm test)    # 26 tests: argv, stdin, inheritance, failures, read-back, no retry
 ```
 
 ## Registering with a client (optional, and yours to run)
@@ -93,7 +93,7 @@ session: a running MCP server keeps the code it started with.
 
 | Group | Tools |
 |---|---|
-| status | `alma_health`, `alma_status`, `alma_providers`, `alma_models` |
+| status | `alma_health`, `alma_status`, `alma_providers`, `alma_models`, `alma_bridge_info` |
 | threads | `alma_thread_list/spawn/send/wait/messages/search/rename/compact/notify/switch/delete` |
 | agents | `alma_agent_list/create/delete` |
 | swarm | `alma_swarm_add/post/read/wait/status/title/model/kill/channel` |
@@ -122,12 +122,39 @@ example `magpie:mint/auto/deepseek-v4.1-flash`), it runs `alma thread create` an
 `alma thread send <id> --model <model> --file -`: the first turn runs with exactly the
 requested model, never Alma's default. The output is the thread id on the first line, then
 the send line that names that model. In both paths the prompt is written to the CLI's stdin
-(`--file -`), so text that looks like a CLI option is still sent as text. The send line and
-the thread record name the model Alma resolved, but per-message metadata carries no `model`
-field, so `alma_thread_messages` alone cannot tell a forced model from a default one — and
-where the development host's default is the same model, the send line cannot distinguish
-them either. Only Mint DeepSeek V4.1 Flash was exercised; no switch to another model was
-tested.
+(`--file -`), so text that looks like a CLI option is still sent as text.
+
+A send that exits 0 does not by itself prove the model was applied: an Alma process that
+predates model dispatch accepts `--model` and ignores it. So after a successful send the
+bridge reads the thread back with `GET /api/threads/:id` (the CLI has no subcommand that
+prints a thread's model) and compares the recorded `model` with the request.
+
+Alma may **complete the provider prefix** on the thread: a request for the bare
+`mint/auto/hy4flash-free` can read back as `magpie:mint/auto/hy4flash-free`. The comparison
+therefore removes at most one leading `<provider>:` token from each side and then requires
+exact equality — so a bare id matches its qualified form, two qualified forms must agree,
+and a genuinely different model id still fails. That is the only normalization; nothing
+else about the model string is rewritten.
+
+- **Match** — the normal result: thread id, then the send line.
+- **Different model** — an error that names both models, keeps the thread id, and says the
+  bridge did not retry or send again. Continue that same thread with `alma_thread_send`
+  (same id, same model) only if the model is still required; do not spawn another thread.
+- **Read-back failed** (HTTP error, timeout, unreachable API, non-JSON, no `model` field) —
+  reported as **verification unknown**, not as success and not as a mismatch. The send
+  succeeded and `--model` may well have been applied; the bridge simply could not prove it.
+  The thread id is still returned. Check the thread yourself before relying on the model.
+  Alma can briefly return a thread record without `model` while a turn starts; that is
+  covered by this same unknown result.
+
+The read-back is the only way to tell a forced model from a default one: per-message
+metadata carries no `model` field, and where the development host's default is the same
+model, the send line cannot distinguish them either. It was exercised on 2026-12-03 with a
+non-default model in a dedicated project: both a bare `mint/auto/hy4flash-free` request
+(read back as `magpie:mint/auto/hy4flash-free`) and a fully qualified
+`magpie:mint/auto/hy4flash-free` request passed without a verification warning, an
+independent `GET /api/threads/:id` recorded exactly the qualified model, and
+`alma_thread_wait` returned each prompt's marker.
 
 `model` is checked before anything runs. An explicitly supplied empty, whitespace-only or
 non-string value is an error, not a quiet fallback to Alma's default; omit the field to use
@@ -154,12 +181,35 @@ inside a herdr chat.
 
 Launch a real coding agent in herdr: `alma_herdr_new { cwd, agent: "claude", task }`.
 
+## Which bridge process am I talking to?
+
+`alma_bridge_info` is read-only and makes no Alma call. It returns this process's
+`name`, `version`, `pid`, `started_at` (wall clock) and `uptime_seconds`, plus
+`supports_model_dispatch` and `supports_model_readback` (both `true` in this version), the
+`alma_api_url` used for read-back, and a reminder about sessions. The main agent can call it
+before delegating a model-sensitive task.
+
+This tool is also the stale-process detector. **An MCP client keeps the server code it
+started with; updating `server.mjs` on disk does not affect a running MCP server.** If
+`alma_bridge_info` answers *Unknown tool*, that process predates this version and is still
+running the old bridge — model dispatch there is unverified or ignored. Either way, after
+updating the bridge:
+
+1. Replace the file the registration actually launches (`~/.local/share/alma-orca-bridge/`
+   for the user-level Claude/Codex registrations on this host, or this checkout's
+   `bridge/server.mjs`).
+2. **Start a new client session.** A running session cannot load the new code.
+3. Call `alma_bridge_info` and compare `started_at` with the file's modification time. A
+   start time earlier than the update means the session is still stale.
+
 ## Configuration
 
 - `ALMA_BIN` — the `alma` executable (default `~/.local/bin/alma`, derived from the home
   directory at start-up). Applies to the bridge process; when Orca launches it, set it while
   building the local plugin copy so it is recorded in the manifest entry.
-- `ALMA_API_URL` — read by the CLI, not the bridge (default `http://localhost:23001`).
+- `ALMA_API_URL` — Alma's HTTP base (default `http://localhost:23001`). Read by the CLI for
+  every command, and by the bridge for the `GET /api/threads/:id` model read-back, so keep
+  the two pointing at the same Alma. Read-back has a 10 s timeout.
 - Timeouts: typed wait tools size their own; `alma_run` accepts `timeout_ms` (default 120 s).
 
 ## Notes

@@ -11,7 +11,7 @@ orca-alma/
 │   ├── orca-plugin.json
 │   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs),
 │                      streamed-reply overlay (src/stream.mjs), shared types
-├── bridge/            optional MCP server: 75 tools that drive the alma CLI (needs Node + alma)
+├── bridge/            optional MCP server: 76 tools that drive the alma CLI (needs Node + alma)
 ├── scripts/
 │   ├── build-local.mjs      generates .local/alma-console/, the install bundle (plugin + this checkout's bridge)
 │   └── tsconfig.check.json  developer type-check config
@@ -1129,14 +1129,21 @@ prompt on the CLI's stdin so text that looks like an option stays text. Without 
 runs the old single `alma thread spawn` call. With one, the bridge creates the thread,
 resolves the caller's workspace from `$ALMA_THREAD_ID` when `project` is omitted (the same
 inheritance spawn has), then sends its first turn with exactly that model — never Alma's
-default — and returns the thread id followed by the model Alma resolved. An explicitly
-empty or non-string model is rejected, not downgraded. The thread is created before the
-send, so a send failure carries the id already created: delivery is unknown, so inspect
-that thread's messages first and retry the same thread (same id, same model) only if the
-prompt is absent, instead of spawning a duplicate. A failed create may also have reached
-Alma, so inspect recent threads before retrying. The bridge never retries or changes the
-model by itself. Alma records the model on the thread when the turn starts, so the
-thread read-back is the model that actually ran.
+default — and returns the thread id followed by the model Alma resolved. A send that exits
+0 does not prove the model was applied (an older Alma accepts `--model` and ignores it), so
+the bridge then reads the thread back with `GET /api/threads/:id` and compares the recorded
+model. Alma may complete a bare model id with its provider prefix (requesting
+`mint/auto/hy4flash-free` can read back as `magpie:mint/auto/hy4flash-free`), so the
+comparison removes at most one leading `<provider>:` token from each side before requiring
+equality: a prefix-only difference passes, two qualified forms must agree, and a genuinely
+different model id is still an error. A match returns the normal result; a different model
+is an error that names both, keeps the thread id and does not retry; a read-back failure is
+reported as **verification unknown** — neither success nor mismatch. An explicitly empty or
+non-string model is rejected, not downgraded. The thread is created before the send, so a send failure carries
+the id already created: delivery is unknown, so inspect that thread's messages first and
+retry the same thread (same id, same model) only if the prompt is absent, instead of
+spawning a duplicate. A failed create may also have reached Alma, so inspect recent threads
+before retrying. The bridge never retries or changes the model by itself.
 
 On 2026-12-03 the bridge was also exercised from a newly opened agent that Orca itself
 launched. Through the server registered locally on that machine it called
@@ -1148,17 +1155,28 @@ contribution: the contribution path is still verified only up to the generated m
 Orca's *From plugins* listing.
 
 Per-message metadata carries no `model` field, and the development host's default is the
-same model, so neither the spawn receipt nor the thread read-back can prove the model was
-forced rather than defaulted; they show the model Alma resolved, not why. No switch to a
-different model was exercised.
+same model, so the spawn receipt alone cannot prove the model was forced rather than
+defaulted. The thread read-back is what the bridge compares against the request. On
+2026-12-03 the read-back path was exercised with a **non-default** model in a dedicated
+project: both a bare `mint/auto/hy4flash-free` request (Alma read it back as
+`magpie:mint/auto/hy4flash-free`) and a fully qualified `magpie:mint/auto/hy4flash-free`
+request passed without a verification warning, an independent `GET /api/threads/:id`
+recorded the qualified model, and `alma_thread_wait` returned each prompt's marker.
+
+`alma_bridge_info` is a read-only tool that reports the running process's bridge version,
+`started_at`, `uptime_seconds` and `supports_model_dispatch`/`supports_model_readback`.
+Use it to recognise a stale session: **a running MCP server keeps the code it started
+with**, so after updating the bridge the client must start a new session. An old process
+either answers *Unknown tool: alma_bridge_info* or reports a `started_at` earlier than the
+updated `server.mjs`'s modification time; restarting the session is the only fix.
 
 | | Plugin (native API) | Bridge (bot delegation) |
 |---|---|---|
 | Who initiates | You, in the UI | An agent, as a tool call |
-| Surface | Projects, threads, messages, models, stop, per-message versions/regenerate/branch | 75 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
+| Surface | Projects, threads, messages, models, stop, per-message versions/regenerate/branch | 76 tools: threads, agents, swarms, herdr coding chats, plans, projects, memory, skills, refs, boards — and a raw `alma` passthrough |
 | Needs `alma` CLI | No | Yes |
 | Needs Node on PATH | No (Orca's worker Node) | Yes (Orca starts `node bridge/server.mjs`) |
-| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `mint/auto/deepseek-v4.1-flash`) | Starts, lists 75 tools; `alma_health` and `alma_models` succeed; two live stdio `alma_thread_spawn` calls with `magpie:mint/auto/deepseek-v4.1-flash` — one with an explicit project, one inheriting `$ALMA_THREAD_ID` and carrying literal `--file`/`--model` tokens in its prompt — returned threads whose workspace and model matched and whose final reply was the requested marker; a newly opened Orca-launched agent then used the locally registered server to spawn into a named workspace with Mint DeepSeek V4.1 Flash fixed in its first request, and `alma_thread_wait`/`alma_thread_messages` on that same thread returned the marker |
+| Verified here | `validate` + `check`; a first send and a follow-up in one thread through the browser harness (real UI files, real worker, real Alma, `mint/auto/deepseek-v4.1-flash`) | Starts, lists 76 tools; `alma_health` and `alma_models` succeed; two live stdio `alma_thread_spawn` calls with `magpie:mint/auto/deepseek-v4.1-flash` — one with an explicit project, one inheriting `$ALMA_THREAD_ID` and carrying literal `--file`/`--model` tokens in its prompt — returned threads whose workspace and model matched and whose final reply was the requested marker; a newly opened Orca-launched agent then used the locally registered server to spawn into a named workspace with Mint DeepSeek V4.1 Flash fixed in its first request, and `alma_thread_wait`/`alma_thread_messages` on that same thread returned the marker |
 
 ## Optional MCP bridge for agents Orca launches
 
@@ -1253,8 +1271,8 @@ code you trust.
 | `orca plugin check plugin --json` | Validation plus a static check of the custom editor (`src/chat.html`, `src/chat.mjs`, `src/vendor/marked.esm.js`): syntax, missing files, refused imports. | The `ui: "html"` panel is not rendered; the worker is not mounted; no network. |
 | `orca plugin test plugin --json` | `src/*.test.ts` through `node:test` with the `orca/testing` kit (mock host, stubbed `fetch`). | The real Orca app, the real Alma. |
 | `npm install --prefix .local/dev --no-save typescript@5.9.3 @types/node@24` then `.local/dev/node_modules/.bin/tsc -p scripts/tsconfig.check.json` | Type-check of `plugin/src` with the Orca typings (`orca plugin types plugin` first) plus Node's — dev-only, in the ignored `.local/`; nothing is added to `plugin/`. Both paths are relative to the checkout root, so the command is the same on any machine. | Runtime. |
-| Bridge: start it and send `initialize` + `tools/list` over stdio | 75 tools, every `inputSchema` an object. | Tool calls against a real Alma. |
-| `(cd bridge && npm test)` | The spawn tool over the real stdio server with a fake `alma`: both paths' argv and stdin, workspace inheritance, invalid models, create and send failures, unknown delivery without retry, and recovery from a large-stdin EPIPE. | Real Alma and any model call. |
+| Bridge: start it and send `initialize` + `tools/list` over stdio | 76 tools, every `inputSchema` an object. | Tool calls against a real Alma. |
+| `(cd bridge && npm test)` | The spawn tool over the real stdio server with a fake `alma`: both paths' argv and stdin, workspace inheritance, invalid models, create and send failures, unknown delivery without retry, model read-back match/mismatch/unknown with provider-prefix normalization, `alma_bridge_info`, and recovery from a large-stdin EPIPE. | Real Alma and any model call. |
 
 To run the browser checks against a local Alma, install Playwright into the ignored
 `.local/` directory and point the harness at it:

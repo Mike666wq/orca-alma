@@ -10,6 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,8 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const serverPath = join(here, "server.mjs");
 const MODEL = "magpie:mint/auto/deepseek-v4.1-flash";
+const SHORT_MODEL = "mint/auto/hy4flash-free";
+const FULL_MODEL = "magpie:mint/auto/hy4flash-free";
 
 const fakeAlma = `#!/usr/bin/env node
 const { appendFileSync, readFileSync } = require("node:fs");
@@ -76,11 +79,19 @@ function makeHarness(t, env = {}) {
 
   // The bridge normally inherits the caller's ALMA_THREAD_ID. Remove it unless a
   // test asks for it, so inheritance is explicit rather than machine-dependent.
+  // ALMA_API_URL points nowhere by default: a model read-back must fail locally
+  // instead of reaching the real Alma on the development host.
   const baseEnv = { ...process.env };
   delete baseEnv.ALMA_THREAD_ID;
 
   const child = spawn(process.execPath, [serverPath], {
-    env: { ...baseEnv, ALMA_BIN: bin, FAKE_ALMA_LOG: log, ...env },
+    env: {
+      ...baseEnv,
+      ALMA_BIN: bin,
+      FAKE_ALMA_LOG: log,
+      ALMA_API_URL: "http://127.0.0.1:9",
+      ...env,
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -163,6 +174,27 @@ function makeHarness(t, env = {}) {
       return this.calls().map((c) => c.argv);
     },
   };
+}
+
+/**
+ * A local stand-in for Alma's GET /api/threads/:id. It records every request
+ * path so a test can prove the bridge read the thread it just created.
+ */
+function readbackServer(t, response) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    const r = typeof response === "function" ? response(req) : response;
+    res.statusCode = r.status ?? 200;
+    res.setHeader("content-type", "application/json");
+    res.end(typeof r.body === "string" ? r.body : JSON.stringify(r.body));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      t.after(() => new Promise((done) => server.close(done)));
+      resolve({ url: `http://127.0.0.1:${server.address().port}`, requests });
+    });
+  });
 }
 
 test("alma_thread_spawn exposes an optional model", async (t) => {
@@ -424,4 +456,192 @@ test("without a model the old path does not add a workspace lookup", async (t) =
 
   assert.equal(msg.result.isError, undefined);
   assert.deepEqual(h.argvs(), [["thread", "spawn", "--file", "-", "t"]]);
+});
+
+/* ---------------- model read-back verification ---------------- */
+
+test("spawn with model reads the thread back and accepts a matching model", async (t) => {
+  const rb = await readbackServer(t, { body: { id: "FAKE-THREAD-1", model: MODEL } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  assert.match(h.text(msg), /^FAKE-THREAD-1\n/);
+  assert.ok(!/verification/i.test(h.text(msg)), "a verified dispatch adds no unknown note");
+  assert.deepEqual(rb.requests, ["/api/threads/FAKE-THREAD-1"]);
+  assert.equal(h.calls().length, 2, "create and send only");
+});
+
+test("a bare model id matches the read-back that Alma qualifies with its provider", async (t) => {
+  const rb = await readbackServer(t, { body: { id: "FAKE-THREAD-1", model: FULL_MODEL } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: SHORT_MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  assert.match(h.text(msg), /^FAKE-THREAD-1\n/);
+  assert.ok(!/verification/i.test(h.text(msg)), "a prefix-only difference is not reported");
+  assert.equal(h.calls().length, 2);
+});
+
+test("a provider-qualified request matches a provider-qualified read-back", async (t) => {
+  const rb = await readbackServer(t, { body: { id: "FAKE-THREAD-1", model: FULL_MODEL } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: FULL_MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  assert.match(h.text(msg), /^FAKE-THREAD-1\n/);
+  assert.ok(!/verification/i.test(h.text(msg)));
+});
+
+test("a model without a provider prefix matches an identical unprefixed read-back", async (t) => {
+  const rb = await readbackServer(t, { body: { id: "FAKE-THREAD-1", model: SHORT_MODEL } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: SHORT_MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  assert.ok(!/verification/i.test(h.text(msg)));
+});
+
+test("provider-prefix normalization does not hide a genuinely different model", async (t) => {
+  const rb = await readbackServer(t, {
+    body: { id: "FAKE-THREAD-1", model: "magpie:mint/auto/hy4std" },
+  });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: SHORT_MODEL },
+  });
+
+  assert.equal(msg.result.isError, true);
+  const text = h.text(msg);
+  assert.ok(text.includes(`Requested: ${SHORT_MODEL}`));
+  assert.ok(text.includes("Recorded:  magpie:mint/auto/hy4std"));
+  assert.match(text, /did not retry/);
+  assert.equal(h.calls().length, 2, "no retry");
+});
+
+test("a recorded model that differs from the request is an explicit error with the thread id and no retry", async (t) => {
+  const rb = await readbackServer(t, {
+    body: { id: "FAKE-THREAD-1", model: "magpie:other/model" },
+  });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: MODEL },
+  });
+
+  assert.equal(msg.result.isError, true);
+  const text = h.text(msg);
+  assert.match(text, /Thread FAKE-THREAD-1 was created/);
+  assert.match(text, /does not match the request/);
+  assert.ok(text.includes(`Requested: ${MODEL}`), "names the requested model");
+  assert.ok(text.includes("Recorded:  magpie:other/model"), "names the recorded model");
+  assert.match(text, /did not retry/);
+  assert.match(text, /alma_thread_send/);
+  assert.deepEqual(rb.requests, ["/api/threads/FAKE-THREAD-1"]);
+  assert.equal(h.calls().length, 2, "no second send and no duplicate create");
+});
+
+test("an HTTP failure while reading the thread back is unknown, not success or failure", async (t) => {
+  const rb = await readbackServer(t, { status: 503, body: { error: "unavailable" } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined, "the send itself succeeded");
+  const text = h.text(msg);
+  assert.match(text, /^FAKE-THREAD-1\n/);
+  assert.match(text, /Model dispatch verification: unknown/);
+  assert.match(text, /HTTP 503/);
+  assert.ok(!/does not match the request/.test(text), "does not claim a mismatch");
+  assert.equal(h.calls().length, 2, "nothing retried");
+});
+
+test("an unreachable read-back transport is unknown too", async (t) => {
+  // The harness default ALMA_API_URL (127.0.0.1:9) has no listener.
+  const h = makeHarness(t);
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  const text = h.text(msg);
+  assert.match(text, /^FAKE-THREAD-1\n/);
+  assert.match(text, /Model dispatch verification: unknown/);
+  assert.match(text, /could not GET/);
+  assert.equal(h.calls().length, 2);
+});
+
+test("a thread record without a model field is unknown, not a model mismatch", async (t) => {
+  const rb = await readbackServer(t, { body: { id: "FAKE-THREAD-1" } });
+  const h = makeHarness(t, { ALMA_API_URL: rb.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: MODEL },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  const text = h.text(msg);
+  assert.match(text, /Model dispatch verification: unknown/);
+  assert.match(text, /has no model field/);
+  assert.ok(!/does not match the request/.test(text));
+});
+
+/* ---------------- alma_bridge_info ---------------- */
+
+test("alma_bridge_info is read-only and reports version, start time and model dispatch support", async (t) => {
+  const h = makeHarness(t);
+  await h.start();
+
+  const list = await h.request("tools/list", {});
+  const def = list.result.tools.find((tool) => tool.name === "alma_bridge_info");
+  assert.ok(def, "alma_bridge_info is listed");
+  assert.equal(def.inputSchema.type, "object");
+  assert.deepEqual(def.inputSchema.properties ?? {}, {});
+
+  const msg = await h.request("tools/call", { name: "alma_bridge_info", arguments: {} });
+  assert.equal(msg.result.isError, undefined);
+
+  const info = JSON.parse(h.text(msg));
+  assert.equal(info.name, "alma-orca-bridge");
+  assert.match(info.version, /^\d+\.\d+\.\d+$/);
+  assert.equal(info.supports_model_dispatch, true);
+  assert.equal(info.supports_model_readback, true);
+  assert.ok(!Number.isNaN(Date.parse(info.started_at)), "started_at is a timestamp");
+  assert.ok(Date.parse(info.started_at) <= Date.now() + 1000);
+  assert.ok(info.uptime_seconds >= 0);
+  assert.deepEqual(h.calls(), [], "the tool makes no Alma call");
 });
