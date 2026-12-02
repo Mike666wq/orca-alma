@@ -21,6 +21,17 @@ export type AlmaThread = {
   parentId: string | null
 }
 
+// A conversation in Alma's recycle bin. Deleting a thread moves it here for 30 days; it can be
+// restored to the directory or purged for good. Times are Alma's ISO stamps as milliseconds, or
+// null when the row carries none.
+export type AlmaTrashedThread = {
+  id: string
+  title: string
+  messageCount: number
+  deletedAt: number | null
+  expiresAt: number | null
+}
+
 export type AlmaPart = {
   kind: 'text' | 'tool' | 'attachment'
   text: string
@@ -675,6 +686,19 @@ export type AlmaRequests = {
   'alma.thread.favoritePin': { input: { threadId: string; pinned: boolean; order: number | null }; output: AlmaThread }
   'alma.thread.sidebarPin': { input: { threadId: string; slot: number | null }; output: AlmaThread }
   'alma.thread.open': { input: { threadId: string }; output: { opened: boolean } }
+  // Deleting a conversation is Alma's own soft delete: the thread leaves the directory and waits in
+  // its recycle bin. Nothing is erased until the person purges it from `alma.trash.purge`.
+  'alma.thread.delete': { input: { threadId: string }; output: { threadId: string } }
+  // Alma's recycle bin: the conversations deleted in the last 30 days, newest first.
+  'alma.trash.list': { input: Record<string, never>; output: { threads: AlmaTrashedThread[] } }
+  // Put a recycled conversation back into the directory. Alma answers with the restored thread, so
+  // the panel can tell whether its project still lets the thread be listed.
+  'alma.trash.restore': {
+    input: { threadId: string }
+    output: { threadId: string; thread: AlmaThread }
+  }
+  // Permanently erase one recycled conversation. This cannot be undone.
+  'alma.trash.purge': { input: { threadId: string }; output: { threadId: string } }
   // Branch a thread at a message: Alma copies the conversation up to and including it into a new
   // thread, and that thread is the reply.
   'alma.message.branch': { input: { threadId: string; messageId: string }; output: AlmaThread }

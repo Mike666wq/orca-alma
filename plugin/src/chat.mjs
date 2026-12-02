@@ -13,6 +13,7 @@ const skillsDialog = $('skills-dialog')
 const usageDialog = $('usage-dialog')
 const promptsDialog = $('prompts-dialog')
 const memoriesDialog = $('memories-dialog')
+const trashDialog = $('trash-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
@@ -61,6 +62,10 @@ const state = {
   // `embedding` is `undefined` until the status arrives, then the model name or null when Alma has
   // none configured; it is read alongside the list and never blocks it.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '', embedding: undefined, embeddingLoading: false, embeddingError: '' },
+  // Alma's recycle bin: the conversations deleted in the last 30 days. Read on every open, never
+  // cached. `purgeId` is the row whose permanent delete is armed by a first click, and `busyId` the
+  // row a restore or purge is writing, so a second click cannot send a duplicate request.
+  trashDialog: { items: [], loading: false, error: '', notice: '', purgeId: '', busyId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
   herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
@@ -1468,6 +1473,168 @@ function closeMemoriesDialog() {
   closeMemoryForm()
   memoriesDialog.close()
   $('thread-actions').focus()
+}
+
+// Alma's recycle bin. Deleting a thread only moves it here for 30 days; restoring puts it back in
+// its project and purging erases it for good. The dialog reads on every open and never touches the
+// composer's draft: opening or closing it only draws or drops its own rows.
+const trashStamp = time => typeof time === 'number' && Number.isFinite(time) ? new Date(time).toLocaleString() : '未知'
+let trashPurgeTimer
+
+function trashRow(item) {
+  const dialogState = state.trashDialog
+  const row = make('article', '', 'trash-item')
+  row.setAttribute('role', 'listitem')
+  row.dataset.threadId = item.id
+  const head = make('div', '', 'trash-item-head')
+  head.append(make('b', item.title, 'trash-title'), make('span', `${item.messageCount} 条消息`, 'trash-count'))
+  const dates = make('div', '', 'trash-dates')
+  dates.append(make('span', `删除：${trashStamp(item.deletedAt)}`), make('span', `到期：${trashStamp(item.expiresAt)}`))
+  const busy = dialogState.busyId === item.id
+  const armed = dialogState.purgeId === item.id
+  const restore = button(busy ? '恢复中…' : '恢复', 'trash-restore', () => void restoreTrashThread(item))
+  restore.disabled = busy
+  const purge = button(armed ? '确认永久删除' : '永久删除', armed ? 'trash-purge danger' : 'trash-purge', () => void purgeTrashThread(item))
+  purge.disabled = busy
+  purge.setAttribute('aria-label', armed ? `再点一次永久删除 ${item.title}` : `永久删除 ${item.title}`)
+  const actions = make('div', '', 'trash-actions')
+  actions.append(restore, purge)
+  const note = make('p', '永久删除后无法恢复。', 'trash-purge-note')
+  note.hidden = !armed
+  row.append(head, dates, actions, note)
+  return row
+}
+
+function renderTrash() {
+  const dialogState = state.trashDialog
+  const count = dialogState.items.length
+  $('trash-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !count ? '读取失败' : count ? `共 ${count} 条` : '回收站是空的'
+  const error = $('trash-error')
+  error.hidden = !dialogState.error
+  error.textContent = dialogState.error
+  const notice = $('trash-notice')
+  notice.hidden = !dialogState.notice
+  notice.textContent = dialogState.notice
+  const list = $('trash-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取回收站…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    if (dialogState.error) {
+      const retry = button('重试', 'trash-retry', () => void loadTrash())
+      const empty = make('div', '回收站读取失败。', 'nav-empty')
+      empty.append(retry)
+      list.replaceChildren(empty)
+    } else list.replaceChildren(make('div', '回收站是空的', 'nav-empty'))
+    return
+  }
+  list.replaceChildren(...dialogState.items.map(trashRow))
+}
+
+async function loadTrash() {
+  const dialogState = state.trashDialog
+  dialogState.loading = true
+  dialogState.error = ''
+  dialogState.notice = ''
+  dialogState.purgeId = ''
+  dialogState.busyId = ''
+  clearTimeout(trashPurgeTimer)
+  renderTrash()
+  try {
+    const result = await call('alma.trash.list')
+    if (!Array.isArray(result?.threads)) throw new Error('Alma 返回的回收站列表无法读取')
+    dialogState.items = result.threads
+  } catch (error) {
+    dialogState.items = []
+    dialogState.error = `读取回收站失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  renderTrash()
+}
+
+function openTrashDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.trashDialog
+  dialogState.items = []
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.notice = ''
+  dialogState.purgeId = ''
+  dialogState.busyId = ''
+  clearTimeout(trashPurgeTimer)
+  renderTrash()
+  if (!trashDialog.open) trashDialog.showModal()
+  $('close-trash').focus()
+  void loadTrash()
+}
+
+function closeTrashDialog() {
+  clearTimeout(trashPurgeTimer)
+  state.trashDialog.purgeId = ''
+  trashDialog.close()
+  $('open-trash').focus()
+}
+
+async function restoreTrashThread(item) {
+  const dialogState = state.trashDialog
+  if (dialogState.busyId) return
+  dialogState.busyId = item.id
+  dialogState.error = ''
+  dialogState.notice = ''
+  dialogState.purgeId = ''
+  clearTimeout(trashPurgeTimer)
+  renderTrash()
+  try {
+    await call('alma.trash.restore', { threadId: item.id })
+    dialogState.items = dialogState.items.filter(row => row.id !== item.id)
+    dialogState.notice = `已恢复「${item.title}」`
+    // The restored thread returns to its project; a project Alma has archived keeps it out of the
+    // directory, so say that instead of letting the row vanish without a trace.
+    await refreshCatalog()
+    if (!state.catalog.threads.some(thread => thread.id === item.id)) {
+      dialogState.notice = `已恢复「${item.title}」，但它所在的项目已归档，目录中仍不可见`
+    }
+  } catch (error) {
+    dialogState.error = `恢复失败：${errorText(error)}`
+  }
+  dialogState.busyId = ''
+  renderTrash()
+}
+
+async function purgeTrashThread(item) {
+  const dialogState = state.trashDialog
+  if (dialogState.busyId) return
+  if (dialogState.purgeId !== item.id) {
+    dialogState.purgeId = item.id
+    dialogState.error = ''
+    dialogState.notice = ''
+    clearTimeout(trashPurgeTimer)
+    trashPurgeTimer = setTimeout(() => {
+      if (dialogState.purgeId === item.id) {
+        dialogState.purgeId = ''
+        renderTrash()
+      }
+    }, 4000)
+    renderTrash()
+    return
+  }
+  clearTimeout(trashPurgeTimer)
+  dialogState.purgeId = ''
+  dialogState.busyId = item.id
+  dialogState.error = ''
+  renderTrash()
+  try {
+    await call('alma.trash.purge', { threadId: item.id })
+    dialogState.items = dialogState.items.filter(row => row.id !== item.id)
+    dialogState.notice = `已永久删除「${item.title}」`
+  } catch (error) {
+    dialogState.error = `永久删除失败：${errorText(error)}`
+  }
+  dialogState.busyId = ''
+  renderTrash()
 }
 
 // The usage dialog: Alma's own totals, as its usage screen shows them. The panel only reads, so every
@@ -4181,6 +4348,48 @@ function togglePicker(open) {
 function toggleThreadMenu(open) {
   $('thread-menu').hidden = !open
   $('thread-actions').setAttribute('aria-expanded', String(open))
+  if (!open) disarmThreadDelete()
+}
+
+// Deleting a conversation is a two-click action in this frame (a sandboxed panel has no confirm
+// dialog). The first click only arms the menu item and explains where the thread goes; leaving the
+// menu or waiting four seconds puts it back.
+let threadDeleteArmed = false
+let threadDeleteTimer
+function disarmThreadDelete() {
+  threadDeleteArmed = false
+  clearTimeout(threadDeleteTimer)
+  const item = $('delete-thread')
+  item.textContent = '删除会话'
+  item.classList.remove('danger')
+  $('thread-delete-note').hidden = true
+}
+
+function armThreadDelete() {
+  threadDeleteArmed = true
+  const item = $('delete-thread')
+  item.textContent = '确认删除'
+  item.classList.add('danger')
+  $('thread-delete-note').hidden = false
+  clearTimeout(threadDeleteTimer)
+  threadDeleteTimer = setTimeout(disarmThreadDelete, 4000)
+}
+
+async function requestDeleteThread() {
+  const thread = selectedThread()
+  if (!thread) return
+  if (!threadDeleteArmed) {
+    armThreadDelete()
+    return
+  }
+  disarmThreadDelete()
+  toggleThreadMenu(false)
+  try {
+    await call('alma.thread.delete', { threadId: thread.id })
+    // `forgetThread` carries the unsent draft to the project's new-chat key, clears the view and
+    // applies the same directory cleanup a thread Alma no longer lists already gets.
+    forgetThread(thread.id, '已移到回收站，可在回收站恢复。', false)
+  } catch (error) { showFeedback(errorText(error), true) }
 }
 
 // Alma's own thread flags. Favorites and their pins are written through PUT /api/threads/:id; the
@@ -5042,12 +5251,12 @@ const deletedThread = /会话不存在或已被删除/
 // Deleted elsewhere: back to a new chat in the same project, with anything unsent carried over.
 // A catalog refresh can drop a thread for either an archive or a delete, so its caller can pass a
 // wording that does not claim the thread was deleted.
-function forgetThread(id, message = '这段会话已被删除，已回到新对话；未发送的文字已保留。') {
+function forgetThread(id, message = '这段会话已被删除，已回到新对话；未发送的文字已保留。', error = true) {
   const leftover = state.drafts[`thread:${id}`]
   const fresh = `new:${state.project}`
   if (leftover?.text && !state.drafts[fresh]?.text) setDraft(fresh, { text: leftover.text, model: leftover.model })
   switchContext(state.project)
-  showFeedback(message, true)
+  showFeedback(message, error)
 }
 
 function newChat() {
@@ -5416,6 +5625,15 @@ skillsDialog.addEventListener('cancel', event => {
   state.skillsDialog.detail = null
 })
 $('open-memories').onclick = openMemoriesDialog
+$('delete-thread').onclick = () => void requestDeleteThread()
+$('open-trash').onclick = openTrashDialog
+$('close-trash').onclick = closeTrashDialog
+$('trash-refresh').onclick = () => void loadTrash()
+trashDialog.addEventListener('cancel', () => {
+  clearTimeout(trashPurgeTimer)
+  state.trashDialog.purgeId = ''
+})
+trashDialog.addEventListener('close', () => $('open-trash').focus())
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -5678,7 +5896,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }

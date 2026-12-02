@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.37.1 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.38.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -40,7 +40,7 @@ contain Alma; it only talks to it.
 | Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
-| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
+| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, **删除会话** (two clicks, moves the conversation to Alma's recycle bin), and **项目卡片与设置**. |
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
@@ -51,6 +51,7 @@ contain Alma; it only talks to it.
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, the embedding model status beside the search box, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
+| Recycle bin | Rail footer **回收站** | Alma's deleted conversations: each row's title, message count, deletion time and 30-day expiry, with **恢复** in one click and **永久删除** after a two-click warning, plus loading, empty, failure-and-retry states and a refresh. See [Recycle bin](#回收站-trash). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -897,6 +898,42 @@ and whether they are temporary or permanent.
   whose `model` is neither a string nor `null` — or no readable JSON at all — reads
   `Alma 返回的嵌入模型状态无法读取`. A blank string counts as no model.
 
+### 回收站 (trash)
+
+Alma's `DELETE /api/threads/:id` is a soft delete: the conversation leaves the directory but
+stays in a recycle bin for 30 days. The thread menu and the rail footer expose both halves of
+that.
+
+- **删除会话** in the thread menu takes two clicks within four seconds. The first turns the item
+  into **确认删除** and explains that the conversation moves to the recycle bin and can be
+  restored; the second sends `DELETE /api/threads/:id`. On success the transcript returns to a
+  new chat in the same project, the unsent draft is kept under that project's new-chat key, and
+  the feedback reads `已移到回收站，可在回收站恢复。`. A conversation whose project has since been
+  archived follows the same directory cleanup as any other vanished selection.
+- **回收站** in the rail footer opens the bin. The list is Alma's own page
+  (`GET /api/trash/threads`) in Alma's order; each row shows the title, `N 条消息`, the deletion
+  time and the expiry. Times are parsed from Alma's ISO stamps into milliseconds, or `null` when
+  a row carries none; a row without a valid id is dropped instead of drawn.
+- **恢复** is one click, because it only brings a conversation back: it posts
+  `POST /api/trash/threads/:id/restore`, removes the row, refreshes the directory and reports
+  `已恢复「…」`. If the restored conversation still does not appear because its project is
+  archived, the report says `已恢复「…」，但它所在的项目已归档，目录中仍不可见` instead of
+  changing the directory.
+- **永久删除** takes two clicks within four seconds. The first becomes **确认永久删除** and
+  shows `永久删除后无法恢复。`; the second sends `DELETE /api/trash/threads/:id`, removes the
+  row and reports `已永久删除「…」`. There is no undo on this path.
+- While the list is loading it reads `正在读取回收站…`; a failed read shows
+  `读取回收站失败：…` with a **重试** button; an empty bin reads `回收站是空的`; and the **↻**
+  button re-reads the list. Opening or closing the dialog never changes the composer's draft.
+- The worker rejects a blank or malformed id before any request is sent. A delete whose thread is
+  already gone reads `会话不存在或已被删除，无法移到回收站`; a missing restore or purge row
+  reads `回收站中没有这个会话，可能已被恢复或永久删除`; a restore onto an existing id reads
+  `Alma 中已存在同 ID 的会话，无法恢复`; a recycle-bin list that is not an array reads
+  `Alma 返回的回收站列表无法读取`, and a restore answer without a readable thread reads
+  `Alma 返回的恢复结果无法读取`. A 404 on the list reads
+  `这个 Alma 版本不支持回收站`. Successful delete, restore and purge all trigger the existing
+  directory refresh, so the sidebar and the bin stay in step.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -1136,6 +1173,45 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.38.0 — deleting a conversation and the recycle bin
+
+- The thread menu now ends with **删除会话**. Deleting takes two clicks: the first only arms the
+  item as **确认删除** and says the conversation moves to the recycle bin and can be restored; the
+  second sends Alma's soft delete and returns the panel to a new chat in the same project with
+  the unsent draft still in the composer. The receipt reads
+  `已移到回收站，可在回收站恢复。`.
+- A new **回收站** button in the rail footer lists Alma's deleted conversations with their title,
+  message count, deletion time and expiry. **恢复** works in one click and removes the row;
+  **永久删除** needs a second click and an explicit `永久删除后无法恢复。` warning. The dialog has
+  its own loading, empty and failure-with-**重试** states, a refresh button, and leaves the
+  composer's draft untouched while it opens and closes. Restoring a conversation whose project is
+  archived says the directory still cannot show it.
+- Four worker requests were added: `alma.thread.delete`, `alma.trash.list`,
+  `alma.trash.restore` and `alma.trash.purge`. Each validates the id before calling Alma, maps
+  404s and unreadable answers to the messages in [回收站](#回收站-trash), and schedules the
+  existing directory refresh after a successful delete, restore or purge.
+- Verified 2026-12-02 from this tree with mock hosts, fixtures and the live read-only smoke:
+  - `orca plugin test plugin --json`: **153 tests passed**, none failed or skipped. Four are
+    new: one covers the exact delete route, its input refusal, its 404 wording and the directory
+    refresh; one covers the trash list's mapping, malformed-row filtering and unreadable answers;
+    one covers restore's POST, mapped thread, 404/409 wording and refresh; the last covers purge's
+    exact DELETE and refresh. `tsc --noEmit` (including `@types/node`) reported **zero errors**.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting **0.38.0**; the
+    workbench entry loads its five files.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 32 startup checks passed**, including the new
+    trash check. It proves the first delete click sends nothing, the second sends exactly
+    `alma.thread.delete {threadId}`, the view clears and keeps the draft, the dialog's loading
+    state and three rows draw with the right counts and dates, one **恢复** click sends exactly
+    one restore and reports the archived project, the first **永久删除** click sends nothing and
+    shows the warning, the second purges exactly once, a failed read offers **重试**, the empty
+    state appears, and the draft survives opening and closing the dialog.
+  - The live browser smoke passed **all 28 checks** read-only, and its disposable workspace was
+    archived. It opened the real **回收站** and compared **4** entries title by title and count by
+    count (including their deletion and expiry timestamps) with Alma's own
+    `GET /api/trash/threads`, refreshed the list, then read Alma again: no
+    `alma.thread.delete`, `alma.trash.restore` or `alma.trash.purge` was sent, and all four rows
+    and their timestamps were unchanged.
 
 ### 0.37.1 — the project directory follows Alma's own list
 
@@ -2426,7 +2502,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0` and `v0.37.1`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1` and `v0.38.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

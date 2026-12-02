@@ -18,7 +18,7 @@ import type {
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
-  AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
+  AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -174,6 +174,22 @@ function mapThread(t: any): AlmaThread {
     favoriteOrder: Number.isFinite(t.favoritePinnedOrder) ? t.favoritePinnedOrder : null,
     pinSlot: Number.isInteger(slot) && slot >= 1 && slot <= 3 ? slot : null,
     parentId: typeof t.parentThreadId === 'string' && t.parentThreadId ? t.parentThreadId : null
+  }
+}
+
+function mapTrashedThread(item: any): AlmaTrashedThread | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!threadIdPattern.test(id)) return null
+  const count = Number(item.messageCount)
+  const deletedAt = Date.parse(text(item.deletedAt))
+  const expiresAt = Date.parse(text(item.expiresAt))
+  return {
+    id,
+    title: text(item.title).trim() || '未命名会话',
+    messageCount: Number.isFinite(count) && count >= 0 ? Math.trunc(count) : 0,
+    deletedAt: Number.isFinite(deletedAt) ? deletedAt : null,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : null
   }
 }
 
@@ -3088,6 +3104,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     const thread = mapThread(data?.thread || data)
     scheduleRefresh()
     return thread
+  })
+  orca.panels.handle('alma.thread.delete', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    if (!threadIdPattern.test(id)) throw new Error('会话 ID 无效')
+    // Alma's DELETE is a soft delete: the thread moves to its recycle bin and can be restored there.
+    await api<unknown>(base, threadPath(id), 'DELETE').catch((error: unknown) => {
+      if (!missing(error)) throw error
+      throw new Error('会话不存在或已被删除，无法移到回收站')
+    })
+    threadChanged(id)
+    scheduleRefresh()
+    return { threadId: id }
+  })
+  orca.panels.handle('alma.trash.list', async () => {
+    const base = await baseUrl(orca)
+    const data = await api<unknown>(base, '/api/trash/threads').catch((error: unknown) => {
+      if (!missing(error)) throw error
+      throw new Error('这个 Alma 版本不支持回收站')
+    })
+    const rows = data && typeof data === 'object' ? (data as { threads?: unknown }).threads : null
+    if (!Array.isArray(rows)) throw new Error('Alma 返回的回收站列表无法读取')
+    return { threads: rows.map(mapTrashedThread).filter((thread): thread is AlmaTrashedThread => thread !== null) }
+  })
+  orca.panels.handle('alma.trash.restore', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    if (!threadIdPattern.test(id)) throw new Error('会话 ID 无效')
+    const data = await api<any>(base, `/api/trash/threads/${encodeURIComponent(id)}/restore`, 'POST').catch((error: unknown) => {
+      if (missing(error)) throw new Error('回收站中没有这个会话，可能已被恢复或永久删除')
+      if (conflict(error)) throw new Error('Alma 中已存在同 ID 的会话，无法恢复')
+      throw error
+    })
+    const raw = data?.thread && typeof data.thread === 'object' ? data.thread : null
+    if (!raw || typeof raw.id !== 'string' || !raw.id) throw new Error('Alma 返回的恢复结果无法读取')
+    threadChanged(id)
+    scheduleRefresh()
+    return { threadId: id, thread: mapThread(raw) }
+  })
+  orca.panels.handle('alma.trash.purge', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    if (!threadIdPattern.test(id)) throw new Error('会话 ID 无效')
+    // A 204 confirms the row is gone; there is nothing left to read back.
+    await api<unknown>(base, `/api/trash/threads/${encodeURIComponent(id)}`, 'DELETE').catch((error: unknown) => {
+      if (!missing(error)) throw error
+      throw new Error('回收站中没有这个会话，可能已被恢复或永久删除')
+    })
+    scheduleRefresh()
+    return { threadId: id }
   })
   orca.panels.handle('alma.thread.open', async ({ threadId }) => {
     await openInAlma(required(threadId, '会话 '))

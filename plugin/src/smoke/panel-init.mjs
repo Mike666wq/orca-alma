@@ -671,6 +671,53 @@ const shim = (mode, config = {}) => `(() => {
         }
         if (name === 'alma.thread.open') return { opened: true }
         ` : ''}
+        ${mode === 'trash' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.trash ||= {
+          catalogThreads: [{ id: 't-trash', title: 'Trash chat', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          items: [
+            { id: 't-archived', title: 'Archived project chat', messageCount: 0, deletedAt: Date.parse('2026-12-01T10:00:00Z'), expiresAt: Date.parse('2026-12-31T10:00:00Z') },
+            { id: 't-purge', title: 'Purge me', messageCount: 5, deletedAt: Date.parse('2026-12-02T09:00:00Z'), expiresAt: Date.parse('2027-01-01T09:00:00Z') },
+            { id: 't-last', title: 'Last trashed', messageCount: 2, deletedAt: Date.parse('2026-12-02T08:00:00Z'), expiresAt: Date.parse('2027-01-01T08:00:00Z') }
+          ],
+          listDelay: 0, listFails: false, restoreFails: false, purgeFails: false,
+          listReads: 0, deletes: [], restores: [], purges: []
+        }
+        const trash = window.__smoke.trash
+        if (name === 'alma.catalog') return { threads: trash.catalogThreads, workspaces: trash.catalogWorkspaces }
+        if (name === 'alma.history') {
+          const id = input?.threadId
+          const thread = trash.catalogThreads.find(item => item.id === id) || { id: id, title: 'Trash chat', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }
+          return { thread: thread, before: null, messages: [{ id: id + '--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'hello' }] }] }
+        }
+        if (name === 'alma.thread.delete') {
+          trash.deletes.push(input)
+          trash.catalogThreads = trash.catalogThreads.filter(item => item.id !== input?.threadId)
+          return { threadId: input?.threadId }
+        }
+        if (name === 'alma.trash.list') {
+          trash.listReads += 1
+          if (trash.listDelay) await new Promise(resolve => setTimeout(resolve, trash.listDelay))
+          if (trash.listFails) throw new Error('烟雾测试：回收站读取失败')
+          return { threads: trash.items.slice() }
+        }
+        if (name === 'alma.trash.restore') {
+          trash.restores.push(input)
+          if (trash.restoreFails) throw new Error('烟雾测试：恢复失败')
+          const row = trash.items.find(item => item.id === input?.threadId)
+          trash.items = trash.items.filter(item => item.id !== input?.threadId)
+          // The restored thread's project is archived, so the catalog never lists it; the panel must say so.
+          return { threadId: input?.threadId, thread: { id: input?.threadId, title: row?.title || '未命名会话', workspaceId: 'w-archived', busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null } }
+        }
+        if (name === 'alma.trash.purge') {
+          trash.purges.push(input)
+          if (trash.purgeFails) throw new Error('烟雾测试：永久删除失败')
+          trash.items = trash.items.filter(item => item.id !== input?.threadId)
+          return { threadId: input?.threadId }
+        }
+        ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -753,7 +800,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -3219,6 +3266,119 @@ async function checkHerdr() {
   }
 }
 
+async function checkTrash() {
+  const label = 'trash'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const thread = (id, title, workspaceId) => ({
+    id, title, workspaceId, busy: false, updatedAt: 5, model: null,
+    favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+  })
+  try {
+    await page.goto(`${origin}/chat.html?mode=trash`, { waitUntil: 'load' })
+    const workspace = { id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }
+    await page.evaluate(([threads, workspaces]) => window.__smoke.pushCatalog(threads, workspaces), [[thread('t-trash', 'Trash chat', 'w1')], [workspace]])
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.locator('.nav-item', { hasText: 'Trash chat' }).click()
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'Trash chat', null, { timeout: 5000 })
+    await page.fill('#draft', 'unsent trash draft')
+    // Deleting takes two clicks: the first only arms the menu item and explains the recycle bin.
+    await page.click('#thread-actions')
+    await page.click('#delete-thread')
+    if ((await page.textContent('#delete-thread')) !== '确认删除') return fail('the first delete click did not arm the item')
+    if (!(await page.locator('#thread-delete-note').isVisible())) return fail('the recycle-bin note did not appear')
+    const deleteNote = (await page.textContent('#thread-delete-note')) || ''
+    if (!deleteNote.includes('回收站') || !deleteNote.includes('恢复')) return fail(`the delete note reads ${JSON.stringify(deleteNote)}`)
+    if ((await page.evaluate(() => window.__smoke.trash.deletes.length)) !== 0) return fail('one click already deleted the thread')
+    await page.click('#delete-thread')
+    const deleted = await page.waitForFunction(() => (window.__smoke.trash?.deletes || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!deleted) return fail('the second click did not delete the thread')
+    const deleteCall = await page.evaluate(() => window.__smoke.trash.deletes[0])
+    if (deleteCall?.threadId !== 't-trash') return fail(`delete sent ${JSON.stringify(deleteCall)}`)
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === '新对话', null, { timeout: 5000 })
+    if ((await page.inputValue('#draft')) !== 'unsent trash draft') return fail('the unsent draft was not kept')
+    if (!((await page.textContent('#feedback')) || '').includes('已移到回收站，可在回收站恢复')) return fail(`the feedback reads ${JSON.stringify(await page.textContent('#feedback'))}`)
+    if (await page.locator('#thread-menu').isVisible()) return fail('the thread menu stayed open after deleting')
+    // The dialog draws its loading state, then the rows with the tools each one offers.
+    await page.evaluate(() => { window.__smoke.trash.listDelay = 250 })
+    await page.click('#show-explorer')
+    await page.click('#open-trash')
+    const loadingSeen = await page.waitForFunction(() => (document.querySelector('#trash-list')?.textContent || '').includes('正在读取回收站'), null, { timeout: 2000 }).then(() => true, () => false)
+    if (!loadingSeen) return fail('the loading state was not drawn')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#trash-list .trash-item').length === 3, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the recycle bin did not load its rows')
+    if ((await page.textContent('#trash-summary')) !== '共 3 条') return fail(`the summary reads ${await page.textContent('#trash-summary')}`)
+    const archivedRow = page.locator('#trash-list .trash-item', { hasText: 'Archived project chat' })
+    const archivedText = await archivedRow.innerText()
+    if (!archivedText.includes('0 条消息') || !archivedText.includes('删除：') || !archivedText.includes('到期：')) return fail(`the row reads ${JSON.stringify(archivedText)}`)
+    // Restoring is one click; the row leaves the list and the catalog refresh reports an archived project.
+    await page.evaluate(() => { window.__smoke.trash.listDelay = 0 })
+    await archivedRow.locator('.trash-restore').click()
+    const restored = await page.waitForFunction(() => (window.__smoke.trash?.restores || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!restored) return fail('one restore click did not reach the worker')
+    const restoreCall = await page.evaluate(() => window.__smoke.trash.restores[0])
+    if (restoreCall?.threadId !== 't-archived') return fail(`restore sent ${JSON.stringify(restoreCall)}`)
+    await page.waitForFunction(() => document.querySelectorAll('#trash-list .trash-item').length === 2, null, { timeout: 5000 })
+    const restoredNotice = (await page.textContent('#trash-notice')) || ''
+    if (!restoredNotice.includes('已恢复') || !restoredNotice.includes('项目已归档') || !restoredNotice.includes('目录中仍不可见')) return fail(`the restore notice reads ${JSON.stringify(restoredNotice)}`)
+    // Purging takes two clicks and says what the second one does.
+    const purgeRow = page.locator('#trash-list .trash-item', { hasText: 'Purge me' })
+    await purgeRow.locator('.trash-purge').click()
+    if ((await purgeRow.locator('.trash-purge').textContent()) !== '确认永久删除') return fail('the first purge click did not arm the button')
+    if (!(await purgeRow.locator('.trash-purge-note').isVisible())) return fail('the permanent-delete warning did not appear')
+    if (!((await purgeRow.locator('.trash-purge-note').textContent()) || '').includes('无法恢复')) return fail('the permanent-delete warning does not say it cannot be undone')
+    if ((await page.evaluate(() => window.__smoke.trash.purges.length)) !== 0) return fail('one click already purged the thread')
+    await purgeRow.locator('.trash-purge').click()
+    const purged = await page.waitForFunction(() => (window.__smoke.trash?.purges || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!purged) return fail('the second purge click did not reach the worker')
+    const purgeCall = await page.evaluate(() => window.__smoke.trash.purges[0])
+    if (purgeCall?.threadId !== 't-purge') return fail(`purge sent ${JSON.stringify(purgeCall)}`)
+    await page.waitForFunction(() => document.querySelectorAll('#trash-list .trash-item').length === 1, null, { timeout: 5000 })
+    if (!((await page.textContent('#trash-notice')) || '').includes('已永久删除')) return fail('the purge receipt is missing')
+    // A failed read explains itself and offers 重试; the retry loads the remaining row.
+    await page.evaluate(() => { window.__smoke.trash.listFails = true })
+    await page.click('#trash-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#trash-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取回收站失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed recycle-bin read was not explained')
+    if (!(await page.locator('.trash-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.trash.listFails = false })
+    await page.click('.trash-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#trash-list .trash-item').length === 1 && document.querySelector('#trash-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the remaining row')
+    // The last row leaves the list through the same two-click purge, and the empty state shows.
+    const lastRow = page.locator('#trash-list .trash-item').first()
+    await lastRow.locator('.trash-purge').click()
+    await lastRow.locator('.trash-purge').click()
+    const emptied = await page.waitForFunction(() => document.querySelectorAll('#trash-list .trash-item').length === 0 && (document.querySelector('#trash-list')?.textContent || '').includes('回收站是空的'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptied) return fail('the empty recycle bin did not explain itself')
+    if ((await page.textContent('#trash-summary')) !== '回收站是空的') return fail(`the empty summary reads ${await page.textContent('#trash-summary')}`)
+    // Opening and closing the dialog never touches the composer's draft.
+    if ((await page.inputValue('#draft')) !== 'unsent trash draft') return fail('the draft changed while the dialog was open')
+    await page.click('#close-trash')
+    await page.waitForFunction(() => !document.querySelector('#trash-dialog')?.open, null, { timeout: 5000 })
+    if ((await page.inputValue('#draft')) !== 'unsent trash draft') return fail('the draft changed when the dialog closed')
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.thread.delete').length !== 1) return fail('the thread was not deleted exactly once')
+    if (requests.filter(name => name === 'alma.trash.restore').length !== 1) return fail('the restore was not sent exactly once')
+    if (requests.filter(name => name === 'alma.trash.purge').length !== 2) return fail('the purges were not sent exactly twice')
+    if (requests.filter(name => name === 'alma.trash.list').length !== 3) return fail('the recycle bin was not read on open, refresh and retry')
+    if (requests.some(name => /^alma\.thread\.(create|update|favorite|favoritePin|sidebarPin)$/.test(name))) return fail('an unexpected thread write was sent')
+    console.log(`ok    ${label}: two-click delete keeps the draft, the dialog lists, restores once, purges twice with its warning, retries a failed read and shows the empty state`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -3247,6 +3407,7 @@ try {
   await checkBoards()
   await checkMemories()
   await checkHerdr()
+  await checkTrash()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

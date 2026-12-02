@@ -553,6 +553,131 @@ test('alma.thread.open validates the id and is macOS only', async () => {
   assert.equal(calls.length, before)
 })
 
+test('alma.thread.delete moves a thread to the recycle bin and refreshes the directory', async () => {
+  let listed = threads
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+    [/^GET \/api\/threads$/, () => ok(listed)],
+    [/^DELETE \/api\/threads\/t1$/, () => {
+      listed = threads.filter(thread => thread.id !== 't1')
+      return { status: 204, body: null, empty: true }
+    }],
+    [/^DELETE \/api\/threads\/t-missing$/, () => ({ status: 404, body: { error: 'Thread not found' } })]
+  ])
+  const { worker, calls } = entry
+  const before = calls.length
+  assert.equal(await worker.request('alma.thread.delete', { threadId: ' ' }).catch((error: Error) => error.message), '会话 不能为空')
+  assert.equal(await worker.request('alma.thread.delete', { threadId: '../t1' }).catch((error: Error) => error.message), '会话 ID 无效')
+  assert.equal(calls.length, before)
+  assert.deepEqual(await worker.request('alma.thread.delete', { threadId: 't1' }), { threadId: 't1' })
+  const call = calls.at(-1)!
+  assert.equal(call.method, 'DELETE')
+  assert.equal(call.path, '/api/threads/t1')
+  assert.equal(call.body, undefined)
+  await sleep(500)
+  assert.ok(posts(entry, 'alma.thread.changed').includes('{"threadId":"t1"}'))
+  const catalogs = posts(entry, 'alma.catalog.changed')
+  assert.ok(catalogs.length >= 2)
+  assert.ok(!JSON.parse(catalogs.at(-1)!).threads.some((thread: { id: string }) => thread.id === 't1'))
+  assert.equal(await worker.request('alma.thread.delete', { threadId: 't-missing' }).catch((error: Error) => error.message), '会话不存在或已被删除，无法移到回收站')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.trash.list maps Alma\'s recycle bin and refuses an unreadable list', async () => {
+  const fixture = [
+    { id: 't9', title: 'Second', messageCount: 4, deletedAt: '2026-05-05T00:00:00.000Z', expiresAt: '2026-06-04T00:00:00.000Z' },
+    { id: 't8', title: '', messageCount: '2', deletedAt: 'not a date', expiresAt: null },
+    { id: '../bad', title: 'Bad id', messageCount: 1, deletedAt: null, expiresAt: null },
+    { title: 'No id', messageCount: 1, deletedAt: null, expiresAt: null }
+  ]
+  let body: unknown = { threads: fixture }
+  let status = 200
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/trash\/threads$/, () => ({ status, body })]
+  ])
+  assert.deepEqual(await worker.request('alma.trash.list'), {
+    threads: [
+      { id: 't9', title: 'Second', messageCount: 4, deletedAt: Date.parse('2026-05-05T00:00:00.000Z'), expiresAt: Date.parse('2026-06-04T00:00:00.000Z') },
+      { id: 't8', title: '未命名会话', messageCount: 2, deletedAt: null, expiresAt: null }
+    ]
+  })
+  const call = calls.at(-1)!
+  assert.equal(call.method, 'GET')
+  assert.equal(call.path, '/api/trash/threads')
+  assert.equal(call.body, undefined)
+  body = { items: [] }
+  assert.equal(await worker.request('alma.trash.list').catch((error: Error) => error.message), 'Alma 返回的回收站列表无法读取')
+  body = []
+  assert.equal(await worker.request('alma.trash.list').catch((error: Error) => error.message), 'Alma 返回的回收站列表无法读取')
+  status = 404
+  body = { error: 'Not found' }
+  assert.equal(await worker.request('alma.trash.list').catch((error: Error) => error.message), '这个 Alma 版本不支持回收站')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.trash.restore posts to the trash route, maps the thread and refreshes the directory', async () => {
+  let listed = [threads[0]]
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, () => ok(workspaces)],
+    [/^GET \/api\/threads$/, () => ok(listed)],
+    [/^POST \/api\/trash\/threads\/t2\/restore$/, () => {
+      listed = threads
+      return ok({ thread: threads[1] })
+    }],
+    [/^POST \/api\/trash\/threads\/t-gone\/restore$/, () => ({ status: 404, body: { error: 'Deleted thread not found' } })],
+    [/^POST \/api\/trash\/threads\/t-taken\/restore$/, () => ({ status: 409, body: { error: 'A thread with this id already exists' } })],
+    [/^POST \/api\/trash\/threads\/t-bad\/restore$/, () => ok({ thread: null })]
+  ])
+  const { worker, calls } = entry
+  const before = calls.length
+  assert.equal(await worker.request('alma.trash.restore', { threadId: '' }).catch((error: Error) => error.message), '会话 不能为空')
+  assert.equal(await worker.request('alma.trash.restore', { threadId: 'bad id' }).catch((error: Error) => error.message), '会话 ID 无效')
+  assert.equal(calls.length, before)
+  assert.deepEqual(await worker.request('alma.trash.restore', { threadId: 't2' }), {
+    threadId: 't2',
+    thread: {
+      id: 't2', title: '未命名会话', workspaceId: null, busy: false,
+      updatedAt: Date.parse('2026-03-03T00:00:00.000Z'), model: null, favorite: false,
+      favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+    }
+  })
+  const call = calls.at(-1)!
+  assert.equal(call.method, 'POST')
+  assert.equal(call.path, '/api/trash/threads/t2/restore')
+  assert.equal(call.body, undefined)
+  await sleep(500)
+  assert.ok(posts(entry, 'alma.thread.changed').includes('{"threadId":"t2"}'))
+  const catalogs = posts(entry, 'alma.catalog.changed')
+  assert.ok(catalogs.length >= 2)
+  assert.ok(JSON.parse(catalogs.at(-1)!).threads.some((thread: { id: string }) => thread.id === 't2'))
+  assert.equal(await worker.request('alma.trash.restore', { threadId: 't-gone' }).catch((error: Error) => error.message), '回收站中没有这个会话，可能已被恢复或永久删除')
+  assert.equal(await worker.request('alma.trash.restore', { threadId: 't-taken' }).catch((error: Error) => error.message), 'Alma 中已存在同 ID 的会话，无法恢复')
+  assert.equal(await worker.request('alma.trash.restore', { threadId: 't-bad' }).catch((error: Error) => error.message), 'Alma 返回的恢复结果无法读取')
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.trash.purge permanently deletes a recycled thread and refreshes the directory', async () => {
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^DELETE \/api\/trash\/threads\/t9$/, () => ({ status: 204, body: null, empty: true })],
+    [/^DELETE \/api\/trash\/threads\/t-gone$/, () => ({ status: 404, body: { error: 'Deleted thread not found' } })]
+  ])
+  const before = calls.length
+  assert.equal(await worker.request('alma.trash.purge', { threadId: ' ' }).catch((error: Error) => error.message), '会话 不能为空')
+  assert.equal(await worker.request('alma.trash.purge', { threadId: '../t9' }).catch((error: Error) => error.message), '会话 ID 无效')
+  assert.equal(calls.length, before)
+  assert.deepEqual(await worker.request('alma.trash.purge', { threadId: 't9' }), { threadId: 't9' })
+  const call = calls.at(-1)!
+  assert.equal(call.method, 'DELETE')
+  assert.equal(call.path, '/api/trash/threads/t9')
+  assert.equal(call.body, undefined)
+  await sleep(500)
+  assert.ok(calls.filter(item => item.method === 'GET' && item.path === '/api/threads?fields=list&showExternal=true').length >= 2)
+  assert.equal(await worker.request('alma.trash.purge', { threadId: 't-gone' }).catch((error: Error) => error.message), '回收站中没有这个会话，可能已被恢复或永久删除')
+  assert.deepEqual(worker.refusals, [])
+})
+
 test('alma.project.create creates the folder and posts {name, path}, defaulting to ~/AlmaProjects/<slug>', async () => {
   const home = await mkdtemp(join(tmpdir(), 'alma-home-'))
   process.env.HOME = home

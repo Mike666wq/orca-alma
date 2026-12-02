@@ -6,7 +6,7 @@
 // prompt that needs no tools or files, wait for the reply, compare the model Alma reports with the one
 // requested (a fallback is reported) → follow-up in the same thread → first send of a new thread made
 // to fail (draft and thread kept), retry into that thread → an older page through the `before` cursor
-// → Alma's address taken away and restored → stop a running generation (its reply must already be
+// → the recycle bin opened read-only and compared with Alma → Alma's address taken away and restored → stop a running generation (its reply must already be
 // drawn from streamed deltas before it ends) → hostile HTML in a message → reload and find the draft
 // again. Any request refused for carrying `undefined` fails the run.
 //
@@ -978,6 +978,66 @@ try {
     await page.click('#close-memories')
     await page.waitForFunction(() => !document.querySelector('#memories-dialog')?.open, null, { timeout: 5000 })
     return { total: read.result.total, page: expectedIds.length, embedding: expectedModel || 'none', searching: 'left to the user' }
+  })
+
+  await step('the recycle bin matches Alma and stays untouched, read-only', async () => {
+    const listed = await (await fetch(`${baseUrl}/api/trash/threads`)).json()
+    const expected = (Array.isArray(listed?.threads) ? listed.threads : [])
+      .filter(row => row && typeof row.id === 'string' && row.id.trim())
+    const ids = rows => rows.map(row => row.id).join()
+    const trashMark = await mark()
+    await page.fill('#draft', 'trash smoke draft')
+    await page.click('#open-trash')
+    const read = await settled('alma.trash.list', trashMark)
+    assert(read?.ok, `alma.trash.list failed: ${read?.error}`)
+    const panel = Array.isArray(read.result?.threads) ? read.result.threads : []
+    assert(ids(panel) === ids(expected), `the panel lists ${panel.length} rows, Alma ${expected.length}`)
+    const count = value => Number.isFinite(Number(value)) && Number(value) >= 0 ? Math.trunc(Number(value)) : 0
+    const ms = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) : null
+    expected.forEach((row, index) => {
+      const drawn = panel[index]
+      assert(drawn.title === (String(row.title || '').trim() || '未命名会话'), `row ${index} title ${JSON.stringify(drawn.title)} vs Alma ${JSON.stringify(row.title)}`)
+      assert(drawn.messageCount === count(row.messageCount), `row ${index} count ${drawn.messageCount} vs Alma ${row.messageCount}`)
+      assert(drawn.deletedAt === ms(row.deletedAt), `row ${index} deletedAt ${drawn.deletedAt} vs Alma ${row.deletedAt}`)
+      assert(drawn.expiresAt === ms(row.expiresAt), `row ${index} expiresAt ${drawn.expiresAt} vs Alma ${row.expiresAt}`)
+    })
+    await page.waitForFunction(total => document.querySelectorAll('#trash-list .trash-item').length === total, expected.length, { timeout: 5000 })
+    const summary = expected.length ? `共 ${expected.length} 条` : '回收站是空的'
+    await page.waitForFunction(text => document.querySelector('#trash-summary')?.textContent === text, summary, { timeout: 5000 })
+    const rows = await page.evaluate(() => [...document.querySelectorAll('#trash-list .trash-item')].map(node => ({
+      title: node.querySelector('.trash-title')?.textContent,
+      count: node.querySelector('.trash-count')?.textContent,
+      dates: node.querySelector('.trash-dates')?.textContent || '',
+      restore: node.querySelector('.trash-restore')?.textContent,
+      purge: node.querySelector('.trash-purge')?.textContent
+    })))
+    expected.forEach((row, index) => {
+      const title = String(row.title || '').trim() || '未命名会话'
+      assert(rows[index].title === title, `drawn row ${index} title ${JSON.stringify(rows[index].title)}`)
+      assert(rows[index].count === `${count(row.messageCount)} 条消息`, `drawn row ${index} count ${JSON.stringify(rows[index].count)}`)
+      assert(rows[index].dates.includes('删除：') && rows[index].dates.includes('到期：'), `drawn row ${index} dates ${JSON.stringify(rows[index].dates)}`)
+      assert(rows[index].restore === '恢复' && rows[index].purge === '永久删除', `drawn row ${index} actions ${JSON.stringify([rows[index].restore, rows[index].purge])}`)
+    })
+    await shot('08m-trash')
+    // A refresh is another read, never a write.
+    const refreshMark = await mark()
+    await page.click('#trash-refresh')
+    const refreshed = await settled('alma.trash.list', refreshMark)
+    assert(refreshed?.ok, `the recycle-bin refresh failed: ${refreshed?.error}`)
+    assert(ids(refreshed.result.threads) === ids(expected), 'the refreshed recycle bin does not match Alma')
+    await page.click('#close-trash')
+    await page.waitForFunction(() => !document.querySelector('#trash-dialog')?.open, null, { timeout: 5000 })
+    assert(await page.inputValue('#draft') === 'trash smoke draft', 'the draft changed across the recycle bin')
+    await page.fill('#draft', '')
+    const names = (await state()).requests.filter(entry => entry.id > trashMark).map(entry => entry.name)
+    const writes = names.filter(name => /^alma\.(thread\.delete|trash\.restore|trash\.purge)$/.test(name))
+    assert(writes.length === 0, `the recycle bin sent a write: ${writes.join(',')}`)
+    // Read Alma again after closing: every row that was there is still there, unchanged.
+    const after = await (await fetch(`${baseUrl}/api/trash/threads`)).json()
+    const later = (Array.isArray(after?.threads) ? after.threads : []).filter(row => row && typeof row.id === 'string' && row.id.trim())
+    assert(ids(later) === ids(expected), 'the recycle bin changed across the read-only step')
+    assert(later.every((row, index) => row.deletedAt === expected[index].deletedAt && row.expiresAt === expected[index].expiresAt), 'a recycle-bin timestamp changed')
+    return { entries: expected.length, refresh: refreshed.result.threads.length, writes: 0 }
   })
 
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {

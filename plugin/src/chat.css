@@ -428,6 +428,27 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .memory-form-actions button { padding: 4px 12px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 11.5px; }
 .memory-form-actions #memory-save { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .memory-form-actions #memory-save:disabled { opacity: .55; }
+/* Trash dialog: Alma's recycle bin, one row per deleted conversation. */
+#trash-dialog { width: min(560px, calc(100% - 26px)); }
+.thread-menu-note { margin: 2px 2px 4px; max-width: 210px; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.thread-menu #delete-thread.danger { color: var(--danger); font-weight: 600; }
+.trash-notice { margin: 0 0 4px; padding: 5px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.trash-list { display: grid; gap: 6px; max-height: min(56vh, 480px); overflow-y: auto; margin: 2px 0; }
+.trash-item { display: grid; gap: 5px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.trash-item-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.trash-title { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trash-count { flex: none; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.trash-dates { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.trash-actions { display: flex; justify-content: flex-end; gap: 5px; }
+.trash-restore, .trash-purge { padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10.5px; }
+.trash-restore:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.trash-purge:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.trash-purge.danger { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-weight: 600; }
+.trash-restore:disabled, .trash-purge:disabled { opacity: .55; }
+.trash-purge-note { margin: 0; color: var(--danger); font-size: 10px; line-height: 1.4; }
+.trash-purge-note[hidden] { display: none; }
+.trash-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.trash-retry:hover { border-color: var(--accent); color: var(--accent); }
 /* Usage dialog: Alma's own totals, a column per day, and ranked bars per model. */
 #usage-dialog { width: min(560px, calc(100% - 26px)); }
 .usage-periods { display: flex; gap: 2px; margin: 12px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }

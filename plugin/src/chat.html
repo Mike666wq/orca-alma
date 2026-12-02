@@ -28,6 +28,7 @@
         <span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span>
         <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排</button>
         <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
+        <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -48,6 +49,8 @@
             <button type="button" id="favorite">收藏</button>
             <button type="button" id="pin-favorite" hidden>置顶收藏</button>
             <button type="button" id="pin-sidebar">固定到侧栏</button>
+            <button type="button" id="delete-thread">删除会话</button>
+            <p id="thread-delete-note" class="thread-menu-note" hidden>会话会移到回收站，可在回收站恢复。</p>
             <button type="button" id="compact-menu">压缩上下文</button>
             <button type="button" id="open-skills">技能库</button>
             <button type="button" id="open-memories">记忆</button>
@@ -292,6 +295,20 @@
     <div id="memories-list" class="memories-list" role="list" aria-live="polite"></div>
     <div class="dialog-actions"><button type="button" id="memories-more" hidden>加载更多</button></div>
     <p class="project-hint">新增和编辑会让 Alma 重新嵌入这段内容，需要 Alma 配置嵌入模型；删除需要点两次确认。搜索使用 Alma 的语义检索。</p>
+  </dialog>
+  <dialog id="trash-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>回收站</h2>
+        <span id="trash-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="trash-refresh" class="icon" aria-label="刷新回收站" title="刷新回收站">↻</button>
+      <button type="button" id="close-trash" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="trash-error" class="dialog-error" role="alert" hidden></div>
+    <div id="trash-notice" class="trash-notice" role="status" hidden></div>
+    <div id="trash-list" class="trash-list" role="list" aria-live="polite"></div>
+    <p class="project-hint">删除的会话在 Alma 的回收站保留 30 天。恢复后回到原来的项目；永久删除后无法恢复。</p>
   </dialog>
   <dialog id="usage-dialog">
     <header class="project-dialog-head">
