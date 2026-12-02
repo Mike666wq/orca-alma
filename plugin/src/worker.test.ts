@@ -1027,6 +1027,98 @@ test('alma.project.info reports a deleted project, and a broken card JSON as abs
   assert.deepEqual(await worker.request('alma.project.info', { workspaceId: 'w1' }), { id: 'w1', name: 'Orca Smoke', path: '/tmp/orca-smoke', card: null, config: null })
 })
 
+test('alma.plan reads the workspace path, maps the graph, and never exposes feedback notes', async () => {
+  const path = '/tmp/orca smoke/计划'
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [/^GET \/api\/plan$/, () => ok({
+      exists: true,
+      workspacePath: path,
+      title: '迁移计划',
+      goal: '把项目卡片搬进 Orca',
+      tasks: [
+        {
+          id: 'T1', title: '读代码', status: 'done', deps: [], blocks: [
+            { ref: 'T1:B1', id: 'B1', type: 'implementation', title: '读 worker', status: 'done', runs: '2', cycles: -1, maxReviewCycles: '3', outcome: 'ok', blockedReason: null },
+            { id: 'B2', type: 'review', title: '评审', status: '', runs: 0, cycles: 2, maxReviewCycles: null, outcome: null, blockedReason: '还有意见' },
+            // A block without a ref and id, and one without a title, are dropped.
+            { type: 'implementation', title: '没有引用' },
+            { ref: 'T1:B3' }
+          ]
+        },
+        // A task without an id is dropped, as is a row that is not an object.
+        { id: '', title: '没有 id', blocks: [] },
+        { id: 'T2', title: '实现', status: 'in_progress', deps: ['T1', '', 7, ' T0 '], blocks: [] },
+        null
+      ],
+      current: 'T2:B1',
+      openFeedback: { status: 'open', notes: '这段评审文本不该离开 worker' },
+      progress: { done: 9, total: 4 },
+      updatedAt: '2026-12-02T00:00:00.000Z'
+    })]
+  ])
+  const plan = await worker.request('alma.plan', { workspaceId: 'w1' })
+  assert.equal(calls.at(-2)?.path, '/api/workspaces/w1')
+  assert.equal(calls.at(-1)?.path, `/api/plan?dir=${encodeURIComponent(path)}`)
+  assert.equal(plan.exists, true)
+  assert.equal(plan.title, '迁移计划')
+  assert.equal(plan.goal, '把项目卡片搬进 Orca')
+  assert.equal(plan.current, 'T2:B1')
+  assert.equal(plan.hasFeedback, true)
+  // Done is clamped to the total, and both are non-negative integers.
+  assert.deepEqual(plan.progress, { done: 4, total: 4 })
+  assert.equal(plan.updatedAt, '2026-12-02T00:00:00.000Z')
+  assert.deepEqual(plan.tasks.map(task => [task.id, task.title, task.status, task.deps]), [
+    ['T1', '读代码', 'done', []],
+    ['T2', '实现', 'in_progress', ['T1', 'T0']]
+  ])
+  assert.deepEqual(plan.tasks[0].blocks, [
+    { ref: 'T1:B1', type: 'implementation', title: '读 worker', status: 'done', runs: 2, cycles: 0, maxReviewCycles: 3, outcome: 'ok', blockedReason: null },
+    // The ref falls back to `<taskId>:<id>`, a missing status reads as pending, and counters coerce.
+    { ref: 'T1:B2', type: 'review', title: '评审', status: 'pending', runs: 0, cycles: 2, maxReviewCycles: null, outcome: null, blockedReason: '还有意见' }
+  ])
+  // Only the presence of feedback is exposed; its notes never reach the panel.
+  assert.ok(!JSON.stringify(plan).includes('notes'))
+  assert.ok(!JSON.stringify(plan).includes('这段评审文本'))
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.plan maps a missing plan and a workspace without a path to an empty plan', async () => {
+  const path = '/tmp/no-plan'
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Bare', path })],
+    [/^GET \/api\/workspaces\/bare$/, () => ok({ id: 'bare', name: 'No path' })],
+    [/^GET \/api\/plan$/, () => ok({ exists: false, workspacePath: path, tasks: [], current: null, openFeedback: null, progress: { done: 0, total: 0 } })]
+  ])
+  const empty = { exists: false, title: '', goal: '', tasks: [], current: null, hasFeedback: false, progress: { done: 0, total: 0 }, updatedAt: null }
+  assert.deepEqual(await entry.worker.request('alma.plan', { workspaceId: 'w1' }), empty)
+  // Without a directory there is nothing to ask about, so no plan request is made.
+  const before = entry.calls.length
+  assert.deepEqual(await entry.worker.request('alma.plan', { workspaceId: 'bare' }), empty)
+  assert.deepEqual(entry.calls.slice(before).map(call => call.path), ['/api/workspaces/bare'])
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.plan names a deleted project and a plan route refusal, and refuses an empty id', async () => {
+  const routes: [RegExp, Handler][] = [
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/gone$/, () => ({ status: 404, body: { error: 'Workspace not found' } })],
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path: '/tmp/smoke' })]
+  ]
+  const bad400 = await mount([...routes, [/^GET \/api\/plan$/, () => ({ status: 400, body: { error: 'dir is required' } })]])
+  assert.equal(await bad400.worker.request('alma.plan', { workspaceId: 'gone' }).catch((error: Error) => error.message), '项目不存在或已被删除')
+  assert.equal(await bad400.worker.request('alma.plan', { workspaceId: 'w1' }).catch((error: Error) => error.message), '读取任务计划失败')
+  const bad404 = await mount([...routes, [/^GET \/api\/plan$/, () => ({ status: 404, body: { error: 'unknown dir' } })]])
+  assert.equal(await bad404.worker.request('alma.plan', { workspaceId: 'w1' }).catch((error: Error) => error.message), '读取任务计划失败')
+  // An empty id is refused before any read reaches Alma.
+  const before = bad400.calls.length
+  assert.equal(await bad400.worker.request('alma.plan', bad<{ workspaceId: string }>({ workspaceId: '  ' })).catch((error: Error) => error.message), '项目 不能为空')
+  assert.equal(bad400.calls.length, before)
+  assert.deepEqual(bad400.worker.refusals, [])
+})
+
 test('alma.project.card.save PUTs the confirmed card, refuses a foreign resume link, and re-reads the project', async () => {
   let saved: unknown = null
   const { worker, calls } = await mount([

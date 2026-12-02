@@ -300,6 +300,34 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .agent-meta { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-summary { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .agent-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10px; }
+/* Task graph: the project's Alma plan, drawn read-only. */
+.plan-progress { display: grid; gap: 4px; }
+.plan-progress-text { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.plan-bar { width: 100%; height: 6px; border: 0; border-radius: 999px; background: var(--hover); overflow: hidden; }
+.plan-bar::-webkit-progress-bar { background: var(--hover); border-radius: 999px; }
+.plan-bar::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+.plan-bar::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+.plan-summary { display: grid; gap: 3px; }
+.plan-title { font-size: 13px; font-weight: 600; }
+.plan-goal { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
+.plan-current { color: var(--accent); font-size: 11px; font-weight: 550; }
+.plan-feedback { color: var(--danger); font-size: 11px; }
+.plan-list { display: grid; gap: 8px; }
+.plan-task { display: grid; gap: 5px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; }
+.plan-task-head, .plan-block-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.plan-task-id { flex: none; color: var(--muted); font: 10.5px var(--orca-font-mono, monospace); }
+.plan-task-title { min-width: 0; font-size: 12px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-deps { color: var(--muted); font-size: 10.5px; }
+.plan-block { display: grid; gap: 3px; margin-left: 10px; padding: 5px 7px; border-left: 2px solid var(--line); border-radius: 0 6px 6px 0; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.plan-block-title { min-width: 0; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-block-type { flex: none; padding: 0 5px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; }
+.plan-block-reason { color: var(--danger); font-size: 10.5px; overflow-wrap: anywhere; }
+.plan-meta { flex: none; margin-left: auto; color: var(--muted); font-size: 9.5px; white-space: nowrap; }
+.plan-status { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.plan-status[data-status="ready"], .plan-status[data-status="in_progress"] { background: var(--accent-soft); color: var(--accent); }
+.plan-status[data-status="blocked"] { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.plan-status[data-status="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.plan-empty { padding: 8px; color: var(--muted); font-size: 11.5px; }
 /* Skills dialog: one list grouped by where the skill was discovered, and a read-only body view. */
 #skills-dialog { width: min(560px, calc(100% - 26px)); }
 .skills-tools { display: flex; align-items: center; gap: 6px; }

@@ -139,6 +139,7 @@
         <button type="button" role="tab" id="tab-card" aria-selected="true" aria-controls="panel-card">项目卡片</button>
         <button type="button" role="tab" id="tab-config" aria-selected="false" aria-controls="panel-config">运行配置</button>
         <button type="button" role="tab" id="tab-agents" aria-selected="false" aria-controls="panel-agents">Alma Agent</button>
+        <button type="button" role="tab" id="tab-plan" aria-selected="false" aria-controls="panel-plan">任务图</button>
       </div>
       <div id="project-loading" class="project-loading" hidden>正在读取…</div>
       <section id="panel-card" class="project-panel" role="tabpanel" aria-labelledby="tab-card">
@@ -189,6 +190,16 @@
         <div id="agent-stats" class="agent-stats"></div>
         <div class="project-field"><span>已发现的编码 CLI</span><div id="agent-clis" class="agent-list"></div></div>
         <div class="project-field"><span>Alma 管理的 Agent<span class="project-hint">在 Alma 的设置里创建与管理</span></span><div id="agent-profiles" class="agent-list"></div></div>
+      </section>
+      <section id="panel-plan" class="project-panel" role="tabpanel" aria-labelledby="tab-plan" hidden>
+        <div id="plan-progress" class="plan-progress">
+          <span id="plan-progress-text" class="plan-progress-text"></span>
+          <progress id="plan-bar" class="plan-bar" max="1" value="0"></progress>
+        </div>
+        <div id="plan-summary" class="plan-summary"></div>
+        <div id="plan-list" class="plan-list" role="list"></div>
+        <p id="plan-stamp" class="project-stamp"></p>
+        <div id="plan-error" class="dialog-error" role="alert" hidden></div>
       </section>
       <div id="project-error" class="dialog-error" role="alert" hidden></div>
       <div class="dialog-actions">
