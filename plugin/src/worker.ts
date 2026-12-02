@@ -7,7 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
-  AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
+  AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrKeys, AlmaHerdrRun,
@@ -1732,6 +1732,22 @@ async function searchMemories(base: string, query: unknown, limit?: unknown): Pr
   return { items, total: items.length, limit: page, offset: 0 }
 }
 
+// Which embedding model Alma's memory search and writes use. A null model is a state the panel
+// reports (`语义检索不可用`), not a failure; an unreadable answer is a failure.
+async function getMemoryEmbedding(base: string): Promise<AlmaEmbeddingModel> {
+  const result = await api<any>(base, '/api/memories/embedding-model').catch((error: unknown) => {
+    if (!(error instanceof AlmaError)) throw error
+    if (error.status === 503) throw new Error('Alma 的记忆服务还没有就绪')
+    if (error.status === 404) throw new Error('这个 Alma 版本不支持读取嵌入模型状态')
+    throw error
+  })
+  const model = result?.model
+  if (model === null || model === undefined) return { model: null }
+  if (typeof model !== 'string') throw new Error('Alma 返回的嵌入模型状态无法读取')
+  const name = model.trim()
+  return { model: name || null }
+}
+
 // Writes. Alma embeds a memory's content when it stores it, so both create and update need an
 // embedding provider; without one Alma answers 400 and the panel says so instead of a raw error.
 function memoryWriteError(error: unknown): never {
@@ -3360,6 +3376,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     return searchMemories(base, query, limit)
   })
+  // Read-only: never embeds, writes or changes the configured model.
+  orca.panels.handle('alma.memory.embedding', async () => getMemoryEmbedding(await baseUrl(orca)))
   orca.panels.handle('alma.memory.create', async input => {
     const base = await baseUrl(orca)
     return createMemory(base, input)

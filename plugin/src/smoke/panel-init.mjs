@@ -578,6 +578,13 @@ const shim = mode => `(() => {
         })
         window.__smoke.memoryRequests ||= 0
         window.__smoke.memorySearches ||= []
+        // The embedding status: null (Alma has no provider) unless a check asks for a model or a failure.
+        window.__smoke.memoryEmbeddingReads ||= 0
+        if (name === 'alma.memory.embedding') {
+          window.__smoke.memoryEmbeddingReads += 1
+          if (window.__smoke.memoryEmbeddingFails) throw new Error('嵌入模型状态读取失败')
+          return { model: window.__smoke.memoryEmbedding ?? null }
+        }
         if (name === 'alma.memories') {
           window.__smoke.memoryRequests += 1
           const limit = input?.limit ?? 20
@@ -2445,6 +2452,13 @@ async function checkMemories() {
     const opened = await page.waitForFunction(() => document.querySelector('#memories-dialog')?.open
       && document.querySelectorAll('#memories-list .memory-item').length === 20, null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the first page of memories did not load')
+    // The status line is a separate read: Alma has no embedding provider in this fixture, so the
+    // panel says semantic search is unavailable without disabling the box or touching the list.
+    const embedding = page.locator('#memories-embedding')
+    if (!(await embedding.isVisible())) return fail('the embedding status line is not visible')
+    const emptyStatus = await page.waitForFunction(() => document.querySelector('#memories-embedding')?.textContent === 'Alma 未配置嵌入模型，语义检索不可用', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptyStatus) return fail(`the empty status reads ${JSON.stringify(await page.textContent('#memories-embedding'))}`)
+    if (await page.locator('#memory-search').isDisabled()) return fail('the empty status disabled the search box')
     if ((await page.textContent('#memories-summary')) !== '共 25 条 · 已显示 20 条') return fail(`the summary reads ${await page.textContent('#memories-summary')}`)
     const first = page.locator('#memories-list .memory-item').first()
     const content = (await first.locator('.memory-content').textContent()) || ''
@@ -2491,7 +2505,8 @@ async function checkMemories() {
     if (!(await page.locator('#memory-form').isVisible())) return fail('the new-memory form did not open')
     await page.click('#memory-save')
     if (!((await page.textContent('#memory-form-error')) || '').includes('先写下')) return fail('an empty memory was accepted')
-    const writes = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => /^alma\.memory\./.test(name)))
+    // The status read is `alma.memory.embedding`; the write checks below must not count it.
+    const writes = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => /^alma\.memory\./.test(name) && name !== 'alma.memory.embedding'))
     if ((await writes()).length) return fail('an empty memory reached the worker')
     await page.fill('#memory-content', '发布前先跑冒烟')
     await page.fill('#memory-tags', '发布, #冒烟, 发布')
@@ -2526,9 +2541,32 @@ async function checkMemories() {
     if (!deleteCall?.id.startsWith('m-new-')) return fail(`delete sent ${JSON.stringify(deleteCall)}`)
     const unexpected = (await writes()).map(([name]) => name).filter(name => !['alma.memory.create', 'alma.memory.update', 'alma.memory.delete'].includes(name))
     if (unexpected.length) return fail(`an unexpected memory write was sent: ${unexpected.join(',')}`)
+    // The status follows Alma: a configured model is named, a failed read says so and offers 重试,
+    // and neither changes what the search box sends.
+    await page.evaluate(() => { window.__smoke.memoryEmbedding = 'text-embedding-3-small' })
+    await page.click('#memories-refresh')
+    const named = await page.waitForFunction(() => document.querySelector('#memories-embedding')?.textContent === '语义检索由 text-embedding-3-small 提供', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!named) return fail(`the model status reads ${JSON.stringify(await page.textContent('#memories-embedding'))}`)
+    await page.evaluate(() => { window.__smoke.memoryEmbeddingFails = true })
+    await page.click('#memories-refresh')
+    const failedStatus = await page.waitForFunction(() => (document.querySelector('#memories-embedding')?.textContent || '').startsWith('无法读取嵌入模型状态：'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedStatus) return fail(`the failed status reads ${JSON.stringify(await page.textContent('#memories-embedding'))}`)
+    if (!(await page.locator('.memory-embedding-retry').isVisible())) return fail('a failed status offered no retry')
+    await page.evaluate(() => { window.__smoke.memoryEmbeddingFails = false; window.__smoke.memoryEmbedding = 'bge-m3' })
+    await page.click('.memory-embedding-retry')
+    const retried = await page.waitForFunction(() => document.querySelector('#memories-embedding')?.textContent === '语义检索由 bge-m3 提供', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail(`the retried status reads ${JSON.stringify(await page.textContent('#memories-embedding'))}`)
+    // Search still sends exactly the trimmed query and limit; the status read never joins it.
+    const searchCount = await page.evaluate(() => window.__smoke.memorySearches.length)
+    await page.fill('#memory-search', '  构建  ')
+    await page.press('#memory-search', 'Enter')
+    await page.waitForFunction(count => window.__smoke.memorySearches.length > count, searchCount, { timeout: 5000 }).catch(() => {})
+    const lastSearch = await page.evaluate(() => window.__smoke.memorySearches.at(-1))
+    if (lastSearch?.query !== '构建' || lastSearch?.limit !== 20) return fail(`the search after the status read sent ${JSON.stringify(lastSearch)}`)
+    if (await page.locator('#memory-search').isDisabled()) return fail('the status line disabled the search box')
     await page.click('#close-memories')
     if (await page.locator('#memories-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: paging, search on Enter, create, edit, two-click delete and the empty states all reach the worker`)
+    console.log(`ok    ${label}: paging, search on Enter, create, edit, two-click delete, the empty states and the embedding status (none, a model, a failed read with retry) all reach the worker`)
   } finally {
     if (errors.length) {
       failed = true

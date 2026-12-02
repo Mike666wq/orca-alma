@@ -939,6 +939,16 @@ try {
     await page.waitForFunction(count => document.querySelectorAll('#memories-list .memory-item').length === count, expectedIds.length, { timeout: 10000 })
     const drawn = await page.locator('#memories-list .memory-item').count()
     assert(drawn === expectedIds.length, `the panel drew ${drawn} memories`)
+    // The embedding status is read beside the list and must match Alma's own answer, read-only. It is
+    // requested as the dialog opens, so it is found from the same mark as the list.
+    const embeddingRead = await settled('alma.memory.embedding', memoryMark)
+    assert(embeddingRead?.ok, `alma.memory.embedding failed: ${embeddingRead?.error}`)
+    const live = await (await fetch(`${baseUrl}/api/memories/embedding-model`)).json()
+    const expectedModel = typeof live?.model === 'string' && live.model.trim() ? live.model.trim() : null
+    assert(embeddingRead.result?.model === expectedModel, `the panel read ${JSON.stringify(embeddingRead.result)} vs Alma ${JSON.stringify(live)}`)
+    const statusText = expectedModel ? `语义检索由 ${expectedModel} 提供` : 'Alma 未配置嵌入模型，语义检索不可用'
+    await page.waitForFunction(text => document.querySelector('#memories-embedding')?.textContent === text, statusText, { timeout: 10000 })
+    assert(!(await page.locator('#memory-search').isDisabled()), 'the embedding status disabled the search box')
     if (expectedIds.length === 0) {
       assert(((await page.textContent('#memories-list')) || '').includes('还没有记忆'), 'the empty memory state is missing')
     }
@@ -955,7 +965,7 @@ try {
     await shot('08h-memories')
     await page.click('#close-memories')
     await page.waitForFunction(() => !document.querySelector('#memories-dialog')?.open, null, { timeout: 5000 })
-    return { total: read.result.total, page: expectedIds.length, searching: 'left to the user' }
+    return { total: read.result.total, page: expectedIds.length, embedding: expectedModel || 'none', searching: 'left to the user' }
   })
 
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {

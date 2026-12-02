@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.36.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.36.1 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -50,7 +50,7 @@ contain Alma; it only talks to it.
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
-| Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
+| Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, the embedding model status beside the search box, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -847,6 +847,15 @@ and whether they are temporary or permanent.
   the memories it returns. Clearing the box and pressing Enter goes back to the first page. A
   search with no hits says so, and a missing embedding provider reads as
   `Alma 没有配置可用的嵌入模型，无法搜索记忆` rather than a raw 400.
+- Beside the search box a status line reports which embedding model Alma's memory search and
+  writes use, read from `GET /api/memories/embedding-model` through the new
+  `alma.memory.embedding` request. A configured model reads `语义检索由 <model> 提供`; a `null`
+  model — Alma has no provider — reads `Alma 未配置嵌入模型，语义检索不可用`; while the read is
+  in flight it reads `正在读取嵌入模型状态…`; and a failed read reads
+  `无法读取嵌入模型状态：…` with a **重试** button. The status is read in parallel with the list
+  and never blocks it, and it only reports: the search box is never disabled and Enter still
+  sends exactly the trimmed query it did before. The read is a plain GET; nothing about the
+  model is written.
 - **新增** opens a small form: content, comma-separated tags and `长期` / `临时`. Saving posts
   `POST /api/memories` with `source: "manual"` and returns to the first page, where the new
   memory is at the top. **编辑** prefills the same form and saves with `PUT /api/memories/:id`,
@@ -863,7 +872,12 @@ and whether they are temporary or permanent.
   is dropped, a metadata bag stored as a JSON string is read like an object, and a 503 reads
   as `Alma 的记忆服务还没有就绪`, a 404 as `记忆不存在或已被删除`.
 - The list is read when the dialog opens and on the refresh button, not by the four-second
-  poll. Refresh returns to the plain list, so a leftover query never re-runs a search.
+  poll. Refresh returns to the plain list, so a leftover query never re-runs a search. Refresh
+  also re-reads the embedding status.
+- The embedding read maps errors in the panel's usual style: a 404 reads
+  `这个 Alma 版本不支持读取嵌入模型状态`, a 503 reads `Alma 的记忆服务还没有就绪`, and a body
+  whose `model` is neither a string nor `null` — or no readable JSON at all — reads
+  `Alma 返回的嵌入模型状态无法读取`. A blank string counts as no model.
 
 ### Right panel fallback
 
@@ -1102,6 +1116,39 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.36.1 — the memory dialog reports the embedding model
+
+- The **记忆** dialog now shows, right under the search box, which embedding model Alma uses
+  for memory search and writes. It reads `GET /api/memories/embedding-model` through the new
+  read-only `alma.memory.embedding` request and draws one of four lines: `语义检索由 <model> 提供`
+  when Alma names a model, `Alma 未配置嵌入模型，语义检索不可用` when the model is `null`,
+  `正在读取嵌入模型状态…` while the read is in flight, and `无法读取嵌入模型状态：…` with a
+  **重试** button when the read fails.
+- The worker only GETs. A non-empty string model is returned trimmed, `null` or a missing
+  `model` is returned as `null`, and any other shape is an error. A 404 reads
+  `这个 Alma 版本不支持读取嵌入模型状态`, a 503 reads `Alma 的记忆服务还没有就绪`, and an
+  unreadable body reads `Alma 返回的嵌入模型状态无法读取`.
+- The status read starts alongside the list when the dialog opens and on **刷新**, and never
+  blocks the list. It changes nothing about search: the box stays enabled, Enter sends exactly
+  the trimmed query and limit it sent before, and no search is ever run implicitly.
+- Verified 2026-12-02 from this tree with mock hosts, fixtures and one read-only live GET:
+  - `orca plugin test plugin --json`: **144 tests passed**, none failed or skipped. Two are
+    new: one GET returning a trimmed model with `null`, a missing `model` and a blank string all
+    reading as `null`; and an unreadable `model`, an unreadable body, a 404 and a 503 each
+    reading their own message.
+  - TypeScript (`tsc --noEmit`, including `@types/node`): zero errors.
+  - `orca plugin check plugin --json`: valid, no errors or warnings, reporting 0.36.1.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 27 startup checks passed**. The memory check
+    now also asserts the `null` status text is visible while the search box stays enabled, then
+    switches the shim to a model (`语义检索由 … 提供`), forces a failed read (visible text plus a
+    **重试** that recovers), and re-runs a search to prove it still sends exactly
+    `{query, limit}`. The memory write assertions ignore the new status read.
+  - The live browser smoke's memory step reads the real
+    `/api/memories/embedding-model` and asserts the panel's `alma.memory.embedding` result and
+    drawn status line match it — `null` on this machine, so
+    `Alma 未配置嵌入模型，语义检索不可用`. All 27 live checks passed read-only; the disposable
+    workspace was archived.
 
 ### 0.36.0 — reading one swarm's members and board messages
 
@@ -2265,7 +2312,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0` and `v0.36.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0` and `v0.36.1`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

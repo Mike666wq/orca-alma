@@ -50,7 +50,9 @@ const state = {
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
   // Alma's memory store: one page at a time, plus the semantic search answer when the person presses
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
-  memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
+  // `embedding` is `undefined` until the status arrives, then the model name or null when Alma has
+  // none configured; it is read alongside the list and never blocks it.
+  memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '', embedding: undefined, embeddingLoading: false, embeddingError: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
   herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
@@ -1236,6 +1238,45 @@ function memoryRow(memory) {
   return row
 }
 
+// The embedding model status: a separate read that runs beside the list, so a slow or failed status
+// never delays the memories. A null model is Alma's own state (`语义检索不可用`), not an error; only an
+// unreadable answer is one, and it offers a retry without touching the search box or its behavior.
+async function loadMemoryEmbedding() {
+  const dialogState = state.memoriesDialog
+  if (dialogState.embeddingLoading) return
+  dialogState.embeddingLoading = true
+  dialogState.embeddingError = ''
+  renderMemoryEmbedding()
+  try {
+    const result = await call('alma.memory.embedding')
+    dialogState.embedding = typeof result?.model === 'string' && result.model ? result.model : null
+  } catch (error) {
+    dialogState.embedding = undefined
+    dialogState.embeddingError = errorText(error)
+  } finally {
+    dialogState.embeddingLoading = false
+    renderMemoryEmbedding()
+  }
+}
+
+function renderMemoryEmbedding() {
+  const dialogState = state.memoriesDialog
+  const line = $('memories-embedding')
+  const failed = Boolean(dialogState.embeddingError)
+  const pending = dialogState.embeddingLoading || dialogState.embedding === undefined
+  const text = failed
+    ? `无法读取嵌入模型状态：${dialogState.embeddingError}`
+    : pending
+      ? '正在读取嵌入模型状态…'
+      : dialogState.embedding
+        ? `语义检索由 ${dialogState.embedding} 提供`
+        : 'Alma 未配置嵌入模型，语义检索不可用'
+  line.replaceChildren(make('span', text))
+  if (failed && !dialogState.embeddingLoading) line.append(button('重试', 'memory-embedding-retry', () => { void loadMemoryEmbedding() }))
+  line.dataset.state = failed ? 'error' : pending ? 'loading' : dialogState.embedding ? 'ready' : 'empty'
+  line.hidden = false
+}
+
 function renderMemories() {
   const dialogState = state.memoriesDialog
   $('memories-error').textContent = dialogState.error
@@ -1395,11 +1436,16 @@ function openMemoriesDialog() {
   dialogState.error = ''
   dialogState.confirmId = ''
   dialogState.saving = false
+  dialogState.embedding = undefined
+  dialogState.embeddingLoading = false
+  dialogState.embeddingError = ''
   clearTimeout(memoryConfirmTimer)
   closeMemoryForm()
   $('memory-search').value = ''
   renderMemories()
   if (!memoriesDialog.open) memoriesDialog.showModal()
+  // The status and the list are independent reads: neither waits for the other.
+  void loadMemoryEmbedding()
   void loadMemories()
   $('memory-search').focus()
 }
@@ -5194,6 +5240,7 @@ $('memories-refresh').onclick = () => {
   state.memoriesDialog.offset = 0
   $('memory-search').value = ''
   renderMemories()
+  void loadMemoryEmbedding()
   void loadMemories()
 }
 $('memories-more').onclick = () => void loadMemories({ append: true })

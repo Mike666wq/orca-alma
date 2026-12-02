@@ -2960,6 +2960,46 @@ test('alma.memories.search sends the trimmed query once, keeps scores, and expla
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.memory.embedding reads the configured model, and a null or missing model is the state null', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/memories\/embedding-model$/, () => ok({ model: '  text-embedding-3-small  ' })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.memory.embedding', {}), { model: 'text-embedding-3-small' })
+  // Only a GET: reading the status never writes or embeds anything.
+  const reads = entry.calls.filter(call => call.path.startsWith('/api/memories/embedding-model'))
+  assert.equal(reads.length, 1)
+  assert.equal(reads[0].method, 'GET')
+
+  const none = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ok({ model: null })]])
+  assert.deepEqual(await none.worker.request('alma.memory.embedding', {}), { model: null })
+
+  const missing = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ok({})]])
+  assert.deepEqual(await missing.worker.request('alma.memory.embedding', {}), { model: null })
+
+  const blank = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ok({ model: '   ' })]])
+  assert.deepEqual(await blank.worker.request('alma.memory.embedding', {}), { model: null })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.memory.embedding names an unreadable answer, an old Alma and a starting service', async () => {
+  const broken = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ok({ model: 42 })]])
+  assert.equal(await broken.worker.request('alma.memory.embedding', {}).catch((error: Error) => error.message), 'Alma 返回的嵌入模型状态无法读取')
+
+  const unreadable = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ok({ model: ['text-embedding-3-small'] })]])
+  assert.equal(await unreadable.worker.request('alma.memory.embedding', {}).catch((error: Error) => error.message), 'Alma 返回的嵌入模型状态无法读取')
+
+  const garbage = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ({ status: 200, body: 'not json', contentType: 'application/json' })]])
+  assert.equal(await garbage.worker.request('alma.memory.embedding', {}).catch((error: Error) => error.message), 'Alma API 返回了无法读取的响应')
+
+  const old = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ({ status: 404, body: { error: 'Not found' } })]])
+  assert.equal(await old.worker.request('alma.memory.embedding', {}).catch((error: Error) => error.message), '这个 Alma 版本不支持读取嵌入模型状态')
+
+  const starting = await mount([...catalogRoutes(), [/^GET \/api\/memories\/embedding-model$/, () => ({ status: 503, body: { error: 'memory service not ready' } })]])
+  assert.equal(await starting.worker.request('alma.memory.embedding', {}).catch((error: Error) => error.message), 'Alma 的记忆服务还没有就绪')
+  assert.deepEqual(broken.worker.refusals, [])
+})
+
 test('alma.memory.create trims the content and stamps a manual source with clean tags', async () => {
   let seen: any = null
   const entry = await mount([

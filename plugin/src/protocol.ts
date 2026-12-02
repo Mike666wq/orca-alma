@@ -446,6 +446,9 @@ export type AlmaMemories = {
   limit: number
   offset: number
 }
+// Which embedding model Alma uses for memory search and writes. `null` means none is configured, so
+// semantic search is unavailable; it is a state to report, not an error.
+export type AlmaEmbeddingModel = { model: string | null }
 // What the panel may change about a memory. Creation also stamps the source as `manual`; an edit
 // leaves the source Alma already recorded. `tags` may arrive as the panel's comma-separated text.
 export type AlmaMemoryEdit = {
@@ -780,6 +783,8 @@ export type AlmaRequests = {
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }
+  // Read-only: the embedding model Alma's memory search and writes use, or null when none is set.
+  'alma.memory.embedding': { input: Record<string, never>; output: AlmaEmbeddingModel }
   'alma.memory.create': { input: AlmaMemoryEdit; output: AlmaMemory }
   'alma.memory.update': { input: AlmaMemoryEdit & { id: string }; output: AlmaMemory }
   'alma.memory.delete': { input: { id: string }; output: { deleted: boolean } }
