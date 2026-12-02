@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
-  AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules,
+  AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules, AlmaApprovalScope,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost, AlmaSwarmPostResult,
@@ -2375,8 +2375,15 @@ function openInAlma(id: string): Promise<void> {
 //  * a match posts `allow_once` for that one request. It never posts `allow_always`, never writes
 //    an Alma grant, and never changes Alma's settings;
 //  * the project's switch defaults to off, and every request without a provable service, thread,
-//    project, path, local origin, risk, bash source or exact catalog command is left to manual
-//    approval. Alma auto-approves in-session subagents itself, so they never reach this path.
+//    project, local origin, risk or bash source is left to manual approval. Alma auto-approves
+//    in-session subagents itself, so they never reach this path;
+//  * the switch has two scopes. `rules` (the default) also requires the exact text to be one of the
+//    stored rules. `readonly` additionally answers any request that passed every gate above even
+//    when its text was never saved — Alma's own medium/non-write classification is the evidence, not
+//    a text match. Turning it on needs an explicit second confirmation; turning it off is immediate;
+//  * every automatic approval leaves a bounded receipt (time, one-line truncated command, operation)
+//    under the project so the person can see afterwards what was answered without being shown. The
+//    full request message is never stored.
 type ApprovalOperationSpec = {
   id: string
   label: string
@@ -2412,6 +2419,19 @@ const isApprovalWorkspaceId = (id: string) => approvalWorkspaceIdPattern.test(id
 // live in one project row, and each has its own cap so a long command list cannot crowd the catalog.
 const approvalOperationLimit = approvalOperationSpecs.length
 const approvalCommandLimit = 50
+// Receipts for automatic approvals are bounded both in count and in command length: the panel only
+// needs enough to recognize what was answered, and a long or multi-line command must not turn the
+// store into a transcript. The full message/title is never kept.
+const approvalAutoLogLimit = 20
+const approvalAutoCommandMaxLength = 160
+const approvalAutoOperationPattern = /^[A-Za-z0-9-]{1,40}$/
+function approvalAutoCommand(command: string): string {
+  // One line, no control characters, bounded length. The original text stays untouched in the live
+  // request; only this display receipt is flattened.
+  const flat = command.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  if (!flat) return ''
+  return flat.length > approvalAutoCommandMaxLength ? `${flat.slice(0, approvalAutoCommandMaxLength - 1)}…` : flat
+}
 // A remembered command is one real pending bash request saved verbatim. It must be a single visible
 // line: empty text, any C0 control character (newline, carriage return, tab included) or more than
 // 2000 characters is refused rather than trimmed or normalized. Matching stays byte-for-byte.
@@ -2458,7 +2478,19 @@ function publicApprovalOperation(operation: ApprovalOperationSpec, path: string)
 type StoredApprovalOperationRule = { kind: 'operation'; id: string; operation: string; path: string; createdAt: number }
 type StoredApprovalCommandRule = { kind: 'command'; id: string; command: string; path: string; createdAt: number }
 type StoredApprovalRule = StoredApprovalOperationRule | StoredApprovalCommandRule
-type StoredApprovalProject = { enabled: boolean; rules: StoredApprovalRule[]; updatedAt: number | null }
+// A display-only receipt for one automatic approval. `command` is already flattened and truncated by
+// `approvalAutoCommand`; nothing else from the request is kept.
+type StoredApprovalAutoRecord = { at: number; operation: string; command: string }
+// `rules` covers only `rules`; `readonly` also covers any request that passes the safety gates.
+type StoredApprovalScope = 'rules' | 'readonly'
+type StoredApprovalProject = {
+  enabled: boolean
+  scope: StoredApprovalScope
+  rules: StoredApprovalRule[]
+  autoCount: number
+  recentAuto: StoredApprovalAutoRecord[]
+  updatedAt: number | null
+}
 type StoredApprovalService = { projects: Record<string, StoredApprovalProject> }
 type StoredApprovalPolicy = { version: 3; services: Record<string, StoredApprovalService> }
 
@@ -2514,7 +2546,7 @@ function readApprovalPolicy(raw: unknown): StoredApprovalPolicy {
     const projects: Record<string, StoredApprovalProject> = {}
     for (const [workspaceId, projectEntry] of Object.entries(projectsValue as Record<string, unknown>)) {
       if (!isApprovalWorkspaceId(workspaceId) || !projectEntry || typeof projectEntry !== 'object' || Array.isArray(projectEntry)) continue
-      const project = projectEntry as { enabled?: unknown; rules?: unknown; updatedAt?: unknown }
+      const project = projectEntry as { enabled?: unknown; scope?: unknown; rules?: unknown; autoCount?: unknown; recentAuto?: unknown; updatedAt?: unknown }
       const rules: StoredApprovalRule[] = []
       const seenOperations = new Set<string>()
       const seenCommands = new Set<string>()
@@ -2540,9 +2572,28 @@ function readApprovalPolicy(raw: unknown): StoredApprovalPolicy {
         rules.push({ kind: 'operation', id, operation, path, createdAt: at })
       }
       const updatedAt = Number(project.updatedAt)
+      // Receipts are data too: drop a malformed row instead of trusting it, keep at most the log
+      // limit, and re-flatten each command so an edited store cannot inject control characters or an
+      // unbounded string into the panel.
+      const recentAuto: StoredApprovalAutoRecord[] = []
+      for (const item of Array.isArray(project.recentAuto) ? project.recentAuto : []) {
+        if (recentAuto.length >= approvalAutoLogLimit) break
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const row = item as { at?: unknown; operation?: unknown; command?: unknown }
+        const at = Number(row.at)
+        const operation = text(row.operation).trim()
+        const command = approvalAutoCommand(text(row.command))
+        if (!Number.isFinite(at) || at <= 0 || !approvalAutoOperationPattern.test(operation) || !command) continue
+        recentAuto.push({ at: Math.trunc(at), operation, command })
+      }
+      const autoCount = Number(project.autoCount)
       projects[workspaceId] = {
         enabled: project.enabled === true,
+        // A store written before the scope existed is `rules`, never silently broadened.
+        scope: project.scope === 'readonly' ? 'readonly' : 'rules',
         rules,
+        autoCount: Number.isFinite(autoCount) && autoCount > 0 ? Math.min(Math.trunc(autoCount), 1_000_000_000) : 0,
+        recentAuto,
         updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.trunc(updatedAt) : null
       }
     }
@@ -2576,7 +2627,7 @@ function updateApprovalPolicy<T>(orca: OrcaWorkerApi, change: (policy: StoredApp
 function approvalProject(policy: StoredApprovalPolicy, service: string, workspaceId: string): StoredApprovalProject {
   const row = policy.services[service] || { projects: {} }
   policy.services[service] = row
-  const project = row.projects[workspaceId] || { enabled: false, rules: [], updatedAt: null }
+  const project = row.projects[workspaceId] || { enabled: false, scope: 'rules', rules: [], autoCount: 0, recentAuto: [], updatedAt: null }
   row.projects[workspaceId] = project
   return project
 }
@@ -2630,6 +2681,10 @@ function publicApprovalRules(service: string, workspace: { id: string; name: str
     workspaceName: workspace.name,
     workspacePath: workspace.path,
     enabled: project?.enabled === true,
+    scope: project?.scope === 'readonly' ? 'readonly' : 'rules',
+    autoCount: project?.autoCount ?? 0,
+    // Newest first, already bounded and flattened when read from storage.
+    recentAuto: (project?.recentAuto || []).map(record => ({ ...record })),
     rules,
     operations: approvalOperationSpecs.map(operation => publicApprovalOperation(operation, workspace.path)),
     updatedAt: project?.updatedAt ?? null
@@ -2725,17 +2780,22 @@ type ApprovalMatch = {
   service: string
   workspaceId: string
   path: string
-  rule: StoredApprovalRule
+  // `rules` matched a stored rule; `readonly` matched only the safety gates, with no stored rule.
+  scope: StoredApprovalScope
+  // Present for `rules`; null for the broader `readonly` scope.
+  rule: StoredApprovalRule | null
   // Present for a catalog operation rule; absent for a remembered command rule.
   operation: ApprovalOperationSpec | null
   command: string
 }
 
-// Exact equality only: the request is re-read from Alma, its thread and project are read fresh, and
-// the command must equal what the rule covers. A catalog operation rule additionally requires the
-// project's current path to equal the path it was created for; a remembered command rule compares the
-// stored text byte for byte and does not use the project path. No prefix, regex, normalization or cwd
-// inference is involved anywhere.
+// Exact equality only for the `rules` scope: the request is re-read from Alma, its thread and project
+// are read fresh, and the command must equal what the rule covers. A catalog operation rule
+// additionally requires the project's current path to equal the path it was created for; a remembered
+// command rule compares the stored text byte for byte and does not use the project path. No prefix,
+// regex, normalization or cwd inference is involved anywhere. The `readonly` scope still re-reads the
+// same authoritative row, thread and project; it skips only the exact-text test, because the safety
+// gates above are what qualify the request.
 async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any): Promise<ApprovalMatch | null> {
   if (!approvalShellSupported) return null
   const hinted = approvalCandidate(request)
@@ -2753,12 +2813,17 @@ async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any
   const policy = await loadApprovalPolicy(orca)
   const project = policy.services[service]?.projects[workspaceId]
   if (!project?.enabled) return null
+  if (project.scope === 'readonly') {
+    // Everything `approvalCandidate` requires is already proven against Alma's authoritative row and
+    // the thread's own project. No stored command text is consulted in this scope.
+    return { service, workspaceId, path: workspace.path, scope: 'readonly', rule: null, operation: null, command: candidate.command }
+  }
   for (const rule of project.rules) {
     if (rule.kind === 'command') {
       // Remembered commands are stored as one exact line and matched verbatim. The path kept with the
       // rule is display-only, so moving the project does not change what this rule covers.
       if (rule.command !== candidate.command) continue
-      return { service, workspaceId, path: workspace.path, rule, operation: null, command: rule.command }
+      return { service, workspaceId, path: workspace.path, scope: 'rules', rule, operation: null, command: rule.command }
     }
     const operation = approvalOperationById.get(rule.operation)
     if (!operation) continue
@@ -2767,7 +2832,7 @@ async function matchApprovalRule(orca: OrcaWorkerApi, base: string, request: any
     if (rule.path !== workspace.path) continue
     const command = operation.render(quoteApprovalPath(rule.path))
     if (command !== candidate.command) continue
-    return { service, workspaceId, path: workspace.path, rule, operation, command }
+    return { service, workspaceId, path: workspace.path, scope: 'rules', rule, operation, command }
   }
   return null
 }
@@ -2785,25 +2850,32 @@ async function commitApprovalMatch(
   if (!isCurrent() || serviceKey(base) !== match.service) return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
   const policy = await loadApprovalPolicy(orca)
   const project = policy.services[match.service]?.projects[match.workspaceId]
-  const rule = project?.enabled
-    ? project.rules.find(item => item.id === match.rule.id && item.kind === match.rule.kind)
-    : undefined
-  if (!rule) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
-  if (rule.kind === 'command') {
-    if (match.rule.kind !== 'command' || rule.command !== match.command) {
-      return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
-    }
+  if (!project?.enabled) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+  if (match.scope === 'readonly') {
+    // The person may have switched the scope back while this request was in flight; that wins.
+    if (project.scope !== 'readonly') return { ok: false, error: '自动批准范围已改为仅记住的命令，保持人工批准' }
   } else {
-    if (match.rule.kind !== 'operation' || rule.operation !== match.rule.operation) {
-      return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+    const matchedRule = match.rule
+    if (!matchedRule) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+    const rule = project.rules.find(item => item.id === matchedRule.id && item.kind === matchedRule.kind)
+    if (!rule) return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+    if (rule.kind === 'command') {
+      if (matchedRule.kind !== 'command' || rule.command !== match.command) {
+        return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+      }
+    } else {
+      if (matchedRule.kind !== 'operation' || rule.operation !== matchedRule.operation) {
+        return { ok: false, error: '规则已撤销或已停用，保持人工批准' }
+      }
+      if (rule.path !== match.path) return { ok: false, error: '规则绑定的项目路径已变化，保持人工批准' }
     }
-    if (rule.path !== match.path) return { ok: false, error: '规则绑定的项目路径已变化，保持人工批准' }
   }
   // The directory may have moved after matching; re-read Alma's current path so a catalog rule never
   // answers a request for a directory other than the one it was created for. A remembered command is
-  // matched by its text alone, so a moved directory only has to remain a valid project.
+  // matched by its text alone, so a moved directory only has to remain a valid project. The broader
+  // scope has no stored directory, but the project must still exist and have a verified absolute path.
   const workspace = await approvalWorkspace(base, match.workspaceId).catch(() => null)
-  if (!workspace || (rule.kind === 'operation' && workspace.path !== match.path)) {
+  if (!workspace || (match.scope === 'rules' && match.rule?.kind === 'operation' && workspace.path !== match.path)) {
     return { ok: false, error: '项目路径已变化，保持人工批准' }
   }
   if (!isCurrent()) return { ok: false, error: 'Alma 服务地址已更改，保持人工批准' }
@@ -2829,6 +2901,20 @@ async function commitApprovalMatch(
     if (conflict(error)) return { ok: true }
     return { ok: false, error: errorText(error).slice(0, 200) }
   }
+}
+
+// One bounded receipt per automatic approval, kept under the project so the person can see afterwards
+// which requests were answered. Best-effort: a failed write must not undo an approval Alma accepted.
+async function recordApprovalAuto(orca: OrcaWorkerApi, match: ApprovalMatch): Promise<void> {
+  const operation = match.operation?.id || (match.scope === 'readonly' ? 'safe-readonly' : 'stored-command')
+  const command = approvalAutoCommand(match.command)
+  if (!command) return
+  await updateApprovalPolicy(orca, policy => {
+    const project = approvalProject(policy, match.service, match.workspaceId)
+    project.autoCount = Math.min(project.autoCount + 1, 1_000_000_000)
+    project.recentAuto = [{ at: Date.now(), operation, command }, ...project.recentAuto].slice(0, approvalAutoLogLimit)
+    project.updatedAt = Date.now()
+  })
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -2949,10 +3035,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         rememberBounded(autoDecided, key)
         pendingApprovals.delete(requestId)
         paintStatus()
+        await recordApprovalAuto(orca, match).catch(error => {
+          orca.log(`approval receipt for ${requestId} was not saved: ${errorText(error).slice(0, 160)}`)
+        })
         if (stopped || !isCurrentService(base)) return
         orca.panels.post('alma.approval.auto', json({
-          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
-          operation: match.operation?.id || 'stored-command', command: match.command, ok: true
+          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule?.id ?? null,
+          operation: match.operation?.id || (match.scope === 'readonly' ? 'safe-readonly' : 'stored-command'),
+          command: match.command, ok: true
         }))
         if (!autoResolved.has(key)) {
           rememberBounded(autoResolved, key)
@@ -2960,11 +3050,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       } else if (!stopped && isCurrentService(base)) {
         orca.panels.post('alma.approval.auto', json({
-          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule.id,
-          operation: match.operation?.id || 'stored-command', command: match.command, ok: false,
+          service: match.service, requestId, workspaceId: match.workspaceId, ruleId: match.rule?.id ?? null,
+          operation: match.operation?.id || (match.scope === 'readonly' ? 'safe-readonly' : 'stored-command'),
+          command: match.command, ok: false,
           error: result.error || '自动批准没有完成'
         }))
-        orca.log(`approval rule ${match.rule.id} matched ${requestId} but was not applied: ${result.error || 'unknown'}`)
+        orca.log(`approval rule ${match.rule?.id || match.scope} matched ${requestId} but was not applied: ${result.error || 'unknown'}`)
       }
     } catch (error) {
       // A storage or Alma read failed: no match, so the card stays and the person decides.
@@ -4182,6 +4273,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
     return state
   })
+  // Widen or narrow what the project's switch covers. `readonly` answers any request that passes the
+  // gates without a stored rule, so it requires the panel's explicit second confirmation; `rules`
+  // narrows immediately and needs none. Enabling `readonly` also turns the switch on, because a scope
+  // with the switch off would cover nothing.
+  orca.panels.handle('alma.approval.rules.scope', async ({ workspaceId, scope: wanted, confirmReadOnly, service: claimed }) => {
+    const base = await baseUrl(orca)
+    const service = claimedService(claimed, base)
+    const workspace = await approvalWorkspace(base, workspaceId)
+    const next = text(wanted).trim()
+    if (next !== 'rules' && next !== 'readonly') throw new Error('自动批准范围无效')
+    if (next === 'readonly' && confirmReadOnly !== true) throw new Error('开启只读命令自动批准需要先确认风险')
+    const state = await updateApprovalPolicy(orca, policy => {
+      const project = approvalProject(policy, service, workspace.id)
+      project.scope = next
+      if (next === 'readonly') project.enabled = true
+      project.updatedAt = Date.now()
+      return publicApprovalRules(service, workspace, policy)
+    })
+    if (isCurrentService(base)) orca.panels.post('alma.approval.rules.changed', json(state))
+    return state
+  })
   orca.panels.handle('alma.approval.rules.clear', async ({ workspaceId, service: claimed }) => {
     const base = await baseUrl(orca)
     const service = claimedService(claimed, base)
@@ -4189,8 +4301,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const state = await updateApprovalPolicy(orca, policy => {
       const project = approvalProject(policy, service, workspace.id)
       project.rules = []
-      // Revoking everything also turns the project's switch off: nothing is left to match.
+      // Revoking everything also turns the project's switch off and returns it to the narrow default:
+      // nothing is left to match, and re-enabling must not silently restore the broad scope.
       project.enabled = false
+      project.scope = 'rules'
       project.updatedAt = Date.now()
       return publicApprovalRules(service, workspace, policy)
     })

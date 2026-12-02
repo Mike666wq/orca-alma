@@ -359,6 +359,28 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 /* Project approval rules: a closed catalog of read-only commands, off unless explicitly enabled. */
 .rules-toggle { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--ink); font-size: 12px; font-weight: 550; cursor: pointer; }
 .rules-toggle input { width: auto; margin: 0; accent-color: var(--accent); }
+/* Scope choice: two radios, with the broader one revealing an explicit risk confirmation. */
+.rules-mode { display: grid; gap: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); }
+.rules-mode-title { color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .02em; }
+.rules-choice { display: flex; align-items: flex-start; gap: 7px; padding: 5px 6px; border: 1px solid transparent; border-radius: 7px; font-size: 11.5px; line-height: 1.45; cursor: pointer; }
+.rules-choice:hover { background: var(--hover); }
+.rules-choice:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); background: var(--accent-soft); }
+.rules-choice input { flex: none; width: auto; margin: 1px 0 0; accent-color: var(--accent); }
+.rules-choice:has(input:disabled) { opacity: .55; cursor: default; }
+.rules-choice strong { font-weight: 600; }
+.rules-choice-note { color: var(--muted); font-size: 10.5px; }
+.rules-readonly-confirm { display: grid; gap: 6px; padding: 8px; border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line)); border-radius: 7px; background: color-mix(in srgb, var(--danger) 7%, var(--canvas)); }
+.rules-readonly-confirm p { margin: 0; color: var(--ink); font-size: 10.5px; line-height: 1.55; }
+.rules-readonly-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.rules-readonly-actions button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11px; }
+.rules-readonly-actions button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+#rules-readonly-confirm-button { border-color: color-mix(in srgb, var(--danger) 50%, var(--line)); color: var(--danger); font-weight: 600; }
+#rules-readonly-confirm-button:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.rules-auto-row { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 6px; padding: 3px 1px; border-top: 1px solid var(--line); font-size: 10.5px; }
+.rules-auto-row:first-child { border-top: 0; }
+.rules-auto-time { color: var(--muted); font: 10px var(--orca-font-mono, monospace); white-space: nowrap; }
+.rules-auto-op { color: var(--muted); white-space: nowrap; }
+.rules-auto-command { min-width: 0; color: var(--ink); font: 10.5px var(--orca-font-mono, monospace); overflow-wrap: anywhere; }
 .rules-note { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
 .rules-scope { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--canvas); }
 .rules-scope-value { font: 10.5px var(--orca-font-mono, monospace); overflow-wrap: anywhere; }

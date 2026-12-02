@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.41.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.43.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -255,8 +255,10 @@ composer with Alma's own title and message (command, risk level, what it may mod
 buttons:
 
 - **允许一次 / Allow** (`allow_once`) — this call only.
-- **始终允许** (`allow_always`) — also persists Alma's grant for that thread and command, so the
-  same call stops asking. This is the same grant Alma's desktop dialog writes.
+- **本会话始终允许** (`allow_always`) — also persists Alma's grant for that thread and command, so
+  the same call stops asking **in this thread**. This is the same grant Alma's desktop dialog
+  writes, and it is keyed per thread: the same command in another thread asks again. The label
+  says so, because the plugin's own project rules (below) are what carry across threads.
 - **拒绝 / Deny** (`deny`) — the tool call fails with `Command denied by user.` and the turn
   continues.
 
@@ -292,10 +294,12 @@ external helpers.
 
 Rules are scoped to the **normalized Alma service address, the project and the directory**. They
 are stored in the plugin's own `storage` under `alma.approval.rules.v3` as
-`services[scheme://host[:port][/prefix]].projects[workspaceId]`, with each rule recording the
-absolute `path` it was created for. The same `workspaceId` on another Alma instance never inherits
-them, and stores written before path binding existed (`v2`, context-free `pwd`; `v1`, workspace id
-only) are ignored rather than migrated or enabled. If Alma reports a different path for the project
+`services[scheme://host[:port][/prefix]].projects[workspaceId]`, with each project recording
+`enabled`, its `scope` (`rules` or `readonly`), its `rules`, and the bounded `autoCount` /
+`recentAuto` receipts. Each rule records the absolute `path` it was created for. The same
+`workspaceId` on another Alma instance never inherits them, and stores written before path binding
+existed (`v2`, context-free `pwd`; `v1`, workspace id only) are ignored rather than migrated or
+enabled; a project written before the scope existed is read as `rules`, never silently broadened. If Alma reports a different path for the project
 (moved or changed directory), the old rule is shown as **路径已变化**, matches nothing, and must be
 re-added; re-adding the operation refreshes the rule to the current path. Rules are not Alma grants,
 and the feature never writes `allow_always`, changes Alma settings or extends Alma's permissions.
@@ -329,6 +333,44 @@ is answered with exactly one `allow_once`, exactly as a catalog rule is, and a r
 returns that text immediately to manual approval. The rules tab lists stored commands with
 **记住的命令** and their full command, and **撤销** removes one.
 
+##### The two scopes
+
+0.43.0 separates *which requests the switch covers* from *whether the switch is on*. A project
+stores `scope` beside `enabled`:
+
+- **仅记住的命令** (`rules`, the default) — only the rules listed in the tab are matched: the fixed
+  read-only project commands and the exact command texts remembered from approval cards.
+- **Alma 判定的只读命令** (`readonly`) — any request that passes every safety gate below is
+  answered once, even when its exact command text was never saved. This is what makes routine
+  project work stop asking without having to remember each command by hand.
+
+`readonly` is opt-in and needs an explicit confirmation: the first click on the option only
+reveals what it will do, and nothing is written until **确认开启只读命令自动批准** is pressed. The
+handler also requires `confirmReadOnly: true`; a request without it is refused, so the panel
+cannot turn it on by accident. Turning it on also turns the project switch on, because a scope
+that is never applied would be misleading. Switching back to 仅记住的命令 needs no confirmation,
+narrows immediately, and a request that matched under the broader scope but commits after the
+switch is left to the person. **清除** resets both the rules and the scope, so re-enabling later
+starts from the narrow default rather than silently restoring the broad one.
+
+`readonly` does not skip a single safety gate: the request is still re-read from Alma's own
+pending list, the thread and its project are still read fresh, and it must still be local or
+`thread-send`, `bash`, type `warning`, risk `medium`, explicitly non-writing, and on the current
+service. It skips **only** the final exact-text test, because those gates are what qualify the
+request. This means its correctness depends on Alma's classification: a command Alma labels
+`medium` and non-writing but that in fact writes would be auto-approved. Treat it as trusting
+Alma's read-only analysis for this one project, not as a sandbox. Writes, high-risk requests,
+ACP tools, other origins, other projects and other Alma services keep asking.
+
+Every automatic approval is recorded as a bounded receipt under the project — a counter and the
+most recent entries (newest first, at most 20), each holding only the time, the operation id
+(a catalog id, `stored-command`, or `safe-readonly`) and the command flattened to one line and
+truncated to 160 characters. The full request body and message are never stored. A failed
+receipt write never undoes an approval Alma already accepted. The rules tab lists them as
+**最近的自动通过（累计 N 次，显示最近 M 条）**. Because a broad-scope approval happens before the
+card is drawn, that list is the after-the-fact record — check it if you want to know what was
+answered.
+
 When a request arrives on `/ws/handoff/tool-approvals` (or is found by the reconnect snapshot),
 the frame is treated only as a hint. The worker may answer it only when **all** of these hold:
 
@@ -353,17 +395,19 @@ the frame is treated only as a hint. The worker may answer it only when **all** 
   the same rule enabled on the same service, the same directory for an operation rule (or the
   same service and project for a stored command rule), and the same exact command — a revoke,
   disable, clear, path change or Alma address switch that landed after matching wins and leaves
-  the request to the person.
+  the request to the person. Under the `readonly` scope this re-read instead proves the switch is
+  still on, the scope is still `readonly`, and the project still has a verified absolute path; a
+  switch back to `rules` in the meantime also wins.
 
 A match posts exactly one `{action: 'allow_once'}` and removes the card; the worker announces
 `alma.approval.auto` and `alma.approval.resolved`. Duplicate `show` frames are answered once,
 the attempt count is capped, and a settled request is never redrawn. Anything unprovable — a
-missing thread, a thread with no workspace, a command outside the catalog, an ACP/script/channel
-request, a missing/`safe`/`high` risk, a missing non-write flag, a non-`warning` type, an unknown
-origin or a changed path — falls back to Alma's original manual approval. The panel separates
-**会被自动覆盖** (enabled, current path, local/thread-send, medium non-write, exact command) from
-**仍然需要人工处理** (everything else) so the person can see which routine request will be answered
-and which will still ask.
+missing thread, a thread with no workspace, a missing rule under the `rules` scope, an
+ACP/script/channel request, a missing/`safe`/`high` risk, a missing non-write flag, a
+non-`warning` type, an unknown origin or a changed path — falls back to Alma's original manual
+approval. The panel separates **会被自动覆盖** (enabled, current path, local/thread-send, medium
+non-write, plus the exact command under `rules`) from **仍然需要人工处理** (everything else) so the
+person can see which routine request will be answered and which will still ask.
 
 Ephemeral bookkeeping (pending lists, dedupe, attempts) is keyed by service + request. When the
 configured address changes, the worker closes the old sockets first, clears that state, posts
@@ -1294,6 +1338,52 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.43.0 — a wider approval scope, still gated
+
+- The project approval switch gained a **scope**. The default, **仅记住的命令** (`rules`), is
+  the previous behaviour: only the fixed read-only project commands and the exact command
+  texts remembered from cards are answered. The new **Alma 判定的只读命令** (`readonly`)
+  answers *any* request that passes every existing safety gate, without a stored rule, so a
+  project's routine work stops asking without remembering each command by hand.
+- The broader scope is opt-in behind a second confirmation. Choosing the radio only expands
+  the explanation; nothing is written until **确认开启只读命令自动批准** is pressed, and the
+  worker's `alma.approval.rules.scope` handler refuses a call without
+  `confirmReadOnly: true`. Enabling it also turns the project switch on, because a scope that
+  never applies would be misleading. Switching back to `rules` needs no confirmation and
+  takes effect immediately; **清除** resets the scope too, so re-enabling starts narrow.
+- It skips **only** the exact-text test. The request is still re-read from Alma's pending
+  list, its thread and project are still read fresh, and it must still be local or
+  `thread-send`, `bash`, type `warning`, risk `medium`, explicitly non-writing, and on the
+  current service. `commitApprovalMatch` re-reads the policy and refuses when the scope
+  changed, the project was disabled, or the service was switched — and still posts only
+  `allow_once`, never `allow_always`, and never touches Alma's grants or settings. Because
+  the broader scope trusts Alma's `medium`/non-write classification, a command Alma
+  misjudges as non-writing would be approved; the panel says so before it is enabled.
+- Every automatic approval now leaves a bounded receipt under the project: an `autoCount`
+  and up to 20 `recentAuto` entries holding only the time, the operation id (a catalog id,
+  `stored-command`, or `safe-readonly`) and the command flattened to one line and truncated
+  to 160 characters. A failed receipt write never undoes an approval Alma accepted. The rules
+  tab lists them as **最近的自动通过（累计 N 次，显示最近 M 条）**, which is the after-the-fact
+  record for approvals that happen before the card is drawn.
+- A store written before the scope existed reads as `rules`; nothing is silently broadened.
+  `alma.approval.auto` carries `ruleId: null` for the broader scope, since no rule matched.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **173 tests**, `orca plugin
+  check plugin` valid for 0.43.0, `tsc` clean, the startup harness **32 checks**, the live
+  browser harness **29 checks** against the local Alma (its own disposable project, archived
+  afterwards), and `npm --prefix bridge test` **26 tests** unchanged. The scope contract
+  covers the default, the required confirmation, invalid values, a cross-service refusal,
+  and that high-risk, write-classified, ACP, cron, dispatch, routed and forged requests all
+  stay manual in either scope.
+
+### 0.42.0 — verifying the dispatched model
+
+The bridge reads the thread back after a model-selected spawn, compares the recorded model
+(ignoring at most one provider prefix), and reports a genuine mismatch as an error that
+keeps the thread id, a failed read-back as unconfirmed, and adds the read-only
+`alma_bridge_info` for spotting a stale MCP process. The approval card labels Alma's own
+grant 「本会话始终允许」. Details are in [Optional MCP bridge](#optional-mcp-bridge-for-agents-orca-launches)
+and [Project approval rules](#project-approval-rules).
 
 ### 0.41.0 — model-selected MCP dispatch and board create, rename and delete
 
@@ -2785,7 +2875,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0` and `v0.41.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0` and `v0.42.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

@@ -219,6 +219,25 @@
           <input type="checkbox" id="rules-enabled">
           <span>启用本项目在当前 Alma 服务上的自动批准规则</span>
         </label>
+        <div id="rules-mode" class="rules-mode" hidden>
+          <span class="rules-mode-title">自动批准范围</span>
+          <label class="rules-choice">
+            <input type="radio" name="rules-auto-scope" id="rules-mode-rules" value="rules">
+            <span><strong>仅记住的命令</strong>（默认）<br><span class="rules-choice-note">只有下方列出的规则会被自动允许：固定的只读项目命令，以及你在审批卡片上记住的命令。</span></span>
+          </label>
+          <label class="rules-choice">
+            <input type="radio" name="rules-auto-scope" id="rules-mode-readonly" value="readonly">
+            <span><strong>Alma 判定的只读命令</strong><br><span class="rules-choice-note">任何通过安全门的 bash 请求都自动允许一次，不要求命令已出现在规则里。</span></span>
+          </label>
+          <div id="rules-readonly-confirm" class="rules-readonly-confirm" hidden>
+            <p>开启后，本项目里来源为本机交互或 thread-send（<code>alma thread send</code> / <code>spawn</code>）、工具为 bash、类型为 warning、Alma 分类为 medium 风险且 <code>mightModifyFiles: false</code>，并且插件回读 Alma 的待批行、线程与项目都一致的请求，会在你看到卡片之前被自动允许一次，即使你从未记住过它的命令文本。高风险、写入类、ACP 工具、外部渠道 / cron / dispatch / routed 来源以及其他项目的请求仍保持人工批准。</p>
+            <p>插件只发送 <code>allow_once</code>，不写入 Alma 的「始终允许」，也不改变 Alma 的安全设置；每次自动通过都会记录在下方「最近的自动通过」里。自动批准发生在你看到卡片之前，只能事后查看记录，请确认接受这一点；之后可随时切回「仅记住的命令」立即停止。</p>
+            <div class="rules-readonly-actions">
+              <button type="button" id="rules-readonly-cancel">取消</button>
+              <button type="button" id="rules-readonly-confirm-button">确认开启只读命令自动批准</button>
+            </div>
+          </div>
+        </div>
         <p class="rules-note">默认关闭；在审批卡片上「记住此命令，以后自动通过」会自动打开它。开启后，规则对本项目在当前服务上的<strong>所有开发线程</strong>生效（包括 <code>alma thread send</code> / <code>spawn</code> 发起的 thread-send 回合），不限于当前会话。Alma 原生的「本会话始终允许」只对当前线程有效，这些规则则跨会话、跨重启生效。目录类规则绑定 Alma 报告的绝对目录，项目移动后失效；从审批卡片记住的命令只匹配保存时的完整文本，项目路径变化不影响。切换 Alma 地址后，另一个服务上的同名项目不会继承这些规则。</p>
         <div id="rules-error" class="dialog-error" role="alert" hidden></div>
         <div class="project-field">
@@ -226,6 +245,10 @@
           <div id="rules-list" class="rules-list" role="list"></div>
         </div>
         <div id="rules-coverage" class="rules-coverage"></div>
+        <div class="project-field" id="rules-auto-field" hidden>
+          <span id="rules-auto-title">最近的自动通过</span>
+          <div id="rules-auto-log" class="rules-list" role="list"></div>
+        </div>
         <div class="project-field">
           <span>可添加的固定只读命令</span>
           <div id="rules-catalog" class="rules-list" role="list"></div>

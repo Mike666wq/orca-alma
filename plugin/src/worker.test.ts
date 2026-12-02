@@ -904,9 +904,16 @@ const approvalRuleRoutes = (
 type ApprovalStoredRule = string | { operation: string; path?: string } | { command: string; path?: string }
 // v3 stores the service, project and the absolute path each rule was created for. A project id alone
 // is never the key, and a rule without its own path cannot authorize anything. A command rule stores
-// the exact text; its path is display-only.
+// the exact text; its path is display-only. `scope` and the receipt fields are optional here so tests
+// that predate the broader scope keep testing the default `rules` shape.
 const approvalStorage = (
-  projects: Record<string, { enabled: boolean; rules: ApprovalStoredRule[] }>,
+  projects: Record<string, {
+    enabled: boolean
+    rules: ApprovalStoredRule[]
+    scope?: 'rules' | 'readonly'
+    autoCount?: number
+    recentAuto?: { at: number; operation: string; command: string }[]
+  }>,
   service = approvalService
 ) => ({
   'alma.approval.rules.v3': {
@@ -915,6 +922,9 @@ const approvalStorage = (
       [service]: {
         projects: Object.fromEntries(Object.entries(projects).map(([id, project]) => [id, {
           enabled: project.enabled,
+          ...(project.scope ? { scope: project.scope } : {}),
+          ...(project.autoCount !== undefined ? { autoCount: project.autoCount } : {}),
+          ...(project.recentAuto ? { recentAuto: project.recentAuto } : {}),
           rules: project.rules.map((rule, index) => ({
             id: `rule-${id}-${index}`,
             ...(typeof rule === 'string'
@@ -1639,6 +1649,234 @@ test('a tampered store keeps only well-formed command rows and never derives com
     { requestId: 'tool-approval-38-a', response: { action: 'allow_once' } },
     { requestId: 'tool-approval-38-e', response: { action: 'allow_once' } }
   ])
+})
+
+// The expanded scope: instead of requiring the exact text of a stored rule, `readonly` answers any
+// request that still passes every safety gate (authoritative row, local origin, bash, warning, medium,
+// non-write) in a project with a verified path. Nothing here skips the gates; these tests prove that.
+test('the approval scope defaults to stored rules and read-only needs an explicit confirmation', async () => {
+  const entry = await mount(approvalRuleRoutes())
+  const initial = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(initial.scope, 'rules')
+  assert.equal(initial.autoCount, 0)
+  assert.deepEqual(initial.recentAuto, [])
+  const broadcasts = posts(entry, 'alma.approval.rules.changed').length
+  // One click alone must never widen the scope, and a truthy string is not a confirmation.
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'readonly' })
+      .catch((error: Error) => error.message),
+    '开启只读命令自动批准需要先确认风险'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'readonly', confirmReadOnly: bad<boolean>('yes') })
+      .catch((error: Error) => error.message),
+    '开启只读命令自动批准需要先确认风险'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: bad<'rules'>('everything') })
+      .catch((error: Error) => error.message),
+    '自动批准范围无效'
+  )
+  assert.equal(posts(entry, 'alma.approval.rules.changed').length, broadcasts)
+  const confirmed = await entry.worker.request('alma.approval.rules.scope', {
+    workspaceId: 'w1', scope: 'readonly', confirmReadOnly: true
+  })
+  assert.equal(confirmed.scope, 'readonly')
+  // A scope with the master switch off would cover nothing, so confirming also turns it on.
+  assert.equal(confirmed.enabled, true)
+  assert.equal(posts(entry, 'alma.approval.rules.changed').length, broadcasts + 1)
+  assert.equal(storedProject(entry).scope, 'readonly')
+  assert.equal(storedProject(entry).enabled, true)
+  // Narrowing is immediate and needs no confirmation; it leaves the switch as it is.
+  const narrowed = await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'rules' })
+  assert.equal(narrowed.scope, 'rules')
+  assert.equal(narrowed.enabled, true)
+  assert.equal(storedProject(entry).scope, 'rules')
+  // Writes still refuse a stale service and an unknown project.
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.scope', {
+      workspaceId: 'w1', scope: 'rules', service: 'http://other.test'
+    }).catch((error: Error) => error.message),
+    'Alma 服务地址已更改，请重新打开项目后再修改规则'
+  )
+  assert.equal(
+    await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w9', scope: 'rules' })
+      .catch((error: Error) => error.message),
+    '项目不存在或已被删除'
+  )
+  // Revoking everything returns the project to the narrow default, so re-enabling later cannot
+  // silently restore a broad scope the person has forgotten about.
+  await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'readonly', confirmReadOnly: true })
+  const cleared = await entry.worker.request('alma.approval.rules.clear', { workspaceId: 'w1' })
+  assert.equal(cleared.enabled, false)
+  assert.equal(cleared.scope, 'rules')
+  assert.equal(storedProject(entry).scope, 'rules')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('the read-only scope answers any safe local bash request with one allow_once and one receipt', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, scope: 'readonly', rules: [] } })
+  })
+  const socket = approvalSocket()
+  // None of these appears in a stored rule: the exact-text requirement is what this scope removes.
+  const commands = [
+    '/usr/bin/git status --short',
+    '/bin/cat /etc/hosts',
+    `/bin/ls -la ${approvalOtherPath}`
+  ]
+  showApproval(socket, pending, bashApproval('tool-approval-40-a', 't1', commands[0]))
+  showApproval(socket, pending, bashApproval('tool-approval-40-b', 't3', commands[1], { source: 'thread-send', isSubagent: false }))
+  showApproval(socket, pending, bashApproval('tool-approval-40-c', 't4', commands[2]))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [
+    { requestId: 'tool-approval-40-a', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-40-b', response: { action: 'allow_once' } },
+    { requestId: 'tool-approval-40-c', response: { action: 'allow_once' } }
+  ])
+  const auto = posts(entry, 'alma.approval.auto').map(raw => JSON.parse(raw))
+  assert.deepEqual(auto.map(row => [row.requestId, row.ruleId, row.operation, row.ok]), [
+    ['tool-approval-40-a', null, 'safe-readonly', true],
+    ['tool-approval-40-b', null, 'safe-readonly', true],
+    ['tool-approval-40-c', null, 'safe-readonly', true]
+  ])
+  assert.equal(entry.calls.some(call => JSON.stringify(call.body || '').includes('allow_always')), false)
+  // The receipts are durable in the project state, newest first, and hold no message or title.
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.autoCount, 3)
+  assert.deepEqual(state.recentAuto.map(record => record.operation), ['safe-readonly', 'safe-readonly', 'safe-readonly'])
+  assert.deepEqual(state.recentAuto.map(record => record.command), [commands[2], commands[1], commands[0]])
+  assert.deepEqual(Object.keys(state.recentAuto[0]).sort(), ['at', 'command', 'operation'])
+})
+
+test('the read-only scope still leaves high risk, writes, ACP and external origins to a person', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, scope: 'readonly', rules: [] } })
+  })
+  const socket = approvalSocket()
+  const command = '/usr/bin/git status'
+  showApproval(socket, pending, bashApproval('tool-approval-41-a', 't1', command, { riskLevel: 'high' }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-b', 't1', command, { mightModifyFiles: true }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-c', 't1', command, { riskLevel: undefined }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-d', 't1', command, { source: 'cron' }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-e', 't1', command, { source: 'dispatch' }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-f', 't1', command, { source: 'routed' }))
+  showApproval(socket, pending, bashApproval('tool-approval-41-g', 't1', command, { source: 'window' }))
+  showApproval(socket, pending, { ...bashApproval('tool-approval-41-h', 't1', command), source: 'acp' })
+  showApproval(socket, pending, { ...bashApproval('tool-approval-41-i', 't1', command), type: 'danger' })
+  // A thread with no project proves no project scope.
+  showApproval(socket, pending, bashApproval('tool-approval-41-j', 't2', command))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  assert.deepEqual(posts(entry, 'alma.approval.auto'), [])
+  assert.equal(posts(entry, 'alma.approval.show').length, 10)
+  // A frame may claim anything; the authoritative pending row still decides.
+  const forged = bashApproval('tool-approval-41-k', 't1', command, { riskLevel: 'high' })
+  pending.push(forged)
+  socket.emitFrame({ type: 'show', request: { ...forged, metadata: { ...forged.metadata, riskLevel: 'medium' } } })
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry), [])
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.autoCount, 0)
+  assert.deepEqual(state.recentAuto, [])
+})
+
+test('switching back to stored rules or turning the switch off stops read-only auto-approval', async () => {
+  const pending: any[] = []
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, scope: 'readonly', rules: [] } })
+  })
+  const socket = approvalSocket()
+  const command = '/usr/bin/git status'
+  showApproval(socket, pending, bashApproval('tool-approval-42-a', 't1', command))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+  // Narrowing the scope wins for the next request.
+  await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'rules' })
+  showApproval(socket, pending, bashApproval('tool-approval-42-b', 't1', command))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+  // Turning the master switch off does the same even in the broader scope.
+  await entry.worker.request('alma.approval.rules.scope', { workspaceId: 'w1', scope: 'readonly', confirmReadOnly: true })
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: false })
+  showApproval(socket, pending, bashApproval('tool-approval-42-c', 't1', command))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 1)
+  assert.equal(posts(entry, 'alma.approval.auto').length, 1)
+  // Turning it back on resumes the stored scope.
+  await entry.worker.request('alma.approval.rules.enable', { workspaceId: 'w1', enabled: true })
+  showApproval(socket, pending, bashApproval('tool-approval-42-d', 't1', command))
+  await sleep(15)
+  assert.deepEqual(approvalPosts(entry).map((post: any) => post.requestId), ['tool-approval-42-a', 'tool-approval-42-d'])
+})
+
+test('automatic approval receipts are one line, bounded, capped and sanitized on read', async () => {
+  const pending: any[] = []
+  const long = 'echo ' + 'x'.repeat(400)
+  const multi = 'echo first\nrm -rf /tmp/nothing'
+  const entry = await mount(approvalRuleRoutes(pending), {}, {
+    storage: approvalStorage({ w1: { enabled: true, scope: 'readonly', rules: [] } })
+  })
+  const socket = approvalSocket()
+  showApproval(socket, pending, bashApproval('tool-approval-43-a', 't1', long))
+  showApproval(socket, pending, bashApproval('tool-approval-43-b', 't1', multi))
+  await sleep(15)
+  assert.equal(approvalPosts(entry).length, 2)
+  const state = await entry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(state.autoCount, 2)
+  const [newest, oldest] = state.recentAuto
+  assert.equal(newest.command, 'echo first rm -rf /tmp/nothing')
+  assert.equal(oldest.command.length, 160)
+  assert.ok(oldest.command.endsWith('…'))
+  assert.equal(oldest.command.includes('\n'), false)
+  // The live event still carries the full command; only the stored receipt is shortened.
+  const auto = posts(entry, 'alma.approval.auto').map(raw => JSON.parse(raw))
+  assert.equal(auto[0].command, long)
+
+  // A store written by something else is data, not instruction: bad rows are dropped, the log is
+  // capped, control characters are flattened again, and an unknown scope is never broadened.
+  const tampered = [
+    { at: 5, operation: 'safe-readonly', command: 'line one\nline two' },
+    { at: -1, operation: 'safe-readonly', command: 'bad time' },
+    { at: 5, operation: 'not an operation!', command: 'bad operation' },
+    { at: 5, operation: 'safe-readonly', command: '   ' },
+    { at: 5, operation: 'safe-readonly', command: 'control\u0000char' },
+    'not a row',
+    ...Array.from({ length: 25 }, (_, index) => ({ at: 100 + index, operation: 'stored-command', command: `cmd-${index}` }))
+  ]
+  const tamperedEntry = await mount(approvalRuleRoutes(), {}, {
+    storage: {
+      'alma.approval.rules.v3': {
+        version: 3,
+        services: {
+          [approvalService]: {
+            projects: {
+              w1: {
+                enabled: true,
+                scope: 'everything',
+                autoCount: bad<number>('12'),
+                recentAuto: tampered,
+                rules: [],
+                updatedAt: 1
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+  const read = await tamperedEntry.worker.request('alma.approval.rules', { workspaceId: 'w1' })
+  assert.equal(read.scope, 'rules')
+  assert.equal(read.autoCount, 12)
+  assert.equal(read.recentAuto.length, 20)
+  assert.equal(read.recentAuto[0].command, 'line one line two')
+  assert.equal(read.recentAuto[1].command, 'control char')
+  // The first 18 well-formed generated rows fill the rest of the 20-row cap.
+  assert.equal(read.recentAuto.at(-1)?.command, 'cmd-17')
+  assert.deepEqual(read.recentAuto.map(record => record.command).includes('bad time'), false)
+  assert.deepEqual(tamperedEntry.worker.refusals, [])
 })
 
 test('alma.questions maps pending user questions, skipping ones that cannot be answered', async () => {

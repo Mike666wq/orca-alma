@@ -60,7 +60,7 @@ const shim = (mode, config = {}) => `(() => {
   ${mode === 'project' ? `
   // The project's approval rules as the worker stores them: one service, one project, one verified
   // absolute path. The two commands are the fixed catalog rendered for that path.
-  const approvalRules = { enabled: false, rules: [] }
+  const approvalRules = { enabled: false, scope: 'rules', autoCount: 0, recentAuto: [], rules: [] }
   const approvalService = 'http://127.0.0.1:23001'
   const approvalPath = '/tmp/smoke-project'
   const approvalCommand = \`/bin/ls -la '\${approvalPath}'\`
@@ -68,6 +68,9 @@ const shim = (mode, config = {}) => `(() => {
   const rulesState = () => ({
     service: approvalService, workspaceId: 'w1', workspaceName: 'Smoke project', workspacePath: approvalPath,
     enabled: approvalRules.enabled,
+    scope: approvalRules.scope,
+    autoCount: approvalRules.autoCount,
+    recentAuto: approvalRules.recentAuto.map(record => ({ ...record })),
     rules: approvalRules.rules.map(rule => {
       const command = rule.kind === 'command'
       return {
@@ -88,6 +91,13 @@ const shim = (mode, config = {}) => `(() => {
     approvalRules.rules.push({ id: 'rule-smoke-cmd-1', kind: 'command', command })
     approvalRules.enabled = true
     for (const fn of listeners.get('alma.approval.rules.changed') || []) fn(rulesState())
+  }
+  // The worker persists each automatic approval before announcing it; mirror that so a later write
+  // response (which carries the stored receipts) does not lose it.
+  window.__smoke.recordAuto = record => {
+    approvalRules.autoCount += 1
+    approvalRules.recentAuto.unshift({ at: 1700000400000, operation: record.operation, command: record.command })
+    for (const fn of listeners.get('alma.approval.auto') || []) fn(record)
   }
   ` : ''}
   ${mode === 'plan' ? `
@@ -238,8 +248,17 @@ const shim = (mode, config = {}) => `(() => {
           approvalRules.enabled = input.enabled
           return rulesState()
         }
+        if (name === 'alma.approval.rules.scope') {
+          if (!input?.service) throw new Error('smoke: rules scope without a service')
+          if (input.scope === 'readonly' && input.confirmReadOnly !== true) throw new Error('开启只读命令自动批准需要先确认风险')
+          if (input.scope !== 'rules' && input.scope !== 'readonly') throw new Error('自动批准范围无效')
+          approvalRules.scope = input.scope
+          if (input.scope === 'readonly') approvalRules.enabled = true
+          return rulesState()
+        }
         if (name === 'alma.approval.rules.clear') {
           approvalRules.enabled = false
+          approvalRules.scope = 'rules'
           approvalRules.rules = []
           return rulesState()
         }
@@ -1911,6 +1930,17 @@ async function checkRules() {
       fail('rules were enabled without the person turning them on')
       return
     }
+    // The default scope is the narrow one: only stored rules, and no risk confirmation is showing.
+    const defaultScope = await page.evaluate(() => ({
+      hidden: document.querySelector('#rules-mode')?.hidden,
+      rules: document.querySelector('#rules-mode-rules')?.checked,
+      readonly: document.querySelector('#rules-mode-readonly')?.checked,
+      confirm: document.querySelector('#rules-readonly-confirm')?.hidden
+    }))
+    if (defaultScope.hidden || !defaultScope.rules || defaultScope.readonly || !defaultScope.confirm) {
+      fail(`unexpected default scope ${JSON.stringify(defaultScope)}`)
+      return
+    }
     // The catalog holds exactly the two fixed absolute-path reads; git and arbitrary commands are
     // never offered, and the full command is visible and copyable for use in a thread.
     const catalog = await page.textContent('#rules-catalog')
@@ -1973,6 +2003,72 @@ async function checkRules() {
       fail('a broadcast from another service replaced the rules shown')
       return
     }
+    // Choosing the broader scope only arms an explanation; no request is made until the second,
+    // explicit confirmation, and cancel puts the radio back without writing anything.
+    await page.check('#rules-mode-readonly')
+    const armed = await page.evaluate(() => ({
+      confirm: document.querySelector('#rules-readonly-confirm')?.hidden,
+      readonly: document.querySelector('#rules-mode-readonly')?.checked,
+      scopes: (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.scope').length
+    }))
+    if (armed.confirm || !armed.readonly || armed.scopes !== 0) {
+      fail(`the broader scope was written or not confirmed before the second click ${JSON.stringify(armed)}`)
+      return
+    }
+    await page.click('#rules-readonly-cancel')
+    const cancelled = await page.evaluate(() => ({
+      confirm: document.querySelector('#rules-readonly-confirm')?.hidden,
+      rules: document.querySelector('#rules-mode-rules')?.checked,
+      scopes: (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.scope').length
+    }))
+    if (!cancelled.confirm || !cancelled.rules || cancelled.scopes !== 0) {
+      fail(`cancelling the broader scope did not restore the default ${JSON.stringify(cancelled)}`)
+      return
+    }
+    await page.check('#rules-mode-readonly')
+    await page.click('#rules-readonly-confirm-button')
+    const broadened = await page.waitForFunction(() => {
+      const scope = (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.scope')
+      return scope.length === 1 && scope[0][1]?.scope === 'readonly' && scope[0][1]?.confirmReadOnly === true &&
+        scope[0][1]?.service === 'http://127.0.0.1:23001' &&
+        document.querySelector('#rules-readonly-confirm')?.hidden &&
+        document.querySelector('#rules-mode-readonly')?.checked &&
+        (document.querySelector('#rules-coverage')?.textContent || '').includes('Alma 判定的只读命令')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!broadened) {
+      fail('confirming the broader scope did not post confirmReadOnly and show its coverage')
+      return
+    }
+    // A live automatic approval shows in the receipt list, with no message or title copied in.
+    await page.evaluate(() => window.__smoke.recordAuto({
+      service: 'http://127.0.0.1:23001', requestId: 'tool-approval-smoke-readonly', workspaceId: 'w1',
+      ruleId: null, operation: 'safe-readonly', command: '/usr/bin/git status', ok: true
+    }))
+    const receipt = await page.waitForFunction(() => {
+      const text = document.querySelector('#rules-auto-log')?.textContent || ''
+      const title = document.querySelector('#rules-auto-title')?.textContent || ''
+      return text.includes('/usr/bin/git status') && text.includes('只读范围') && title.includes('累计 1 次') &&
+        !document.querySelector('#rules-auto-field')?.hidden &&
+        (document.querySelector('#feedback')?.textContent || '').includes('已按项目规则自动批准：/usr/bin/git status')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!receipt) {
+      fail('the automatic approval was not added to the recent receipts list')
+      return
+    }
+    // Switching back narrows immediately: the next requests need a stored rule again.
+    await page.check('#rules-mode-rules')
+    const narrowed = await page.waitForFunction(() => {
+      const scope = (window.__smoke.requests() || []).filter(([name]) => name === 'alma.approval.rules.scope')
+      const coverage = document.querySelector('#rules-coverage')?.textContent || ''
+      return scope.length === 2 && scope[1][1]?.scope === 'rules' && scope[1][1]?.confirmReadOnly === undefined &&
+        document.querySelector('#rules-mode-rules')?.checked &&
+        !coverage.includes('Alma 判定的只读命令') && coverage.includes('会被自动覆盖') &&
+        (document.querySelector('#rules-auto-log')?.textContent || '').includes('/usr/bin/git status')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!narrowed) {
+      fail('switching back to stored rules did not narrow the coverage while keeping the receipts')
+      return
+    }
     // The auto-approval feedback names the exact command that was answered.
     await page.evaluate(command => window.__smoke.pushEvent('alma.approval.auto', {
       service: 'http://127.0.0.1:23001', requestId: 'tool-approval-smoke', workspaceId: 'w1',
@@ -2016,7 +2112,7 @@ async function checkRules() {
       fail('revoking a remembered command did not post its id')
       return
     }
-    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, auto feedback names the command, and a remembered command lists by exact text and revokes`)
+    console.log(`ok    ${label}: scope is service+project+path, only fixed absolute-path reads are offered, add/enable/revoke carry the service, covered and manual cases are separated, foreign broadcasts are ignored, the broad scope needs two clicks and cancels cleanly, switching back narrows while keeping receipts, auto feedback names the command, and a remembered command lists by exact text and revokes`)
   } finally {
     if (errors.length) {
       failed = true

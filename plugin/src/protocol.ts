@@ -646,6 +646,23 @@ export type AlmaApprovalRule = {
   createdAt: number
 }
 
+// How much a project's automatic approval covers. `rules` is the default: only the rules listed
+// below are matched. `readonly` additionally answers any request that passes every safety gate
+// (local origin, bash, warning, medium risk, explicit non-write, authoritative re-read) even when its
+// exact command text was never saved. It is opt-in with an explicit confirmation and still only ever
+// posts `allow_once`.
+export type AlmaApprovalScope = 'rules' | 'readonly'
+
+// One automatic approval this project's policy performed, kept as a bounded, display-only receipt.
+// `command` is already flattened to one line and truncated by the worker; the full request body and
+// message are never stored.
+export type AlmaApprovalAutoRecord = {
+  at: number
+  // A catalog operation id, `stored-command`, or `safe-readonly` for the broader scope.
+  operation: string
+  command: string
+}
+
 export type AlmaApprovalRules = {
   // Normalized service address (`scheme://host[:port][/prefix]`) this state belongs to.
   service: string
@@ -654,6 +671,12 @@ export type AlmaApprovalRules = {
   // Alma's current verified absolute path for the project; every operation command embeds it.
   workspacePath: string
   enabled: boolean
+  // Which requests the switch covers; defaults to `rules` (the stored rules only).
+  scope: AlmaApprovalScope
+  // Total automatic approvals this project's policy has performed, and the most recent receipts
+  // (bounded by the worker, newest first).
+  autoCount: number
+  recentAuto: AlmaApprovalAutoRecord[]
   rules: AlmaApprovalRule[]
   operations: AlmaApprovalOperation[]
   updatedAt: number | null
@@ -670,11 +693,12 @@ export type AlmaApprovalRemember = {
 }
 
 // Posted when a pending request matched a rule: `ok` says whether Alma accepted the one-time allow.
+// `ruleId` is null for the broader read-only scope, which matches without a stored rule.
 export type AlmaApprovalAuto = {
   service: string
   requestId: string
   workspaceId: string
-  ruleId: string
+  ruleId: string | null
   operation: string
   command: string
   ok: boolean
@@ -913,6 +937,13 @@ export type AlmaRequests = {
   }
   'alma.approval.rule.remove': { input: { workspaceId: string; ruleId: string; service?: string }; output: AlmaApprovalRules }
   'alma.approval.rules.enable': { input: { workspaceId: string; enabled: boolean; service?: string }; output: AlmaApprovalRules }
+  // Change what the switch covers. Turning `readonly` on must carry `confirmReadOnly: true` from the
+  // panel's second confirmation; turning it back to `rules` needs no confirmation and takes effect
+  // immediately. Enabling `readonly` also turns the project's switch on.
+  'alma.approval.rules.scope': {
+    input: { workspaceId: string; scope: AlmaApprovalScope; confirmReadOnly?: boolean; service?: string }
+    output: AlmaApprovalRules
+  }
   'alma.approval.rules.clear': { input: { workspaceId: string; service?: string }; output: AlmaApprovalRules }
   'alma.questions': { input: Record<string, never>; output: AlmaQuestionRequest[] }
   'alma.question.respond': {

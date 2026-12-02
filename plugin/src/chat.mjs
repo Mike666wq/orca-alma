@@ -1083,11 +1083,28 @@ async function copyRuleCommand(command) {
   }
 }
 
-// Approval rules: the plugin's own, service+project+directory-scoped allowlist for two fixed,
-// read-only commands whose operand is the project's verified absolute path. Every row is a rule the
-// worker can prove belongs to this project and this directory on the configured Alma address; nothing
-// here changes Alma's own permissions, and each auto-approval only answers the single request it
-// matched. The panel also says, in plain words, what is covered and what still needs a person.
+// Approval rules: the plugin's own, service+project+directory-scoped policy. Its switch covers either
+// only the stored rules (the default) or, when the person confirms the broader scope, any request
+// that passes the same safety gates. Every row is provable against Alma's own workspace and pending
+// list; nothing here changes Alma's permissions, and each auto-approval only answers the single
+// request it matched. The panel says, in plain words, what is covered and what still needs a person,
+// and lists the recent automatic approvals kept by the worker.
+const approvalAutoOperationLabels = { 'safe-readonly': '只读范围', 'stored-command': '记住的命令' }
+const approvalScopeOf = rules => (rules?.scope === 'readonly' ? 'readonly' : 'rules')
+function approvalAutoOperationLabel(operation) {
+  return approvalAutoOperationLabels[operation] || (operation ? `固定命令 ${operation}` : '自动通过')
+}
+// Same defensive shape as the worker's receipt: one line, bounded, never markup.
+function approvalAutoText(command) {
+  const flat = String(command ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  return flat.length > 200 ? `${flat.slice(0, 199)}…` : flat
+}
+function approvalAutoTime(at) {
+  const date = new Date(Number(at))
+  if (!Number.isFinite(date.getTime())) return ''
+  const pad = value => String(value).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
 function renderRules() {
   const dialogState = state.projectDialog
   const rules = dialogState.rules
@@ -1113,6 +1130,23 @@ function renderRules() {
   const error = $('rules-error')
   error.textContent = dialogState.rulesError
   error.hidden = !dialogState.rulesError
+  // Scope radios: choosing the broader "read-only" scope only arms a confirmation; the risk text is
+  // displayed and nothing is written until the person presses the confirm button a second time.
+  const mode = $('rules-mode')
+  const rulesChoice = $('rules-mode-rules')
+  const readonlyChoice = $('rules-mode-readonly')
+  const confirm = $('rules-readonly-confirm')
+  const confirming = Boolean(rules && dialogState.rulesScopeConfirm)
+  if (mode) mode.hidden = !rules
+  if (rulesChoice) {
+    rulesChoice.checked = Boolean(rules) && approvalScopeOf(rules) !== 'readonly' && !confirming
+    rulesChoice.disabled = !rules || busy
+  }
+  if (readonlyChoice) {
+    readonlyChoice.checked = Boolean(rules) && (approvalScopeOf(rules) === 'readonly' || confirming)
+    readonlyChoice.disabled = !rules || busy
+  }
+  if (confirm) confirm.hidden = !confirming
   const list = $('rules-list')
   const catalog = $('rules-catalog')
   const coverage = $('rules-coverage')
@@ -1121,6 +1155,10 @@ function renderRules() {
     list.replaceChildren(...(text ? [make('div', text, 'rules-empty')] : []))
     catalog.replaceChildren()
     if (coverage) coverage.replaceChildren()
+    const autoField = $('rules-auto-field')
+    const autoLog = $('rules-auto-log')
+    if (autoField) autoField.hidden = true
+    if (autoLog) autoLog.replaceChildren()
     return
   }
   const commandLine = command => {
@@ -1193,10 +1231,14 @@ function renderRules() {
   if (!coverage) return
   const active = rules.rules.filter(rule => rule.kind === 'command' || rule.pathMatches)
   const remembered = active.filter(rule => rule.kind === 'command').length
+  const readonlyScope = rules.enabled && approvalScopeOf(rules) === 'readonly'
   const covered = make('div', '', 'rules-coverage-block')
-  covered.append(make('strong', rules.enabled && active.length ? '会被自动覆盖' : '当前没有自动覆盖', 'rules-coverage-title'))
+  covered.append(make('strong', readonlyScope || (rules.enabled && active.length) ? '会被自动覆盖' : '当前没有自动覆盖', 'rules-coverage-title'))
   if (!rules.enabled) {
     covered.append(make('p', '总开关已关闭：即使命令与下面的规则完全一致，所有审批仍会留给你。', 'rules-note'))
+  } else if (readonlyScope) {
+    covered.append(make('p', '范围「Alma 判定的只读命令」：只要请求来自本机交互或 thread-send（alma thread send / spawn）、工具为 bash、类型为 warning、Alma 分类为 medium 且 mightModifyFiles: false，并且插件回读 Alma 的待批行、线程与项目一致，就会自动 allow_once——不要求命令文本出现在下面的规则里。', 'rules-note'))
+    covered.append(make('p', active.length ? `下面 ${active.length} 条规则仍然有效，但在这个范围下不再是自动批准的必要条件。` : '当前没有规则；自动批准完全依赖上面的安全门。', 'rules-note'))
   } else if (!active.length) {
     covered.append(make('p', '还没有绑定当前目录的规则：所有审批都会留给你。', 'rules-note'))
   } else {
@@ -1210,8 +1252,29 @@ function renderRules() {
   }
   const manual = make('div', '', 'rules-coverage-block')
   manual.append(make('strong', '仍然需要人工处理', 'rules-coverage-title'))
-  manual.append(make('p', '与已记住命令不逐字节相同的任何命令（多一个空格、换行、前后缀、脚本、管道）、目录类规则中路径已变化的命令、其他项目或其他 Alma 服务、外部渠道 / cron / dispatch / routed 来源、高风险或写入类请求，以及总开关关闭时的全部请求。', 'rules-note'))
+  manual.append(make('p', readonlyScope
+    ? '高风险或写入类请求（riskLevel 不是 medium，或 mightModifyFiles 为 true）、ACP 工具、外部渠道 / cron / dispatch / routed 来源、其他项目或其他 Alma 服务、无法回读 Alma 权威待批行或线程/项目不一致的请求，以及总开关关闭时的全部请求。'
+    : '与已记住命令不逐字节相同的任何命令（多一个空格、换行、前后缀、脚本、管道）、目录类规则中路径已变化的命令、其他项目或其他 Alma 服务、外部渠道 / cron / dispatch / routed 来源、高风险或写入类请求，以及总开关关闭时的全部请求。', 'rules-note'))
   coverage.replaceChildren(covered, manual)
+  const autoField = $('rules-auto-field')
+  const autoLog = $('rules-auto-log')
+  if (autoField && autoLog) {
+    const recent = Array.isArray(rules.recentAuto) ? rules.recentAuto : []
+    const total = Number(rules.autoCount) || 0
+    autoField.hidden = !total && !recent.length
+    const title = $('rules-auto-title')
+    if (title) title.textContent = total ? `最近的自动通过（累计 ${total} 次，显示最近 ${recent.length} 条）` : '最近的自动通过'
+    autoLog.replaceChildren(...recent.map(record => {
+      const operation = typeof record?.operation === 'string' ? record.operation : ''
+      const row = make('div', '', 'rules-auto-row')
+      row.append(
+        make('span', approvalAutoTime(record?.at), 'rules-auto-time'),
+        make('span', approvalAutoOperationLabel(operation), 'rules-auto-op'),
+        make('code', approvalAutoText(record?.command), 'rules-auto-command')
+      )
+      return row
+    }))
+  }
 }
 
 async function loadRules(id) {
@@ -1270,6 +1333,22 @@ async function writeRules(request, input, feedback) {
 const addRule = operation => writeRules('alma.approval.rule.add', { operation }, '已添加批准规则')
 const removeRule = ruleId => writeRules('alma.approval.rule.remove', { ruleId }, '已撤销批准规则')
 const toggleRulesEnabled = enabled => writeRules('alma.approval.rules.enable', { enabled }, enabled ? '已启用批准规则' : '已关闭批准规则')
+// First click arms the risk explanation; only the explicit confirm button writes the broader scope.
+function chooseRulesScope(scope, confirmed = false) {
+  const dialogState = state.projectDialog
+  if (!dialogState.rules || dialogState.rulesBusy) return
+  if (scope === 'readonly' && !confirmed) {
+    dialogState.rulesScopeConfirm = true
+    renderRules()
+    return
+  }
+  dialogState.rulesScopeConfirm = false
+  void writeRules(
+    'alma.approval.rules.scope',
+    scope === 'readonly' ? { scope: 'readonly', confirmReadOnly: true } : { scope: 'rules' },
+    scope === 'readonly' ? '已开启「Alma 判定的只读命令」自动批准' : '已改为仅记住的命令，其他命令不再自动通过'
+  )
+}
 
 function openProjectDialog(tab = 'card') {
   const id = currentProjectId()
@@ -1298,6 +1377,7 @@ function openProjectDialog(tab = 'card') {
   dialogState.rulesLoading = false
   dialogState.rulesError = ''
   dialogState.rulesBusy = ''
+  dialogState.rulesScopeConfirm = false
   dialogState.saving = false
   if (changed) {
     $('project-title').textContent = projectFor(id)?.name || '项目'
@@ -6790,6 +6870,17 @@ $('tab-rules').onclick = () => {
   else renderRules()
 }
 $('rules-enabled').onchange = event => void toggleRulesEnabled(event.target.checked)
+$('rules-mode-rules').onchange = () => {
+  if ($('rules-mode-rules').checked) chooseRulesScope('rules')
+}
+$('rules-mode-readonly').onchange = () => {
+  if ($('rules-mode-readonly').checked) chooseRulesScope('readonly')
+}
+$('rules-readonly-cancel').onclick = () => {
+  state.projectDialog.rulesScopeConfirm = false
+  renderRules()
+}
+$('rules-readonly-confirm-button').onclick = () => chooseRulesScope('readonly', true)
 const copyRule = event => {
   const copy = event.target.closest('.rules-copy')
   if (!copy) return false
@@ -6941,12 +7032,29 @@ host.plugin.on('alma.approval.rules.changed', rules => {
   if (dialogState.rules?.service && dialogState.rules.service !== rules.service) return
   dialogState.rules = rules
   dialogState.rulesError = ''
+  // The worker has just confirmed the stored scope, so any pending confirmation is stale.
+  dialogState.rulesScopeConfirm = false
   renderRules()
 })
 // A request answered by a project rule leaves the pending list; say which rule acted and why not.
+// A successful one is also appended to the open project's receipt list, so it remains visible without
+// waiting for a reload; the worker keeps the durable, bounded copy.
 host.plugin.on('alma.approval.auto', result => {
   if (!result?.requestId) return
   if (state.approvals.delete(result.requestId)) renderApprovals()
+  if (result.ok === true) {
+    const dialogState = state.projectDialog
+    const rules = dialogState.rules
+    if (rules && rules.service === result.service && rules.workspaceId === result.workspaceId) {
+      rules.autoCount = (Number(rules.autoCount) || 0) + 1
+      rules.recentAuto = [{
+        at: Date.now(),
+        operation: typeof result.operation === 'string' ? result.operation : 'safe-readonly',
+        command: approvalAutoText(result.command)
+      }, ...(Array.isArray(rules.recentAuto) ? rules.recentAuto : [])].slice(0, 20)
+      renderRules()
+    }
+  }
   showFeedback(
     result.ok ? `已按项目规则自动批准：${result.command}` : `项目规则未能自动批准：${result.error || '未知原因'}`,
     !result.ok
