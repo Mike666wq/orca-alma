@@ -564,11 +564,13 @@ function renderProjectAgents() {
   const clis = $('agent-clis')
   const profiles = $('agent-profiles')
   const running = $('agent-running')
+  const recent = $('agent-recent')
   if (state.projectDialog.agentsError) {
     stats.replaceChildren()
     clis.replaceChildren(make('div', state.projectDialog.agentsError, 'nav-empty project-error'))
     profiles.replaceChildren()
     running.replaceChildren()
+    recent.replaceChildren()
     return
   }
   if (!data) {
@@ -576,6 +578,7 @@ function renderProjectAgents() {
     clis.replaceChildren()
     profiles.replaceChildren()
     running.replaceChildren()
+    recent.replaceChildren()
     return
   }
   const tile = (label, value) => {
@@ -616,6 +619,21 @@ function renderProjectAgents() {
     return row
   })
   running.replaceChildren(...(runningRows.length ? runningRows : [make('div', '没有正在运行的子代理', 'nav-empty')]))
+  const recentRows = (data.recentTasks || []).map(task => {
+    const outcome = task.success === true || (task.success === null && task.status === 'completed')
+      ? 'ok'
+      : task.success === false || (task.success === null && task.status === 'failed') ? 'failed' : ''
+    const row = make('div', '', 'agent-row')
+    row.append(make('span', outcome === 'ok' ? '✓' : outcome === 'failed' ? '✗' : '·', 'agent-icon'))
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', task.description || task.id, 'agent-name'))
+    const meta = [task.model, task.completedAt ? `完成于 ${agentTaskTime(task.completedAt)}` : ''].filter(Boolean).join(' · ')
+    if (meta) body.append(make('span', meta, 'agent-meta'))
+    if (task.error) body.append(make('span', task.error, 'agent-summary'))
+    row.append(body, make('span', outcome === 'ok' ? '成功' : outcome === 'failed' ? '失败' : agentTaskLabel(task.status), 'agent-badge'), button('查看', '', event => openAgentTask(task.id, event.currentTarget)))
+    return row
+  })
+  recent.replaceChildren(...(recentRows.length ? recentRows : [make('div', '还没有已完成的任务', 'nav-empty')]))
 }
 
 function fillProjectDialog() {

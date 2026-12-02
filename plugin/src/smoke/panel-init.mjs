@@ -302,7 +302,22 @@ const shim = (mode, config = {}) => `(() => {
             { name: 'Pi', bin: 'pi', kind: 'coding', icon: '🥧', installed: false, version: null }
           ],
           profiles: [{ id: 'reviewer', name: 'Reviewer', summary: '代码审查', focus: ['审查'], model: 'p:m1', executionMode: 'general-purpose', enabled: true, builtIn: false }],
-          running: 1, completed: 257, failed: 29
+          running: 1, completed: 257, failed: 29,
+          recentTasks: [
+            { id: 'recent-ok', description: '整理发布清单', status: 'completed', model: 'p:m1', type: 'subagent', success: true, createdAt: 1700000000000, completedAt: 1700000600000, error: '' },
+            { id: 'recent-bad', description: '发布到商店', status: 'failed', model: 'p:m2', type: 'subagent', success: false, createdAt: 1700000000000, completedAt: 1700001200000, error: '商店拒绝：缺少截图' }
+          ]
+        }
+        if (name === 'alma.agents.task') {
+          return {
+            task: {
+              id: input?.taskId, description: input?.taskId === 'recent-bad' ? '发布到商店' : '整理发布清单',
+              prompt: '第一行\\n第二行', type: 'subagent', model: 'p:m1', status: 'completed', result: 'done ok',
+              createdAt: 1700000000000, updatedAt: 1700003600000
+            },
+            messages: [],
+            truncated: false
+          }
         }
         ` : ''}
         ${mode === 'plan' ? `
@@ -2126,6 +2141,42 @@ async function checkProject() {
     if ((await asked('alma.agents')).length !== 1) {
       failed = true
       console.error(`FAIL  ${label}: the agent list was fetched more than once`)
+      return
+    }
+    // 最近任务 draws Alma's finished tasks with their outcome, and a row's 查看 opens the same dialog.
+    const recentDrawn = await page.waitForFunction(() => {
+      const rows = [...document.querySelectorAll('#agent-recent .agent-row')]
+      if (rows.length !== 2) return false
+      const [ok, bad] = rows.map(row => ({
+        text: row.textContent || '',
+        badge: row.querySelector('.agent-badge')?.textContent || '',
+        view: [...row.querySelectorAll('button')].some(button => button.textContent === '查看')
+      }))
+      return ok.badge === '成功' && ok.view && ok.text.includes('整理发布清单') && ok.text.includes('完成于')
+        && bad.badge === '失败' && bad.view && bad.text.includes('商店拒绝：缺少截图')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!recentDrawn) {
+      failed = true
+      console.error(`FAIL  ${label}: the recent task list did not render both rows`)
+      return
+    }
+    await page.locator('#agent-recent .agent-row', { hasText: '发布到商店' }).locator('button', { hasText: '查看' }).click()
+    const recentOpen = await page.waitForFunction(() => {
+      const dialog = document.querySelector('#agent-task-dialog')
+      return Boolean(dialog?.open) && document.querySelector('#agent-task-title')?.textContent === 'recent-bad'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    const recentCall = (await asked('alma.agents.task')).at(-1)?.[1]
+    if (!recentOpen || recentCall?.taskId !== 'recent-bad') {
+      failed = true
+      console.error(`FAIL  ${label}: 查看 did not open the failed task (asked ${JSON.stringify(recentCall)})`)
+      return
+    }
+    await page.click('#agent-task-close')
+    const recentClosed = await page.waitForFunction(() => !document.querySelector('#agent-task-dialog')?.open)
+      .then(() => true, () => false)
+    if (!recentClosed) {
+      failed = true
+      console.error(`FAIL  ${label}: the recent task dialog did not close`)
       return
     }
     await page.click('#close-project')

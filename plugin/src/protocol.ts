@@ -115,11 +115,19 @@ export type AlmaAgentProfile = {
 // One task in Alma's subagent runtime, as the running list reports it. `runMinutes` is Alma's own
 // whole-minute count, 0 when it did not send one.
 export type AlmaAgentTask = { id: string; description: string; status: string; model: string; type: string; runMinutes: number }
+// One finished task from Alma's `recent` list: the 20 most recently updated tasks whose status is
+// completed or failed. `success` is Alma's own flag and can be absent; `error` is its free-text
+// reason, already flattened to one line by the worker.
+export type AlmaAgentTaskRecent = {
+  id: string; description: string; status: string; model: string; type: string
+  success: boolean | null; createdAt: number | null; completedAt: number | null; error: string
+}
 export type AlmaAgents = {
   clis: AlmaAgentCli[]
   profiles: AlmaAgentProfile[]
   running: number
   runningTasks: AlmaAgentTask[]
+  recentTasks: AlmaAgentTaskRecent[]
   completed: number
   failed: number
 }

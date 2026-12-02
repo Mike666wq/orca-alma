@@ -4,7 +4,7 @@ import { homedir, platform } from 'node:os'
 import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
-  AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaAgentTask, AlmaAgentTaskDetail, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
+  AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaAgentTask, AlmaAgentTaskDetail, AlmaAgentTaskRecent, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules, AlmaApprovalScope,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
@@ -1136,8 +1136,8 @@ async function readRawProjectConfig(base: string, id: string): Promise<Record<st
 }
 
 // Alma's agent runtime as its own Agents view reads it: the coding CLIs discovered on this machine,
-// the managed profiles kept in settings (`agents.profiles`), the tasks running right now, and the task
-// counters. `recent` entries are not part of the reply: the panel shows profiles, not a task log.
+// the managed profiles kept in settings (`agents.profiles`), the tasks running right now, the most
+// recent finished tasks (`recent`), and the task counters.
 const agentTaskMax = 20
 
 // One row of Alma's `running` array. It is the only place the panel learns a task id, so a row without
@@ -1162,7 +1162,32 @@ function mapAgentTasks(rows: unknown): AlmaAgentTask[] {
     : []
 }
 
-function mapAgents(discovered: any, profiles: unknown, stats: any, running: unknown): AlmaAgents {
+// One row of Alma's `recent` array: a task that already finished, in Alma's own order (newest first).
+// A row without an id cannot be opened, so it is dropped like a running one.
+function mapAgentTaskRecent(row: any): AlmaAgentTaskRecent | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const id = typeof row.id === 'string' ? row.id.trim() : ''
+  if (!id) return null
+  return {
+    id,
+    description: activityText(row.description, 200),
+    status: activityText(row.status, activityStatusMax),
+    model: activityText(row.model, 120),
+    type: activityText(row.type, activityStatusMax),
+    success: typeof row.success === 'boolean' ? row.success : null,
+    createdAt: stamp(row.createdAt),
+    completedAt: stamp(row.completedAt),
+    error: activityText(row.error, 400)
+  }
+}
+
+function mapAgentTasksRecent(rows: unknown): AlmaAgentTaskRecent[] {
+  return Array.isArray(rows)
+    ? rows.map(mapAgentTaskRecent).filter((task): task is AlmaAgentTaskRecent => task !== null).slice(0, agentTaskMax)
+    : []
+}
+
+function mapAgents(discovered: any, profiles: unknown, stats: any, running: unknown, recent: unknown): AlmaAgents {
   const clis: AlmaAgentCli[] = Array.isArray(discovered)
     ? discovered.flatMap((item: any) => typeof item?.name === 'string' && item.name.trim()
       ? [{
@@ -1196,6 +1221,7 @@ function mapAgents(discovered: any, profiles: unknown, stats: any, running: unkn
     profiles: list,
     running: runningTasks.length,
     runningTasks,
+    recentTasks: mapAgentTasksRecent(recent),
     completed: count(stats?.totalCompleted),
     failed: count(stats?.totalFailed)
   }
@@ -4275,10 +4301,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.agents', async () => {
     const base = await baseUrl(orca)
     const [agents, settings] = await Promise.all([
-      api<{ discovered?: unknown; stats?: unknown; running?: unknown }>(base, '/api/agents'),
+      api<{ discovered?: unknown; stats?: unknown; running?: unknown; recent?: unknown }>(base, '/api/agents'),
       api<{ agents?: { profiles?: unknown } }>(base, '/api/settings').catch(() => null)
     ])
-    return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats, agents?.running)
+    return mapAgents(agents?.discovered, settings?.agents?.profiles, agents?.stats, agents?.running, agents?.recent)
   })
   orca.panels.handle('alma.agents.task', async ({ taskId }) => {
     const base = await baseUrl(orca)

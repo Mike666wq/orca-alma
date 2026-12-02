@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.49.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.50.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -513,7 +513,10 @@ plugin writes it back through the same endpoints Alma's own window uses.
   task in a dialog (`alma.agents.task`, `GET /api/agents/tasks/:id`) with its meta, prompt,
   result and the last 60 messages; **继续任务** needs two clicks and sends
   `alma.agents.resume` (`POST /api/agents/tasks/:id/resume`, no body), which starts a new run
-  of that subagent in its parent thread. Profiles are **read-only here on purpose**: Alma
+  of that subagent in its parent thread. Below that, **最近任务** lists Alma's `recent` array —
+  the 20 most recently finished subagent tasks (completed or failed), newest first — each with
+  its description, a 成功/失败 badge, `model · 完成于 <time>`, the error when Alma sent one, and
+  the same **查看** dialog. Profiles are **read-only here on purpose**: Alma
   writes them only by replacing its whole settings object, which also holds relay tokens, so
   the panel points to Alma's own settings instead of carrying that write.
 
@@ -1427,6 +1430,22 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.50.0 — recent tasks on the Agents tab
+
+- **最近任务** lists Alma's `recent` array: the 20 most recently finished subagent tasks
+  (completed or failed), newest first, each with a ✓/✗/· mark, a 成功/失败 badge,
+  `model · 完成于 <time>`, Alma's error text when it sent one, and a **查看** button. That button
+  opens the same **子代理任务** dialog from 0.49.0, so a finished task can be inspected and, when
+  it is not running, continued.
+- `alma.agents` gains `recentTasks`. Rows without an id are dropped, every string is bounded,
+  `success` is `true`/`false` only when Alma sent a boolean (otherwise `null`, and the panel falls
+  back to the status), stamps go through the shared helper, and the error is flattened to one line
+  of at most 400 characters. The list keeps Alma's own order and its 20-row limit.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **179 tests**, `orca plugin
+  check plugin` valid for 0.50.0, `tsc` clean, the startup harness **35 checks** (the project
+  check now draws both recent rows and opens the failed one's dialog) and the live browser
+  harness **30 checks**.
 
 ### 0.49.0 — open a subagent task, and continue it
 
@@ -3097,7 +3116,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0` and `v0.48.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0` and `v0.49.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

@@ -2551,7 +2551,11 @@ test('alma.agents maps discovered CLIs, managed profiles, running tasks and task
         { description: 'no id' },
         { id: 'task-2', description: '  多行\n描述  ', type: '', model: '', status: 'completed', runMinutes: '7' }
       ],
-      recent: [{ id: 'task-9', description: 'not drawn' }],
+      recent: [
+        { id: 'done-1', description: '  发布\n清单 ', status: 'completed', model: 'p:m1', type: 'subagent', success: true, createdAt: '2026-01-02T00:00:00.000Z', completedAt: '2026-01-02T00:05:00.000Z', error: '' },
+        { description: 'no id' },
+        { id: 'done-2', description: '失败的', status: 'failed', model: 'p:m2', type: 'subagent', createdAt: '2026-01-01T00:00:00.000Z', completedAt: '2026-01-01T00:02:00.000Z', error: 'boom\n第二行' }
+      ],
       stats: { totalDiscovered: 2, totalRunning: 99, totalCompleted: 257, totalFailed: 29 }
     })],
     [/^GET \/api\/settings$/, () => ok({ agents: { enabled: true, profiles: [
@@ -2575,12 +2579,17 @@ test('alma.agents maps discovered CLIs, managed profiles, running tasks and task
       { id: 'task-1', description: '整理发布清单', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 12 },
       { id: 'task-2', description: '多行 描述', status: 'completed', model: '', type: '', runMinutes: 7 }
     ],
+    // `recent` keeps Alma's order, drops a row without an id, and leaves a missing success as null.
+    recentTasks: [
+      { id: 'done-1', description: '发布 清单', status: 'completed', model: 'p:m1', type: 'subagent', success: true, createdAt: Date.parse('2026-01-02T00:00:00.000Z'), completedAt: Date.parse('2026-01-02T00:05:00.000Z'), error: '' },
+      { id: 'done-2', description: '失败的', status: 'failed', model: 'p:m2', type: 'subagent', success: null, createdAt: Date.parse('2026-01-01T00:00:00.000Z'), completedAt: Date.parse('2026-01-01T00:02:00.000Z'), error: 'boom 第二行' }
+    ],
     completed: 257, failed: 29
   })
   assert.ok(calls.some(call => call.path === '/api/agents'))
   // Settings without an agents block still lists the CLIs; the profiles are simply empty.
   const bare = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null })], [/^GET \/api\/settings$/, () => ok({})]])
-  assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, runningTasks: [], completed: 0, failed: 0 })
+  assert.deepEqual(await bare.worker.request('alma.agents', {}), { clis: [], profiles: [], running: 0, runningTasks: [], recentTasks: [], completed: 0, failed: 0 })
   // The running list is capped at 20 rows; the count follows the cap.
   const many = Array.from({ length: 22 }, (_, index) => ({ id: `task-${index}`, description: `任务 ${index}`, type: 'subagent', model: 'p:m1', status: 'running', runMinutes: 1 }))
   const capped = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null, running: many })], [/^GET \/api\/settings$/, () => ok({})]])
@@ -2588,6 +2597,13 @@ test('alma.agents maps discovered CLIs, managed profiles, running tasks and task
   assert.equal(listed.runningTasks.length, 20)
   assert.equal(listed.running, 20)
   assert.equal(listed.runningTasks[0].id, 'task-0')
+  // The recent list is capped at 20 rows too, keeping Alma's newest-first order.
+  const manyRecent = Array.from({ length: 22 }, (_, index) => ({ id: `done-${index}`, description: `完成 ${index}`, status: 'completed', success: index % 2 === 0, completedAt: 1700000000000 + index }))
+  const cappedRecent = await mount([...catalogRoutes(), [/^GET \/api\/agents$/, () => ok({ discovered: [], stats: null, recent: manyRecent })], [/^GET \/api\/settings$/, () => ok({})]])
+  const recent = await cappedRecent.worker.request('alma.agents', {}) as { recentTasks: { id: string; success: boolean | null }[] }
+  assert.equal(recent.recentTasks.length, 20)
+  assert.equal(recent.recentTasks[0].id, 'done-0')
+  assert.equal(recent.recentTasks[1].success, false)
   assert.deepEqual(worker.refusals, [])
 })
 
