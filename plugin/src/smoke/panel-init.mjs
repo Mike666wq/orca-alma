@@ -315,6 +315,35 @@ const shim = mode => `(() => {
           const items = window.__smoke.memories.filter(memory => memory.content.includes(query)).slice(0, input?.limit ?? 10)
           return { items, total: items.length, limit: input?.limit ?? 10, offset: 0 }
         }
+        window.__smoke.memorySeq ||= 0
+        if (name === 'alma.memory.create') {
+          const tags = [...new Set(String(input?.tags || '').split(/[,，]/).map(tag => tag.trim().replace(/^#+/, '')).filter(Boolean))]
+          const memory = {
+            id: 'm-new-' + (++window.__smoke.memorySeq),
+            content: input?.content,
+            source: 'manual',
+            durability: input?.durability === 'temporary' ? 'temporary' : 'permanent',
+            tags,
+            threadId: null,
+            createdAt: '2026-12-02T10:00:00Z',
+            updatedAt: null,
+            score: null
+          }
+          window.__smoke.memories.unshift(memory)
+          return memory
+        }
+        if (name === 'alma.memory.update') {
+          const memory = window.__smoke.memories.find(item => item.id === input?.id)
+          if (!memory) throw new Error('记忆不存在或已被删除')
+          memory.content = input?.content
+          memory.tags = [...new Set(String(input?.tags || '').split(/[,，]/).map(tag => tag.trim().replace(/^#+/, '')).filter(Boolean))]
+          memory.durability = input?.durability === 'temporary' ? 'temporary' : 'permanent'
+          return memory
+        }
+        if (name === 'alma.memory.delete') {
+          window.__smoke.memories = window.__smoke.memories.filter(item => item.id !== input?.id)
+          return { deleted: true }
+        }
         if (name === 'alma.thread.open') return { opened: true }
         ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
@@ -1652,13 +1681,53 @@ async function checkMemories() {
     await page.press('#memory-search', 'Enter')
     const cleared = await page.waitForFunction(() => document.querySelectorAll('#memories-list .memory-item').length === 20, null, { timeout: 5000 }).then(() => true, () => false)
     if (!cleared) return fail('clearing the search did not return to the list')
-    // Read-only: nothing created, changed or deleted a memory.
-    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const mutating = requests.filter(name => /memor(y|ies)\.(add|create|delete|update|save|post|edit)/.test(name))
-    if (mutating.length) return fail(`a memory mutation was sent: ${mutating.join(',')}`)
+    // Read-only while browsing: nothing created, changed or deleted a memory.
+    const reads = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const mutating = reads.filter(name => /memor(y|ies)\.(add|create|delete|update|save|post|edit)/.test(name))
+    if (mutating.length) return fail(`a memory mutation was sent while browsing: ${mutating.join(',')}`)
+    // A new memory: the form refuses an empty one, then writes once and lands at the top.
+    await page.click('#memory-new')
+    if (!(await page.locator('#memory-form').isVisible())) return fail('the new-memory form did not open')
+    await page.click('#memory-save')
+    if (!((await page.textContent('#memory-form-error')) || '').includes('先写下')) return fail('an empty memory was accepted')
+    const writes = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => /^alma\.memory\./.test(name)))
+    if ((await writes()).length) return fail('an empty memory reached the worker')
+    await page.fill('#memory-content', '发布前先跑冒烟')
+    await page.fill('#memory-tags', '发布, #冒烟, 发布')
+    await page.selectOption('#memory-durability', 'temporary')
+    await page.click('#memory-save')
+    const created = await page.waitForFunction(() => document.querySelector('#memories-list .memory-item .memory-content')?.textContent === '发布前先跑冒烟', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!created) return fail('the new memory did not appear at the top')
+    if ((await page.textContent('#memories-summary')) !== '共 26 条 · 已显示 20 条') return fail(`the created summary reads ${await page.textContent('#memories-summary')}`)
+    const firstRow = page.locator('#memories-list .memory-item').first()
+    const createdChips = await firstRow.locator('.memory-chip').allTextContents()
+    if (createdChips.join(',') !== '手动,临时,#发布,#冒烟') return fail(`the created chips read ${createdChips.join(',')}`)
+    const createCall = (await writes()).find(([name]) => name === 'alma.memory.create')?.[1]
+    if (createCall?.content !== '发布前先跑冒烟' || createCall?.tags !== '发布, #冒烟, 发布' || createCall?.durability !== 'temporary') return fail(`create sent ${JSON.stringify(createCall)}`)
+    // Editing prefills the form and writes the changed content back to the same memory.
+    await firstRow.locator('.memory-edit').click()
+    if ((await page.inputValue('#memory-content')) !== '发布前先跑冒烟') return fail('the edit form is not prefilled')
+    await page.fill('#memory-content', '发布前先跑冒烟并看截图')
+    await page.click('#memory-save')
+    const edited = await page.waitForFunction(() => document.querySelector('#memories-list .memory-item .memory-content')?.textContent === '发布前先跑冒烟并看截图', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!edited) return fail('the edited memory did not redraw')
+    const updateCall = (await writes()).find(([name]) => name === 'alma.memory.update')?.[1]
+    if (!updateCall?.id.startsWith('m-new-') || updateCall?.content !== '发布前先跑冒烟并看截图') return fail(`update sent ${JSON.stringify(updateCall)}`)
+    // Deleting takes two clicks: the first only arms the button.
+    const remove = page.locator('#memories-list .memory-item').first().locator('.memory-delete')
+    await remove.click()
+    if ((await remove.textContent()) !== '确认删除') return fail('the first delete click did not ask for confirmation')
+    if ((await writes()).some(([name]) => name === 'alma.memory.delete')) return fail('one click deleted a memory')
+    await remove.click()
+    const deleted = await page.waitForFunction(() => document.querySelector('#memories-summary')?.textContent === '共 25 条 · 已显示 20 条', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!deleted) return fail(`the deleted memory did not leave the list: ${await page.textContent('#memories-summary')} / ${JSON.stringify(await writes())}`)
+    const deleteCall = (await writes()).find(([name]) => name === 'alma.memory.delete')?.[1]
+    if (!deleteCall?.id.startsWith('m-new-')) return fail(`delete sent ${JSON.stringify(deleteCall)}`)
+    const unexpected = (await writes()).map(([name]) => name).filter(name => !['alma.memory.create', 'alma.memory.update', 'alma.memory.delete'].includes(name))
+    if (unexpected.length) return fail(`an unexpected memory write was sent: ${unexpected.join(',')}`)
     await page.click('#close-memories')
     if (await page.locator('#memories-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: first page, 加载更多, thread open, semantic search on Enter and the empty search all read only`)
+    console.log(`ok    ${label}: paging, search on Enter, create, edit, two-click delete and the empty states all reach the worker`)
   } finally {
     if (errors.length) {
       failed = true

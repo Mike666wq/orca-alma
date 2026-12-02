@@ -1831,6 +1831,85 @@ test('alma.memories.search sends the trimmed query once, keeps scores, and expla
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.memory.create trims the content and stamps a manual source with clean tags', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/memories$/, body => {
+      seen = body
+      return ok({
+        id: 'm-new', content: '  发布前先跑冒烟  ', threadId: null, createdAt: '2026-12-02T10:00:00Z', updatedAt: null,
+        metadata: { source: 'manual', durability: 'temporary', tags: ['发布', '冒烟'] }
+      }, 201)
+    }]
+  ])
+  const memory = await entry.worker.request('alma.memory.create', { content: '  发布前先跑冒烟  ', tags: ' 发布, #冒烟 ,发布，  ', durability: 'temporary' })
+  assert.deepEqual(seen, {
+    content: '发布前先跑冒烟',
+    metadata: { durability: 'temporary', tags: ['发布', '冒烟'], source: 'manual' }
+  })
+  assert.deepEqual(memory, {
+    id: 'm-new', content: '发布前先跑冒烟', source: 'manual', durability: 'temporary', tags: ['发布', '冒烟'],
+    threadId: null, createdAt: '2026-12-02T10:00:00Z', updatedAt: null, score: null
+  })
+
+  // An array of tags is taken as-is, unknown durability reads as permanent, and the list stops at 20.
+  const many = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/memories$/, body => {
+      seen = body
+      return ok({ id: 'm-many', content: '多标签', metadata: { source: 'manual', durability: 'permanent', tags: (body as any).metadata.tags } }, 201)
+    }]
+  ])
+  const tags = Array.from({ length: 30 }, (_, index) => ` t${index} `)
+  const written = await many.worker.request('alma.memory.create', { content: '多标签', tags, durability: 'forever' as any })
+  assert.equal((seen as any).metadata.tags.length, 20)
+  assert.deepEqual((seen as any).metadata.tags.slice(0, 2), ['t0', 't1'])
+  assert.equal((seen as any).metadata.durability, 'permanent')
+  assert.equal(written.tags.length, 20)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.memory.create names empty or long content, a starting service and a missing embedding model', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.memory.create', bad<{ content: string }>({ content: '  ' })).catch((error: Error) => error.message), '记忆内容不能为空')
+  assert.equal(await entry.worker.request('alma.memory.create', { content: 'x'.repeat(4001) }).catch((error: Error) => error.message), '记忆内容太长了')
+
+  const starting = await mount([...catalogRoutes(), [/^POST \/api\/memories$/, () => ({ status: 503, body: { error: 'Memory service not available' } })]])
+  assert.equal(await starting.worker.request('alma.memory.create', { content: '内容' }).catch((error: Error) => error.message), 'Alma 的记忆服务还没有就绪')
+
+  const noEmbedding = await mount([...catalogRoutes(), [/^POST \/api\/memories$/, () => ({ status: 400, body: { error: 'No embedding provider configured. Please add a provider with an API key.' } })]])
+  assert.equal(await noEmbedding.worker.request('alma.memory.create', { content: '内容' }).catch((error: Error) => error.message), 'Alma 没有配置可用的嵌入模型，无法写入记忆')
+
+  const broken = await mount([...catalogRoutes(), [/^POST \/api\/memories$/, () => ok({ nope: true }, 201)]])
+  assert.equal(await broken.worker.request('alma.memory.create', { content: '内容' }).catch((error: Error) => error.message), 'Alma 返回的记忆无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.memory.update keeps Alma\'s source, and alma.memory.delete accepts a 204', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^PUT \/api\/memories\/m1$/, body => {
+      seen = body
+      return ok({ id: 'm1', content: '改过的内容', metadata: { source: 'sleep', durability: 'permanent', tags: ['改'] }, createdAt: '2026-12-01T09:00:00Z' })
+    }],
+    [/^DELETE \/api\/memories\/m1$/, () => ({ status: 204, empty: true, body: null })]
+  ])
+  const updated = await entry.worker.request('alma.memory.update', { id: 'm1', content: ' 改过的内容 ', tags: ['改'], durability: 'permanent' })
+  assert.deepEqual(seen, { content: '改过的内容', metadata: { durability: 'permanent', tags: ['改'] } })
+  assert.equal(updated.source, 'sleep')
+  assert.equal(updated.content, '改过的内容')
+  assert.deepEqual(await entry.worker.request('alma.memory.delete', { id: 'm1' }), { deleted: true })
+
+  assert.equal(await entry.worker.request('alma.memory.update', bad<{ id: string; content: string }>({ id: ' ', content: 'x' })).catch((error: Error) => error.message), '记忆 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.memory.delete', bad<{ id: string }>({ id: '' })).catch((error: Error) => error.message), '记忆 ID 不能为空')
+
+  const gone = await mount([...catalogRoutes(), [/^DELETE \/api\/memories\/gone$/, () => ({ status: 404, body: { error: 'Memory not found' } })]])
+  assert.equal(await gone.worker.request('alma.memory.delete', { id: 'gone' }).catch((error: Error) => error.message), '记忆不存在或已被删除')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

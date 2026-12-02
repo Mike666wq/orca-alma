@@ -734,6 +734,12 @@ try {
     // live smoke leaves it to the person and only checks that nothing wrote or searched.
     const requests = (await state()).requests.map(entry => entry.name)
     assert(!requests.some(name => /memor(y|ies)\.(search|add|create|delete|update|save|post|edit)/.test(name)), 'a memory write or search was sent')
+    // The write form opens in the real panel; Cancel closes it without writing anything.
+    await page.click('#memory-new')
+    await page.waitForSelector('#memory-form:not([hidden])', { timeout: 5000 })
+    await shot('08i-memory-form')
+    await page.click('#memory-cancel')
+    await page.waitForSelector('#memory-form', { state: 'hidden', timeout: 5000 })
     await shot('08h-memories')
     await page.click('#close-memories')
     await page.waitForFunction(() => !document.querySelector('#memories-dialog')?.open, null, { timeout: 5000 })

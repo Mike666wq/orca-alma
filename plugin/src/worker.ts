@@ -1141,6 +1141,68 @@ async function searchMemories(base: string, query: unknown, limit?: unknown): Pr
   return { items, total: items.length, limit: page, offset: 0 }
 }
 
+// Writes. Alma embeds a memory's content when it stores it, so both create and update need an
+// embedding provider; without one Alma answers 400 and the panel says so instead of a raw error.
+function memoryWriteError(error: unknown): never {
+  if (!(error instanceof AlmaError)) throw error
+  if (error.status === 503) throw new Error('Alma 的记忆服务还没有就绪')
+  if (error.status === 404) throw new Error('记忆不存在或已被删除')
+  if (error.status === 400 && /embedding provider/i.test(error.message)) throw new Error('Alma 没有配置可用的嵌入模型，无法写入记忆')
+  throw error
+}
+
+// The panel sends tags as the text the person typed; Alma stores one list, deduplicated and without
+// a leading `#`, because the row draws its own hash mark.
+function memoryTags(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[,，\n]/) : []
+  const seen = new Set<string>()
+  for (const item of list) {
+    if (typeof item !== 'string') continue
+    const tag = item.trim().replace(/^#+/, '').slice(0, 40)
+    if (tag) seen.add(tag)
+    if (seen.size >= 20) break
+  }
+  return [...seen]
+}
+
+function memoryPayload(input: { content?: unknown; tags?: unknown; durability?: unknown }, created: boolean) {
+  const content = typeof input?.content === 'string' ? input.content.trim() : ''
+  if (!content) throw new Error('记忆内容不能为空')
+  if (content.length > 4000) throw new Error('记忆内容太长了')
+  const metadata: Record<string, unknown> = {
+    durability: input?.durability === 'temporary' ? 'temporary' : 'permanent',
+    tags: memoryTags(input?.tags)
+  }
+  // A manual write is stamped as such; an edit keeps whatever source Alma already recorded.
+  if (created) metadata.source = 'manual'
+  return { content, metadata }
+}
+
+function storedMemory(result: any): AlmaMemory {
+  const memory = mapMemory(result)
+  if (!memory) throw new Error('Alma 返回的记忆无法读取')
+  return memory
+}
+
+async function createMemory(base: string, input: { content?: unknown; tags?: unknown; durability?: unknown }): Promise<AlmaMemory> {
+  const body = memoryPayload(input || {}, true)
+  const result = await api<any>(base, '/api/memories', 'POST', json(body)).catch(memoryWriteError)
+  return storedMemory(result)
+}
+
+async function updateMemory(base: string, input: { id?: unknown; content?: unknown; tags?: unknown; durability?: unknown }): Promise<AlmaMemory> {
+  const id = required(input?.id, '记忆 ID ').trim()
+  const body = memoryPayload(input || {}, false)
+  const result = await api<any>(base, `/api/memories/${encodeURIComponent(id)}`, 'PUT', json(body)).catch(memoryWriteError)
+  return storedMemory(result)
+}
+
+async function deleteMemory(base: string, id: unknown): Promise<{ deleted: boolean }> {
+  const memoryId = required(id, '记忆 ID ').trim()
+  await api(base, `/api/memories/${encodeURIComponent(memoryId)}`, 'DELETE').catch(memoryWriteError)
+  return { deleted: true }
+}
+
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
 // so a project made here is indistinguishable from one made in a terminal.
 function projectPath(name: string, given?: string): string {
@@ -2056,6 +2118,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.memories.search', async ({ query, limit }) => {
     const base = await baseUrl(orca)
     return searchMemories(base, query, limit)
+  })
+  orca.panels.handle('alma.memory.create', async input => {
+    const base = await baseUrl(orca)
+    return createMemory(base, input)
+  })
+  orca.panels.handle('alma.memory.update', async input => {
+    const base = await baseUrl(orca)
+    return updateMemory(base, input)
+  })
+  orca.panels.handle('alma.memory.delete', async ({ id }) => {
+    const base = await baseUrl(orca)
+    return deleteMemory(base, id)
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.

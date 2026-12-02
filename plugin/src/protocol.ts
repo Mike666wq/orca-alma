@@ -307,6 +307,13 @@ export type AlmaMemories = {
   limit: number
   offset: number
 }
+// What the panel may change about a memory. Creation also stamps the source as `manual`; an edit
+// leaves the source Alma already recorded. `tags` may arrive as the panel's comma-separated text.
+export type AlmaMemoryEdit = {
+  content: string
+  tags?: string[] | string
+  durability?: 'temporary' | 'permanent'
+}
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -521,6 +528,9 @@ export type AlmaRequests = {
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }
+  'alma.memory.create': { input: AlmaMemoryEdit; output: AlmaMemory }
+  'alma.memory.update': { input: AlmaMemoryEdit & { id: string }; output: AlmaMemory }
+  'alma.memory.delete': { input: { id: string }; output: { deleted: boolean } }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

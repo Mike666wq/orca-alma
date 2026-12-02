@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.19.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.20.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -49,7 +49,7 @@ contain Alma; it only talks to it.
 | Boards | Rail footer **编排** → **看板** | Alma's task boards, read-only: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
-| Memories | Thread menu **记忆** | Alma's stored memories, read-only: a paged list with each memory's source, durability and tags, a **加载更多** page, and semantic search on Enter. See [Memories (记忆)](#memories-记忆). |
+| Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
 | Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -550,9 +550,9 @@ roster (`GET /api/herdr/swarms`). The three are one worker answer, `alma.swarms`
 
 ### Memories (记忆)
 
-The thread menu's **记忆** opens Alma's long-term memory store, read-only. Memory is what Alma
-keeps between sessions: facts, preferences and notes it wrote while working, tagged with where
-they came from and whether they are temporary or permanent.
+The thread menu's **记忆** opens Alma's long-term memory store. Memory is what Alma keeps between
+sessions: facts, preferences and notes it wrote while working, tagged with where they came from
+and whether they are temporary or permanent.
 
 - The list is Alma's own page (`GET /api/memories?limit=20&offset=0`), newest first in Alma's
   order. Each row shows the content (clamped to four lines), `会话` / `手动` / `睡眠整理` /
@@ -566,12 +566,23 @@ they came from and whether they are temporary or permanent.
   the memories it returns. Clearing the box and pressing Enter goes back to the first page. A
   search with no hits says so, and a missing embedding provider reads as
   `Alma 没有配置可用的嵌入模型，无法搜索记忆` rather than a raw 400.
-- **Nothing here writes to Alma**: there is no create, edit or delete button, and the worker
-  never builds a mutating memory route. A memory without an id or content is dropped, a
-  metadata bag stored as a JSON string is read like an object, an unknown durability or a
-  malformed bag reads as absent, and tags are trimmed and capped at 20.
+- **新增** opens a small form: content, comma-separated tags and `长期` / `临时`. Saving posts
+  `POST /api/memories` with `source: "manual"` and returns to the first page, where the new
+  memory is at the top. **编辑** prefills the same form and saves with `PUT /api/memories/:id`,
+  keeping the source Alma already recorded for that memory. Both need an embedding provider,
+  because Alma embeds the content when it stores it; without one the form shows
+  `Alma 没有配置可用的嵌入模型，无法写入记忆`.
+- **删除** takes two clicks within four seconds: the first arms the button as `确认删除`, the
+  second sends `DELETE /api/memories/:id` and re-reads the page so the row that moved up from
+  the next offset fills in. In a search answer the hit is removed locally instead, because
+  re-searching would embed the query again.
+- The worker trims content (4000 characters at most), splits tags on commas or newlines,
+  strips a leading `#`, deduplicates and caps them at 20, and keeps only `temporary` or
+  `permanent` as durability (anything else reads as `长期`). A memory without an id or content
+  is dropped, a metadata bag stored as a JSON string is read like an object, and a 503 reads
+  as `Alma 的记忆服务还没有就绪`, a 404 as `记忆不存在或已被删除`.
 - The list is read when the dialog opens and on the refresh button, not by the four-second
-  poll. A 503 from Alma reads as `Alma 的记忆服务还没有就绪`.
+  poll. Refresh returns to the plain list, so a leftover query never re-runs a search.
 
 ### Right panel fallback
 
@@ -631,7 +642,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
         │       GET  /api/boards · /api/boards/:id                             (read-only boards and cards)
         │       GET  /api/herdr/swarms · /api/herdr/info · /api/herdr/agents    (read-only swarms and herdr)
-        │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (read-only memories)
+        │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
+        │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/usage/stats?period=day|week|month|year
@@ -793,6 +805,33 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.20.0 — writing memories
+
+- The **记忆** dialog is no longer read-only. **新增** opens a form for content, comma-separated
+  tags and `长期` / `临时`; **编辑** prefills the same form; **删除** arms itself as `确认删除`
+  and needs a second click within four seconds. A write returns to the first page so the new or
+  edited memory is visible, and a delete re-reads the page so the row that moved up fills in.
+- The new worker requests are `alma.memory.create` (`POST /api/memories`, metadata
+  `{source:"manual", durability, tags}`), `alma.memory.update` (`PUT /api/memories/:id`, metadata
+  `{durability, tags}` so Alma's recorded source survives) and `alma.memory.delete`
+  (`DELETE /api/memories/:id`, answering `{deleted:true}` on Alma's 204). Content is trimmed and
+  capped at 4000 characters; tags are split on commas or newlines, stripped of a leading `#`,
+  deduplicated and capped at 20; an unknown durability reads as `长期`. A 404 reads as
+  `记忆不存在或已被删除`, a 503 as `Alma 的记忆服务还没有就绪`, and Alma's missing-embedding 400 as
+  `Alma 没有配置可用的嵌入模型，无法写入记忆`.
+- Verified 2026-12-02 from this tree: 78 plugin tests passed (three new: create trimming and tag
+  normalisation; create's empty/long content, starting service, missing embedding model and
+  unreadable answer; update preserving the source plus delete over a 204 and the 404/empty-id
+  refusals). TypeScript reported zero errors. `orca plugin check` was valid with no errors or
+  warnings. All twenty-three startup checks passed; the memory check now also proves an empty
+  form never reaches the worker, create/edit/delete send the expected inputs, one delete click
+  sends nothing, and no other memory route is touched. The live browser smoke run passed all 25
+  checks unchanged: it still only browses, because this machine has no embedding provider to
+  create with, and the write paths are covered by the unit and startup checks.
+- Note for this machine: Alma reports no stored embedding model, so a real create or edit here
+  would answer with Alma's missing-provider 400 and the panel would show the friendly message.
+  Configure an embedding provider in Alma to write memories from the panel.
 
 ### 0.19.0 — memories
 
@@ -1355,7 +1394,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0` and `v0.19.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0` and `v0.20.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

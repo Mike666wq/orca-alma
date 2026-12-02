@@ -250,11 +250,27 @@
     </header>
     <div class="skills-tools">
       <input id="memory-search" type="search" placeholder="搜索 Alma 的记忆，输入后回车" autocomplete="off">
+      <button type="button" id="memory-new">新增</button>
     </div>
+    <form id="memory-form" class="memory-form" hidden>
+      <textarea id="memory-content" rows="3" maxlength="4000" placeholder="写下要长期记住的内容" aria-label="记忆内容"></textarea>
+      <div class="memory-form-row">
+        <input id="memory-tags" type="text" placeholder="标签，用逗号分隔" aria-label="记忆标签" autocomplete="off">
+        <select id="memory-durability" aria-label="记忆时长">
+          <option value="permanent">长期</option>
+          <option value="temporary">临时</option>
+        </select>
+      </div>
+      <div id="memory-form-error" class="dialog-error" role="alert" hidden></div>
+      <div class="memory-form-actions">
+        <button type="button" id="memory-cancel">取消</button>
+        <button type="submit" id="memory-save">保存</button>
+      </div>
+    </form>
     <div id="memories-error" class="dialog-error" role="alert" hidden></div>
     <div id="memories-list" class="memories-list" role="list" aria-live="polite"></div>
     <div class="dialog-actions"><button type="button" id="memories-more" hidden>加载更多</button></div>
-    <p class="project-hint">记忆只读显示；搜索使用 Alma 的语义检索，新建与删除请在 Alma 里完成。</p>
+    <p class="project-hint">新增和编辑会让 Alma 重新嵌入这段内容，需要 Alma 配置嵌入模型；删除需要点两次确认。搜索使用 Alma 的语义检索。</p>
   </dialog>
   <dialog id="usage-dialog">
     <header class="project-dialog-head">

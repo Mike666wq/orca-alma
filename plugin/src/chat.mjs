@@ -49,7 +49,7 @@ const state = {
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
   // Alma's memory store: one page at a time, plus the semantic search answer when the person presses
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
-  memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false },
+  memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -977,9 +977,10 @@ function closeSkillsDialog() {
 
 // Alma's memory store. The list is paged, and the search box runs Alma's own semantic search only on
 // Enter (each search embeds the query and counts an access, so typing must not send one per keystroke).
-// Nothing here writes a memory.
+// A manual memory is written straight from the form; deleting one takes a second click.
 const memorySourceLabels = { conversation: '会话', manual: '手动', sleep: '睡眠整理', import: '导入' }
 const memoryDurabilityLabels = { temporary: '临时', permanent: '长期' }
+let memoryConfirmTimer = null
 
 function memoryRow(memory) {
   const row = make('div', '', 'memory-item')
@@ -999,6 +1000,14 @@ function memoryRow(memory) {
   }
   const when = formatMoment(memory.createdAt)
   if (when) meta.append(make('span', when, 'memory-time'))
+  const actions = make('div', '', 'memory-actions')
+  actions.append(button('编辑', 'memory-edit', () => openMemoryForm(memory)))
+  const removing = state.memoriesDialog.confirmId === memory.id
+  const remove = button(removing ? '确认删除' : '删除', 'memory-delete', () => { void deleteMemory(memory) })
+  if (removing) remove.classList.add('danger')
+  remove.setAttribute('aria-label', removing ? '再点一次删除这条记忆' : '删除这条记忆')
+  actions.append(remove)
+  meta.append(actions)
   row.append(meta)
   return row
 }
@@ -1060,6 +1069,97 @@ async function loadMemories({ append = false } = {}) {
   }
 }
 
+function openMemoryForm(memory) {
+  const dialogState = state.memoriesDialog
+  dialogState.editing = memory?.id || ''
+  $('memory-content').value = memory?.content || ''
+  $('memory-tags').value = (memory?.tags || []).join(', ')
+  $('memory-durability').value = memory?.durability === 'temporary' ? 'temporary' : 'permanent'
+  $('memory-form-error').hidden = true
+  $('memory-form-error').textContent = ''
+  $('memory-form').hidden = false
+  $('memory-new').hidden = true
+  $('memory-content').focus()
+}
+
+function closeMemoryForm() {
+  state.memoriesDialog.editing = ''
+  $('memory-form').hidden = true
+  $('memory-form').reset()
+  $('memory-form-error').hidden = true
+  $('memory-form-error').textContent = ''
+  $('memory-new').hidden = false
+}
+
+async function saveMemory() {
+  const dialogState = state.memoriesDialog
+  if (dialogState.saving) return
+  const content = $('memory-content').value.trim()
+  if (!content) {
+    $('memory-form-error').textContent = '先写下记忆内容'
+    $('memory-form-error').hidden = false
+    $('memory-content').focus()
+    return
+  }
+  dialogState.saving = true
+  $('memory-save').disabled = true
+  try {
+    const input = { content, tags: $('memory-tags').value, durability: $('memory-durability').value }
+    if (dialogState.editing) await call('alma.memory.update', { id: dialogState.editing, ...input })
+    else await call('alma.memory.create', input)
+    closeMemoryForm()
+    // A write goes back to the plain first page: a search result cannot show where the new row landed.
+    dialogState.query = ''
+    $('memory-search').value = ''
+    dialogState.items = []
+    dialogState.total = 0
+    dialogState.offset = 0
+    renderMemories()
+    await loadMemories()
+  } catch (error) {
+    $('memory-form-error').textContent = errorText(error)
+    $('memory-form-error').hidden = false
+  } finally {
+    dialogState.saving = false
+    $('memory-save').disabled = false
+  }
+}
+
+async function deleteMemory(memory) {
+  const dialogState = state.memoriesDialog
+  if (dialogState.confirmId !== memory.id) {
+    dialogState.confirmId = memory.id
+    clearTimeout(memoryConfirmTimer)
+    memoryConfirmTimer = setTimeout(() => {
+      dialogState.confirmId = ''
+      renderMemories()
+    }, 4000)
+    renderMemories()
+    return
+  }
+  clearTimeout(memoryConfirmTimer)
+  dialogState.confirmId = ''
+  try {
+    await call('alma.memory.delete', { id: memory.id })
+    dialogState.error = ''
+    if (dialogState.query) {
+      // A search answer is the whole result set: removing the hit is enough, and re-searching would
+      // embed the query again.
+      dialogState.items = dialogState.items.filter(item => item.id !== memory.id)
+      dialogState.total = Math.max(0, dialogState.total - 1)
+    } else {
+      // The plain list is a page: re-read it so the row that moved up from the next offset fills in.
+      dialogState.items = []
+      dialogState.offset = 0
+      renderMemories()
+      await loadMemories()
+    }
+  } catch (error) {
+    dialogState.error = errorText(error)
+  }
+  renderMemories()
+}
+
 function openMemoriesDialog() {
   toggleThreadMenu(false)
   const dialogState = state.memoriesDialog
@@ -1069,6 +1169,10 @@ function openMemoriesDialog() {
   dialogState.query = ''
   dialogState.searching = false
   dialogState.error = ''
+  dialogState.confirmId = ''
+  dialogState.saving = false
+  clearTimeout(memoryConfirmTimer)
+  closeMemoryForm()
   $('memory-search').value = ''
   renderMemories()
   if (!memoriesDialog.open) memoriesDialog.showModal()
@@ -1077,6 +1181,9 @@ function openMemoriesDialog() {
 }
 
 function closeMemoriesDialog() {
+  clearTimeout(memoryConfirmTimer)
+  state.memoriesDialog.confirmId = ''
+  closeMemoryForm()
   memoriesDialog.close()
   $('thread-actions').focus()
 }
@@ -3509,6 +3616,20 @@ $('memories-refresh').onclick = () => {
   void loadMemories()
 }
 $('memories-more').onclick = () => void loadMemories({ append: true })
+$('memory-new').onclick = () => openMemoryForm()
+$('memory-cancel').onclick = closeMemoryForm
+$('memory-form').onsubmit = event => { event.preventDefault(); void saveMemory() }
+memoriesDialog.addEventListener('cancel', event => {
+  // Esc closes the form first; a save in flight is not interrupted.
+  if (state.memoriesDialog.saving) {
+    event.preventDefault()
+    return
+  }
+  if (!$('memory-form').hidden) {
+    event.preventDefault()
+    closeMemoryForm()
+  }
+})
 $('memory-search').addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
   event.preventDefault()
