@@ -159,6 +159,39 @@ const shim = mode => `(() => {
         if (name === 'alma.thread.context') return { usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
         if (name === 'alma.thread.compact') return { success: true, compactedCount: 6, savedTokens: 3000, code: null, error: null }
         ` : ''}
+        ${mode === 'usage' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.usage') {
+          const period = input?.period
+          if (period === 'year') return {
+            period, pricingReady: true,
+            summary: { totalTokens: 2624235470, inputTokens: 2603431259, outputTokens: 20804211, cachedTokens: 2517311298, reasoningTokens: 12576390, cost: 420.22944878955997, messages: 975, unknownPricingModelCount: 6 },
+            providers: [{ id: 'magpie', name: 'Magpie', tokens: 2621532197, cost: 419.82, messages: 835 }],
+            models: [
+              { id: 'mint/auto/deepseek-v4.1-flash', name: 'mint/auto/deepseek-v4.1-flash', tokens: 885204845, cost: 138.79, messages: 121 },
+              { id: 'mint/codex/gpt-6.2-astra', name: 'mint/codex/gpt-6.2-astra', tokens: 9091359, cost: 77.82, messages: 78 }
+            ],
+            days: [
+              { date: '2026-11-26', tokens: 413974601, cost: 50.5, messages: 91 },
+              { date: '2026-11-27', tokens: 814624546, cost: 147.01, messages: 108 },
+              { date: '2026-11-28', tokens: 714260501, cost: 120, messages: 96 }
+            ]
+          }
+          return {
+            period, pricingReady: true,
+            summary: { totalTokens: 2151032428, inputTokens: 2134610494, outputTokens: 16421934, cachedTokens: 2061156919, reasoningTokens: 9680608, cost: 345.99, messages: 618, unknownPricingModelCount: 3 },
+            providers: [{ id: 'magpie', name: 'Magpie', tokens: 2151032428, cost: 345.99, messages: 618 }],
+            models: [
+              { id: 'p:big', name: 'p:big', tokens: 900, cost: 1.4, messages: 3 },
+              { id: 'p:small', name: 'p:small', tokens: 100, cost: 0.1, messages: 1 }
+            ],
+            days: [
+              { date: '2026-11-25', tokens: 200, cost: 0.2, messages: 2 },
+              { date: '2026-11-27', tokens: 800, cost: 1.2, messages: 9 }
+            ]
+          }
+        }
+        ` : ''}
         ${mode === 'skills' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -212,7 +245,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -243,7 +276,8 @@ const labels = {
   attachments: 'attachments with a history-bearing worker shim',
   project: 'project card, run configuration and agent list with a worker shim',
   skills: 'skill library with a worker shim',
-  context: 'context usage meter and manual compaction with a worker shim'
+  context: 'context usage meter and manual compaction with a worker shim',
+  usage: 'usage totals, period switch and daily columns with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -925,6 +959,66 @@ async function checkContext() {
   }
 }
 
+// The usage dialog: the footer's entry, the totals Alma returned, one column per day of the period
+// (empty days included), the ranked model bars, and a period switch that asks again.
+async function checkUsage() {
+  const label = 'usage dialog'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=usage`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    // The footer lives in the rail, which a 420px frame keeps behind the menu button.
+    await page.click('#show-explorer')
+    await page.click('#open-usage')
+    const opened = await page.waitForFunction(() => {
+      const dialog = document.querySelector('#usage-dialog')
+      return dialog?.open && document.querySelector('#usage-tokens')?.textContent === '2.2B'
+        && document.querySelector('#usage-cost')?.textContent === '$345.99'
+        && document.querySelector('#usage-messages')?.textContent === '618'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the totals did not load into the dialog')
+    const first = (await asked('alma.usage')).at(-1)?.[1]
+    if (first?.period !== 'week') return fail(`the dialog opened on ${JSON.stringify(first)}`)
+    // 2026-11-25 .. 2026-11-27 is three columns, and the empty day between them is one of them.
+    const bars = await page.locator('#usage-chart .usage-bar').count()
+    if (bars !== 3) return fail(`the chart drew ${bars} columns for a three-day period`)
+    const peak = await page.locator('#usage-chart .usage-bar[data-peak="true"]').getAttribute('title')
+    if (!peak?.startsWith('2026-11-27')) return fail(`the peak column is ${peak}`)
+    const empty = await page.locator('#usage-chart .usage-bar').nth(1).getAttribute('title')
+    if (!empty?.startsWith('2026-11-26') || !empty.includes('0 tokens')) return fail(`the gap column is ${empty}`)
+    // The busiest model leads, and the unknown-price note rides the mix line.
+    const models = await page.locator('#usage-models .usage-model-name').allTextContents()
+    if (models.join(',') !== 'p:big,p:small') return fail(`the model order is ${models.join(',')}`)
+    if (!(await page.textContent('#usage-mix')).includes('3 个模型没有价格')) return fail('the unpriced-model note is missing')
+    // Switching the period asks Alma again and redraws what it answers.
+    await page.click('#usage-dialog .usage-periods button[data-period="year"]')
+    const switched = await page.waitForFunction(() => (window.__smoke.requests() || []).some(([name, input]) =>
+      name === 'alma.usage' && input?.period === 'year')
+      && document.querySelector('#usage-tokens')?.textContent === '2.6B', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!switched) return fail('the period switch did not reach the worker')
+    if (!(await page.textContent('#usage-summary')).includes('今年')) return fail('the summary does not name the chosen period')
+    // A year is drawn by month: January through the last recorded month, not 365 daily slivers.
+    const months = await page.locator('#usage-chart .usage-bar').count()
+    if (months !== 11) return fail(`the year chart drew ${months} columns`)
+    if ((await page.textContent('#usage-chart-heading')) !== '每月用量') return fail('the year chart still says 每天')
+    const november = await page.locator('#usage-chart .usage-bar').last().getAttribute('title')
+    if (!november?.startsWith('2026 年 11 月') || !november.includes('1.9B tokens')) return fail(`the last month column is ${november}`)
+    await page.click('#close-usage')
+    if (await page.locator('#usage-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: totals, daily columns, model bars and the period switch reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -938,6 +1032,7 @@ try {
   await checkProject()
   await checkSkills()
   await checkContext()
+  await checkUsage()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

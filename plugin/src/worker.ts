@@ -8,7 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
-  AlmaWorkspace
+  AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -537,6 +537,60 @@ async function getSkills(base: string, workspacePath: string | undefined): Promi
     skills: mapSkills(list?.skills),
     personalPath: text(folder?.personalPath).trim() || null
   }
+}
+
+// Alma's usage screen totals, narrowed to what the panel draws. Every number is coerced: the endpoint
+// sums rows from Alma's database, and a missing field there must read as zero, never as `undefined`.
+const usagePeriods = new Set<AlmaUsagePeriod>(['day', 'week', 'month', 'year'])
+const count = (value: unknown): number => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0
+const money = (value: unknown): number => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0
+const isoDay = /^\d{4}-\d{2}-\d{2}$/
+
+function mapUsageSlices(rows: unknown, pick: (row: any) => { id: string; name: string }): AlmaUsageSlice[] {
+  if (!Array.isArray(rows)) return []
+  const slices: AlmaUsageSlice[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+    const { id, name } = pick(row)
+    if (!id) continue
+    slices.push({ id, name: name || id, tokens: count(row.totalTokens), cost: money(row.cost), messages: count(row.messageCount) })
+  }
+  // Biggest first: the list is drawn as ranked bars, and Alma's order is by id.
+  return slices.sort((a, b) => b.tokens - a.tokens || b.cost - a.cost)
+}
+
+function mapUsageDays(rows: unknown): AlmaUsageDay[] {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .filter((row: any) => row && typeof row.date === 'string' && isoDay.test(row.date))
+    .map((row: any) => ({ date: row.date, tokens: count(row.totalTokens), cost: money(row.cost), messages: count(row.messageCount) }))
+    .sort((a: AlmaUsageDay, b: AlmaUsageDay) => a.date.localeCompare(b.date))
+}
+
+function mapUsage(period: AlmaUsagePeriod, data: any): AlmaUsage {
+  const summary = data?.summary && typeof data.summary === 'object' ? data.summary : {}
+  return {
+    period,
+    summary: {
+      totalTokens: count(summary.totalTokens),
+      inputTokens: count(summary.totalInputTokens),
+      outputTokens: count(summary.totalOutputTokens),
+      cachedTokens: count(summary.totalCachedTokens),
+      reasoningTokens: count(summary.totalReasoningTokens),
+      cost: money(summary.totalCost),
+      messages: count(summary.messageCount),
+      unknownPricingModelCount: count(summary.unknownPricingModelCount)
+    },
+    providers: mapUsageSlices(data?.byProvider, row => ({ id: text(row.providerId).trim(), name: text(row.providerName).trim() })),
+    models: mapUsageSlices(data?.byModel, row => ({ id: text(row.modelId).trim(), name: text(row.modelId).trim() })),
+    days: mapUsageDays(data?.byDate),
+    pricingReady: data?.pricingReady === true
+  }
+}
+
+async function getUsage(base: string, period: AlmaUsagePeriod): Promise<AlmaUsage> {
+  const data = await api<any>(base, `/api/usage/stats?period=${encodeURIComponent(period)}`, 'GET', undefined, 15000)
+  return mapUsage(period, data)
 }
 
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
@@ -1415,6 +1469,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       code: typeof result?.code === 'string' ? result.code : null,
       error: typeof result?.error === 'string' ? result.error : null
     } satisfies AlmaCompactResult
+  })
+  // Alma's usage screen: a read-only total for one period. The period is checked here because Alma
+  // silently ignores an unknown one and would answer with all time.
+  orca.panels.handle('alma.usage', async ({ period }) => {
+    const base = await baseUrl(orca)
+    if (!usagePeriods.has(period)) throw new Error(`用量周期无效：${text(period) || '（空）'}`)
+    return getUsage(base, period)
   })
 
   orca.panels.handle('alma.approvals', async () => {

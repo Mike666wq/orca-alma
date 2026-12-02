@@ -77,6 +77,12 @@ const step = async (name, fn, { soft = false } = {}) => {
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const sameKeys = (object, keys) => JSON.stringify(Object.keys(object).sort()) === JSON.stringify([...keys].sort())
+// The panel's own compact token form, so the check compares what is drawn with what Alma answered.
+const fmt = value => value >= 1e9
+  ? `${(value / 1e9).toFixed(value >= 10e9 ? 0 : 1)}B`
+  : value >= 1e6
+    ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
+    : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
 
 await mkdir(shotsDir, { recursive: true })
 const smoke = await startSmokeServer({ pluginDir, baseUrl })
@@ -398,9 +404,6 @@ try {
     const percent = ctx.result.usagePercent >= 10 ? Math.round(ctx.result.usagePercent) : Math.round(ctx.result.usagePercent * 10) / 10
     const shown = `${percent}%`
     await page.waitForFunction(expected => document.querySelector('#context-percent')?.textContent === expected, shown, { timeout: 10000 })
-    const fmt = value => value >= 1e6
-      ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
-      : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
     await page.click('#context-usage')
     await page.waitForFunction(() => !document.querySelector('#context-panel')?.hidden, null, { timeout: 5000 })
     const total = (await page.textContent('#context-total')).trim()
@@ -417,6 +420,39 @@ try {
     assert(after.messages.length === thread.messages.length, `Alma now has ${after.messages.length} messages`)
     await shot('07b-context-compacted')
     return { percent: shown, tokens: usage.totalTokens, compact: compacted.result.code }
+  })
+
+  await step('usage dialog matches Alma for the period it asks, and the switch reads the next one', async () => {
+    const usageMark = await mark()
+    // The usage link lives in the rail's footer: on a desktop-width window the rail is already open,
+    // and only a narrow one needs the menu button first.
+    if (await page.locator('#show-explorer').isVisible()) await page.click('#show-explorer')
+    await page.click('#open-usage')
+    const asked = await settled('alma.usage', usageMark)
+    assert(asked?.ok, `alma.usage failed: ${asked?.error}`)
+    const period = asked.input.period
+    assert(period === 'week', `the dialog opened on ${period}`)
+    const alma = await (await fetch(`${baseUrl}/api/usage/stats?period=${period}`)).json()
+    assert(asked.result.summary.totalTokens === alma.summary.totalTokens, `worker ${asked.result.summary.totalTokens} vs Alma ${alma.summary.totalTokens}`)
+    assert(asked.result.summary.messages === alma.summary.messageCount, `worker messages ${asked.result.summary.messages} vs ${alma.summary.messageCount}`)
+    assert(asked.result.days.length === alma.byDate.length, `worker days ${asked.result.days.length} vs Alma ${alma.byDate.length}`)
+    await page.waitForFunction(expected => document.querySelector('#usage-tokens')?.textContent === expected, fmt(asked.result.summary.totalTokens), { timeout: 10000 })
+    await shot('08a-usage-week')
+    const yearMark = await mark()
+    await page.click('#usage-dialog .usage-periods button[data-period="year"]')
+    const year = await settled('alma.usage', yearMark)
+    assert(year?.ok && year.input.period === 'year', `year switch ${JSON.stringify(year?.input)}`)
+    const almaYear = await (await fetch(`${baseUrl}/api/usage/stats?period=year`)).json()
+    assert(year.result.summary.cost === Number(almaYear.summary.totalCost.toFixed(2)) || Math.abs(year.result.summary.cost - almaYear.summary.totalCost) < 1e-6, `year cost ${year.result.summary.cost} vs ${almaYear.summary.totalCost}`)
+    await page.waitForFunction(expected => document.querySelector('#usage-tokens')?.textContent === expected, fmt(year.result.summary.totalTokens), { timeout: 10000 })
+    // A year is drawn by month, so its columns are months and the last one is the latest recorded month.
+    const months = await page.locator('#usage-chart .usage-bar').count()
+    const lastMonth = new Date(`${almaYear.byDate.at(-1).date}T00:00:00Z`).getUTCMonth() + 1
+    assert(months === lastMonth, `the year chart drew ${months} of ${lastMonth} months`)
+    assert((await page.textContent('#usage-chart-heading')) === '每月用量', 'the year chart is not labelled by month')
+    await shot('08b-usage-year')
+    await page.click('#close-usage')
+    return { week: asked.result.summary.totalTokens, year: year.result.summary.totalTokens, models: asked.result.models.length }
   })
 
   let retryId

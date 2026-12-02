@@ -10,6 +10,7 @@ const draft = $('draft')
 const dialog = $('edit-dialog')
 const projectDialog = $('project-dialog')
 const skillsDialog = $('skills-dialog')
+const usageDialog = $('usage-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -38,6 +39,8 @@ const state = {
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
+  // The usage dialog: Alma's own totals for the chosen period. Read on every open, never persisted.
+  usageDialog: { period: 'week', usage: null, loading: false, error: '' },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -834,6 +837,172 @@ function closeSkillsDialog() {
   $('thread-actions').focus()
 }
 
+// The usage dialog: Alma's own totals, as its usage screen shows them. The panel only reads, so every
+// open and every period switch is one request; nothing here is cached between opens.
+const periodLabels = { day: '今天', week: '近 7 天', month: '本月', year: '今年' }
+
+// Alma's own format for a cost: cents stay visible, and a fraction of a cent is not rounded to $0.00.
+const formatCost = value => value <= 0 ? '$0' : value < 0.01 ? `$${value.toFixed(4)}` : value < 1 ? `$${value.toFixed(3)}` : `$${value.toFixed(2)}`
+const formatDay = date => {
+  const [, month, day] = date.split('-')
+  return `${Number(month)}/${Number(day)}`
+}
+
+// A day list that skips empty days is not a time axis: fill every day of the period, so the columns
+// stand for real dates and a gap reads as a gap. Every recorded day is in the table below either way.
+function usageDays(usage) {
+  const recorded = new Map(usage.days.map(day => [day.date, day]))
+  const dates = usage.days.map(day => day.date).sort()
+  const last = dates.at(-1) || new Date().toISOString().slice(0, 10)
+  const first = dates[0] || last
+  const days = []
+  for (let cursor = new Date(`${first}T00:00:00Z`); ; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    const date = cursor.toISOString().slice(0, 10)
+    days.push(recorded.get(date) || { date, tokens: 0, cost: 0, messages: 0 })
+    if (date >= last) break
+  }
+  return days
+}
+
+// A year is read by month: 365 daily columns say nothing at panel width. Alma still answers by day, so
+// the months are summed here, and January through the last recorded month are drawn so the year's
+// shape is visible.
+function usageMonths(usage) {
+  const totals = new Map()
+  for (const day of usage.days) {
+    const key = day.date.slice(0, 7)
+    const row = totals.get(key) || { date: key, tokens: 0, cost: 0, messages: 0 }
+    row.tokens += day.tokens
+    row.cost += day.cost
+    row.messages += day.messages
+    totals.set(key, row)
+  }
+  const last = [...totals.keys()].sort().at(-1) || new Date().toISOString().slice(0, 7)
+  const year = Number(last.slice(0, 4))
+  const months = []
+  for (let month = 1; month <= 12; month++) {
+    const key = `${year}-${String(month).padStart(2, '0')}`
+    months.push(totals.get(key) || { date: key, tokens: 0, cost: 0, messages: 0 })
+    if (key >= last) break
+  }
+  return months
+}
+
+function renderUsageChart(usage) {
+  const chart = $('usage-chart')
+  const byMonth = usage.period === 'year'
+  const rows = byMonth ? usageMonths(usage) : usageDays(usage)
+  const unit = byMonth ? '月' : '天'
+  const name = row => byMonth ? `${row.date.slice(0, 4)} 年 ${Number(row.date.slice(5, 7))} 月` : row.date
+  const tick = row => byMonth ? `${Number(row.date.slice(5, 7))}月` : formatDay(row.date)
+  const peak = Math.max(...rows.map(row => row.tokens), 0)
+  // One bar per day (or month), with a hairline baseline and the busiest one marked; the rest read from hover.
+  const bars = rows.map(row => {
+    const bar = make('div', '', 'usage-bar')
+    bar.dataset.date = row.date
+    bar.style.setProperty('--share', peak ? String(row.tokens / peak) : '0')
+    bar.title = `${name(row)} · ${formatTokens(row.tokens)} tokens · ${formatCost(row.cost)} · ${row.messages} 条消息`
+    bar.setAttribute('aria-label', bar.title)
+    if (row.tokens === peak && peak > 0) bar.dataset.peak = 'true'
+    return bar
+  })
+  const axis = make('div', '', 'usage-axis')
+  // A long month would collide; label its ends only, and let hover name each column.
+  const labels = rows.length > 14 ? [rows[0], rows.at(-1)] : rows
+  axis.append(...labels.map(row => make('span', tick(row), 'usage-tick')))
+  chart.replaceChildren(...bars, axis)
+  chart.setAttribute('aria-label', `每${unit}用量，共 ${rows.length} ${unit}，最高 ${formatTokens(peak)} tokens`)
+  $('usage-chart-heading').textContent = `每${unit}用量`
+  $('usage-table-unit').textContent = byMonth ? '月份' : '日期'
+  const recordedRows = rows.filter(row => row.tokens > 0)
+  $('usage-table').querySelector('tbody').replaceChildren(...recordedRows.map(row => {
+    const tr = make('tr')
+    tr.append(make('td', name(row)), make('td', formatTokens(row.tokens)), make('td', formatCost(row.cost)))
+    return tr
+  }))
+  $('usage-table').hidden = !recordedRows.length
+}
+
+function renderUsage() {
+  const dialogState = state.usageDialog
+  const usage = dialogState.usage
+  $('usage-error').textContent = dialogState.error
+  $('usage-error').hidden = !dialogState.error
+  $('usage-body').hidden = !usage
+  for (const button of document.querySelectorAll('#usage-dialog .usage-periods button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.period === dialogState.period))
+  }
+  if (!usage) {
+    $('usage-summary').textContent = dialogState.loading ? '正在读取…' : ''
+    return
+  }
+  const { summary } = usage
+  $('usage-summary').textContent = `${periodLabels[usage.period] || usage.period}${dialogState.loading ? ' · 正在读取…' : ''}`
+  $('usage-tokens').textContent = formatTokens(summary.totalTokens)
+  $('usage-cost').textContent = formatCost(summary.cost)
+  $('usage-messages').textContent = summary.messages.toLocaleString()
+  const mix = [
+    `输入 ${formatTokens(summary.inputTokens)}`,
+    `输出 ${formatTokens(summary.outputTokens)}`,
+    summary.cachedTokens ? `缓存 ${formatTokens(summary.cachedTokens)}` : '',
+    summary.reasoningTokens ? `推理 ${formatTokens(summary.reasoningTokens)}` : '',
+    summary.unknownPricingModelCount ? `${summary.unknownPricingModelCount} 个模型没有价格，费用可能偏低` : ''
+  ].filter(Boolean)
+  $('usage-mix').textContent = mix.join(' · ')
+  renderUsageChart(usage)
+  const models = usage.models.slice(0, 8)
+  $('usage-models').replaceChildren(...(models.length
+    ? models.map(model => {
+      const row = make('div', '', 'usage-model')
+      row.setAttribute('role', 'listitem')
+      const head = make('div', '', 'usage-model-head')
+      head.append(make('span', model.name, 'usage-model-name'), make('span', `${formatTokens(model.tokens)} · ${formatCost(model.cost)}`, 'usage-model-value'))
+      const track = make('div', '', 'usage-track')
+      const fill = make('div', '', 'usage-fill')
+      fill.style.setProperty('--share', String(usage.models[0].tokens ? model.tokens / usage.models[0].tokens : 0))
+      track.append(fill)
+      row.append(head, track)
+      return row
+    })
+    : [make('div', '这个周期还没有记录', 'nav-empty')]))
+}
+
+async function loadUsage(period = state.usageDialog.period) {
+  const dialogState = state.usageDialog
+  dialogState.period = period
+  dialogState.loading = true
+  dialogState.error = ''
+  renderUsage()
+  try {
+    const usage = await call('alma.usage', { period })
+    if (dialogState.period !== period) return
+    dialogState.usage = usage
+  } catch (error) {
+    if (dialogState.period !== period) return
+    dialogState.usage = null
+    dialogState.error = errorText(error)
+  } finally {
+    if (dialogState.period === period) {
+      dialogState.loading = false
+      renderUsage()
+    }
+  }
+}
+
+function openUsageDialog() {
+  const dialogState = state.usageDialog
+  dialogState.usage = null
+  dialogState.error = ''
+  renderUsage()
+  if (!usageDialog.open) usageDialog.showModal()
+  void loadUsage(dialogState.period)
+}
+
+function closeUsageDialog() {
+  usageDialog.close()
+  $('open-usage').focus()
+}
+
 function busy() {
   return !!(state.run?.busy ?? selectedThread()?.busy)
 }
@@ -1045,9 +1214,13 @@ function renderComposer() {
 
 // Context usage: how full the thread is for the model it would run with. It lives in the composer
 // hint, opens a small panel with the numbers, and offers Alma's own manual compaction.
-const formatTokens = value => value >= 1e6
-  ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
-  : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
+// Token counts: a context window is millions at most, but a month of usage runs to billions, so the
+// same compact form goes one step further there.
+const formatTokens = value => value >= 1e9
+  ? `${(value / 1e9).toFixed(value >= 10e9 ? 0 : 1)}B`
+  : value >= 1e6
+    ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
+    : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
 
 function toggleContextPanel(open = $('context-panel').hidden) {
   state.contextOpen = open && !!state.context
@@ -2019,6 +2192,12 @@ skillsDialog.addEventListener('cancel', event => {
   state.skillsDialog.detailId = ''
   state.skillsDialog.detail = null
 })
+$('open-usage').onclick = openUsageDialog
+$('close-usage').onclick = closeUsageDialog
+for (const button of document.querySelectorAll('#usage-dialog .usage-periods button')) {
+  button.onclick = () => { if (!state.usageDialog.loading || state.usageDialog.period !== button.dataset.period) void loadUsage(button.dataset.period) }
+}
+usageDialog.addEventListener('cancel', () => { state.usageDialog.usage = null })
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
 $('tab-config').onclick = () => { setProjectTab('config'); renderProjectAgents() }
@@ -2082,7 +2261,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || usageDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }

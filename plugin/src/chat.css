@@ -86,6 +86,9 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .search-hit[aria-current="true"] :is(.search-hit-project, .search-hit-snippet) { color: inherit; opacity: .8; }
 .search-error { color: var(--danger); }
 .connection { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
+/* The one door to Alma's usage totals, quiet until hovered. */
+.usage-link { flex: none; margin-left: auto; padding: 1px 7px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
+.usage-link:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .dot[data-state="online"] { background: var(--good); }
 .dot[data-state="offline"] { background: var(--danger); }
@@ -319,6 +322,37 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .skill-body > div > :first-child { margin-top: 0; }
 .skill-body pre { max-width: 100%; overflow-x: auto; }
 .skill-body table { display: block; max-width: 100%; overflow-x: auto; }
+/* Usage dialog: Alma's own totals, a column per day, and ranked bars per model. */
+#usage-dialog { width: min(560px, calc(100% - 26px)); }
+.usage-periods { display: flex; gap: 2px; margin: 12px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.usage-periods button { padding: 4px 9px; border-radius: 6px; color: var(--muted); font-size: 12px; font-weight: 550; }
+.usage-periods button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.usage-body { display: grid; gap: 14px; max-height: min(62vh, 520px); overflow-y: auto; padding-right: 2px; }
+.usage-stats { display: flex; gap: 6px; }
+.usage-stat { flex: 1; display: grid; gap: 1px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.usage-stat-value { font-size: 16px; font-weight: 600; }
+.usage-stat-label { color: var(--muted); font-size: 10px; }
+.usage-mix { margin: -6px 0 0; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+.usage-heading { margin: 0 0 6px; color: var(--muted); font-size: 10.5px; font-weight: 600; letter-spacing: .02em; }
+.usage-chart-section { display: grid; gap: 0; }
+/* Columns grow from one hairline baseline; 2px of surface between them keeps neighbours distinct. */
+.usage-chart { display: flex; align-items: flex-end; gap: 2px; height: 92px; padding-top: 12px; border-bottom: 1px solid var(--line); }
+.usage-bar { flex: 1; min-width: 3px; height: max(2px, calc(var(--share, 0) * 88px)); border-radius: 4px 4px 0 0; background: var(--accent); opacity: .55; }
+.usage-bar[data-peak="true"] { opacity: .9; }
+.usage-bar:hover { opacity: 1; }
+.usage-axis { display: flex; justify-content: space-between; gap: 8px; padding-top: 4px; color: var(--muted); font-size: 9.5px; font-variant-numeric: tabular-nums; }
+.usage-table { width: 100%; margin-top: 6px; border-collapse: collapse; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.usage-table th, .usage-table td { padding: 3px 4px; border-bottom: 1px solid var(--line); text-align: left; }
+.usage-table th { font-weight: 600; }
+.usage-table td:not(:first-child), .usage-table th:not(:first-child) { text-align: right; }
+.usage-models { display: grid; gap: 6px; }
+.usage-model { display: grid; gap: 3px; }
+.usage-model-head { display: flex; justify-content: space-between; gap: 8px; min-width: 0; font-size: 11.5px; }
+.usage-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--orca-font-mono, monospace); font-size: 10.5px; }
+.usage-model-value { flex: none; color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+/* A lighter step of the same ramp, so the empty part still reads as the same measure. */
+.usage-track { height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 14%, transparent); overflow: hidden; }
+.usage-fill { height: 100%; width: max(2px, calc(var(--share, 0) * 100%)); border-radius: 999px; background: var(--accent); }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

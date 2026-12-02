@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.12.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.13.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -42,6 +42,7 @@ contain Alma; it only talks to it.
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
+| Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -381,6 +382,27 @@ window, output reserve) and a **压缩上下文** button; the thread menu carrie
   changes, and after a compaction — and hides itself when Alma cannot answer (an older Alma,
   or a thread it no longer has), so it never blocks the composer.
 
+### Usage statistics
+
+**用量** in the rail's footer opens Alma's own usage totals for the period chosen above them:
+**今天**, **近 7 天**, **本月** or **今年**. It is one read-only request per open and per period
+switch (`GET /api/usage/stats?period=…`); nothing is cached between opens.
+
+- Three totals come first — tokens, estimated cost and messages — then the input / output /
+  cached / reasoning split. When Alma has models without a price, the line says so
+  (`N 个模型没有价格，费用可能偏低`), so a cost is never presented as exact when it is not.
+- The chart draws one column per day for a day, week or month period, filling days with no
+  messages so a gap reads as a gap; a year is drawn by month, because 365 two-pixel columns
+  say nothing. Every column carries its date, tokens, cost and message count on hover, the
+  busiest one is marked, and the same numbers are in a table under the chart for screen
+  readers and for copying.
+- The busiest eight models follow, each with its token count and cost, as bars scaled to the
+  busiest. Cost formatting matches Alma's own screen (cents stay visible below $1).
+- The worker validates the period before asking: Alma silently ignores an unknown `period`
+  and would answer all-time, so an invalid one is refused in the panel instead. Every number
+  is coerced to a non-negative number, so a missing field cannot reach the frame as
+  `undefined`.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -438,6 +460,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
         │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
+        │       GET  /api/usage/stats?period=day|week|month|year
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -591,6 +614,25 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.13.0 — usage statistics
+
+- **用量** in the rail's footer shows Alma's own usage totals for today, the last 7 days, this
+  month or this year: tokens, estimated cost and message count, the input/output/cached/
+  reasoning split, a column chart of the period (daily, or monthly for a year), a table of the
+  same numbers, and the busiest eight models with their token counts and cost.
+- One read-only request per open and per period switch: `GET /api/usage/stats?period=…`
+  through the new `alma.usage` request. The worker validates the period (Alma ignores an
+  unknown one and answers all-time) and coerces every number, so a missing field cannot reach
+  the frame as `undefined`. Days with no messages are filled in so a gap in the chart is real.
+- Verified 2026-12-02: 56 plugin tests passed (one new: a period read that sorts models and
+  days, coerces malformed rows to zeroes, and refuses an unknown period). TypeScript reported
+  zero errors; `orca plugin check` was clean; all sixteen startup checks passed (the new one
+  opens the dialog, reads totals, counts the daily columns, checks the gap day, the model order
+  and the unpriced note, then switches to a year and sees monthly columns); and the live
+  browser smoke run passed all 19 checks, including a new one that compares the dialog with
+  `GET /api/usage/stats` for the period it asked, switches to the year and compares again
+  (`08a-usage-week.png`, `08b-usage-year.png` in the ignored shots directory).
 
 ### 0.12.0 — context usage and manual compaction
 
@@ -966,7 +1008,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0` and `v0.12.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0` and `v0.13.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

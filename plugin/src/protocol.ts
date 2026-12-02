@@ -142,6 +142,34 @@ export type AlmaCompactResult = {
   error: string | null
 }
 
+// What Alma's own usage screen totals for one period. `unknownPricingModelCount` counts the models
+// Alma has no price for, so a cost of zero is never mistaken for a free run.
+export type AlmaUsagePeriod = 'day' | 'week' | 'month' | 'year'
+export type AlmaUsageSummary = {
+  totalTokens: number
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  reasoningTokens: number
+  cost: number
+  messages: number
+  unknownPricingModelCount: number
+}
+// One provider or one model within the period; `name` is what Alma labels it with.
+export type AlmaUsageSlice = { id: string; name: string; tokens: number; cost: number; messages: number }
+// A day Alma recorded usage on (`YYYY-MM-DD`), which is what the period's columns are drawn from.
+export type AlmaUsageDay = { date: string; tokens: number; cost: number; messages: number }
+export type AlmaUsage = {
+  period: AlmaUsagePeriod
+  summary: AlmaUsageSummary
+  providers: AlmaUsageSlice[]
+  models: AlmaUsageSlice[]
+  days: AlmaUsageDay[]
+  // Alma prices models from a catalogue it refreshes in the background; false means the costs shown
+  // may still be incomplete.
+  pricingReady: boolean
+}
+
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -282,6 +310,8 @@ export type AlmaRequests = {
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.
   'alma.thread.compact': { input: { threadId: string }; output: AlmaCompactResult }
+  // What Alma's own usage screen totals for a period, narrowed to the numbers the panel draws.
+  'alma.usage': { input: { period: AlmaUsagePeriod }; output: AlmaUsage }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

@@ -1263,3 +1263,51 @@ test('alma.thread.compact posts once and maps both a compaction and nothing to c
   assert.equal(await entry.worker.request('alma.thread.compact', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
   assert.deepEqual(entry.worker.refusals, [])
 })
+
+test('alma.usage reads one period, names each slice, and never trusts a missing field', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/usage\/stats$/, (body, url) => {
+      // A malformed answer for the day period: every field must read as zero, never as `undefined`.
+      if (url.searchParams.get('period') === 'day') {
+        return ok({ summary: { totalTokens: -4, totalCost: null }, byProvider: 'nope', byDate: [{ date: '2026-12-02' }] })
+      }
+      assert.equal(url.searchParams.get('period'), 'week')
+      return ok({
+        summary: { totalTokens: 2151032428, totalInputTokens: 2134610494, totalOutputTokens: 16421934, totalCachedTokens: 2061156919, totalReasoningTokens: 9680608, totalCost: 345.99, messageCount: 618, unknownPricingModelCount: 3 },
+        byProvider: [{ providerId: 'magpie', providerName: 'Magpie', totalTokens: 100, cost: 1.5, messageCount: 4 }],
+        byModel: [
+          { modelId: 'p:small', totalTokens: 10, cost: 0.1, messageCount: 1 },
+          { modelId: 'p:big', totalTokens: 90, cost: 1.4, messageCount: 3 },
+          { totalTokens: 5 }
+        ],
+        byDate: [
+          { date: '2026-11-27', totalTokens: 800, cost: 1.2, messageCount: 9 },
+          { date: 'nonsense', totalTokens: 1 },
+          { date: '2026-11-25', totalTokens: 200, cost: 0.2, messageCount: 2 }
+        ],
+        pricingReady: true
+      })
+    }]
+  ])
+  const week = await entry.worker.request('alma.usage', { period: 'week' })
+  assert.deepEqual(week.summary, {
+    totalTokens: 2151032428, inputTokens: 2134610494, outputTokens: 16421934, cachedTokens: 2061156919,
+    reasoningTokens: 9680608, cost: 345.99, messages: 618, unknownPricingModelCount: 3
+  })
+  // The largest slice leads; a row with no id cannot be labelled and is dropped.
+  assert.deepEqual(week.models.map(model => model.id), ['p:big', 'p:small'])
+  assert.deepEqual(week.days.map(day => day.date), ['2026-11-25', '2026-11-27'])
+  assert.equal(week.providers[0].name, 'Magpie')
+  assert.equal(week.pricingReady, true)
+  // An empty or malformed answer reads as zeroes, not as `undefined` reaching the frame.
+  const day = await entry.worker.request('alma.usage', { period: 'day' })
+  assert.equal(day.summary.totalTokens, 0)
+  assert.equal(day.summary.cost, 0)
+  assert.deepEqual(day.providers, [])
+  assert.deepEqual(day.days, [{ date: '2026-12-02', tokens: 0, cost: 0, messages: 0 }])
+  assert.equal(day.pricingReady, false)
+  // Alma ignores an unknown period and would answer all time, so the worker refuses it first.
+  assert.equal(await entry.worker.request('alma.usage', bad<{ period: 'day' }>({ period: 'forever' })).catch((error: Error) => error.message), '用量周期无效：forever')
+  assert.deepEqual(entry.worker.refusals, [])
+})

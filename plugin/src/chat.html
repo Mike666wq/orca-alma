@@ -24,7 +24,10 @@
         <div class="section-title"><span>项目</span><button class="icon" type="button" id="new-project" aria-label="新建项目" title="新建项目">＋</button></div>
         <div id="threads" class="project-list"></div>
       </nav>
-      <footer class="connection"><span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span></footer>
+      <footer class="connection">
+        <span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span>
+        <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
+      </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
     <main>
@@ -221,6 +224,43 @@
       <div id="skill-body" class="skill-body"></div>
     </section>
     <p class="project-hint">技能来自 Alma 的扫描结果；开关会写回 Alma，正文只读显示。</p>
+  </dialog>
+  <dialog id="usage-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>用量</h2>
+        <span id="usage-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="close-usage" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div class="usage-periods" role="group" aria-label="统计周期">
+      <button type="button" data-period="day">今天</button>
+      <button type="button" data-period="week">近 7 天</button>
+      <button type="button" data-period="month">本月</button>
+      <button type="button" data-period="year">今年</button>
+    </div>
+    <div id="usage-error" class="dialog-error" role="alert" hidden></div>
+    <div id="usage-body" class="usage-body">
+      <div class="usage-stats">
+        <div class="usage-stat"><span class="usage-stat-label">Tokens</span><b id="usage-tokens" class="usage-stat-value">–</b></div>
+        <div class="usage-stat"><span class="usage-stat-label">费用</span><b id="usage-cost" class="usage-stat-value">–</b></div>
+        <div class="usage-stat"><span class="usage-stat-label">消息</span><b id="usage-messages" class="usage-stat-value">–</b></div>
+      </div>
+      <p id="usage-mix" class="usage-mix"></p>
+      <section class="usage-chart-section">
+        <h3 class="usage-heading" id="usage-chart-heading">每天用量</h3>
+        <div id="usage-chart" class="usage-chart" role="img" aria-label="每天用量"></div>
+        <table id="usage-table" class="usage-table" hidden>
+          <thead><tr><th id="usage-table-unit">日期</th><th>Tokens</th><th>费用</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+      <section>
+        <h3 class="usage-heading">按模型</h3>
+        <div id="usage-models" class="usage-models" role="list"></div>
+      </section>
+    </div>
+    <p class="project-hint">数字来自 Alma 自己的用量统计，费用按 Alma 的模型价格估算。</p>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>
