@@ -65,6 +65,7 @@ const state = {
     // board keeps its cards, so reopening it never asks Alma again.
     boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: '',
     boardCardBusy: '', boardCardConfirm: '', boardAdd: '', boardAddTitle: '', boardAddBody: '', boardAddError: '', boardAddBusy: false,
+    boardSend: '', boardSendText: '', boardSendError: '', boardSendBusy: false,
     // Swarms and herdr's availability, read on open and on refresh. Read-only: no member is added,
     // messaged, ended or killed from here.
     swarms: null, swarmLoading: false, swarmError: '',
@@ -1892,7 +1893,21 @@ function boardCard(card, board) {
     run.setAttribute('aria-label', confirming ? `确认运行 ${card.title}` : `运行 ${card.title}`)
     actions.append(run)
   }
+  // Sending hands the card's chat more work and puts the card back in progress; with no live chat
+  // Alma appends the text to the card and starts it, which spends that agent's quota.
+  if (dialogState.boardSend !== card.id) {
+    const send = button('发送', 'board-card-send', () => {
+      dialogState.boardSend = card.id
+      dialogState.boardSendText = ''
+      dialogState.boardSendError = ''
+      renderBoards()
+    })
+    send.disabled = !!dialogState.boardCardBusy
+    send.setAttribute('aria-label', `给 ${card.title} 发送更多工作`)
+    actions.append(send)
+  }
   node.append(actions)
+  if (dialogState.boardSend === card.id) node.append(boardSendBox(card, board))
   if (busy) node.classList.add('busy')
   return node
 }
@@ -2046,6 +2061,74 @@ async function addBoardCard(board) {
     dialogState.boardAddError = `添加卡片失败：${errorText(error)}`
   } finally {
     dialogState.boardAddBusy = false
+    renderBoards()
+  }
+}
+
+// Sending more work is a card write with two possible outcomes: a live chat gets the text and the
+// card returns to In progress, while a gone chat makes Alma append the text to the card and start it
+// again. The form says so before anything is sent.
+function boardSendBox(card, board) {
+  const dialogState = state.orchestrationDialog
+  const form = make('form', '', 'board-send-form')
+  const text = make('textarea', '', 'board-send-text')
+  text.rows = 2
+  text.maxLength = 20000
+  text.placeholder = '要把什么交给这张卡片'
+  text.setAttribute('aria-label', `交给 ${card.title} 的工作`)
+  text.value = dialogState.boardSendText
+  text.oninput = () => { dialogState.boardSendText = text.value }
+  const error = make('div', dialogState.boardSendError, 'dialog-error')
+  error.setAttribute('role', 'alert')
+  error.hidden = !dialogState.boardSendError
+  const hint = make('p', '发送会把内容交给卡片自己的会话，卡片回到进行；没有可用的会话时 Alma 会把内容加到卡片上并重新启动，消耗该 agent 的额度。', 'project-hint')
+  const actions = make('div', '', 'herdr-form-actions')
+  const cancel = button('取消', '', () => {
+    dialogState.boardSend = ''
+    dialogState.boardSendText = ''
+    dialogState.boardSendError = ''
+    renderBoards()
+  })
+  const submit = button(dialogState.boardSendBusy ? '发送中…' : '发送', 'board-send-submit', () => void sendBoardCard(card, board))
+  submit.type = 'button'
+  submit.disabled = dialogState.boardSendBusy
+  actions.append(cancel, submit)
+  form.append(text, error, hint, actions)
+  form.onsubmit = event => { event.preventDefault(); void sendBoardCard(card, board) }
+  return form
+}
+
+async function sendBoardCard(card, board) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardSendBusy || dialogState.boardCardBusy) return
+  const work = dialogState.boardSendText.trim()
+  dialogState.boardSendError = ''
+  if (!work) {
+    dialogState.boardSendError = '先写下要发送的内容'
+    renderBoards()
+    return
+  }
+  dialogState.boardSendBusy = true
+  dialogState.boardCardBusy = card.id
+  renderBoards()
+  try {
+    const result = await call('alma.board.send', { cardId: card.id, text: work })
+    const cards = dialogState.boardCards[board.id]
+    if (cards) dialogState.boardCards[board.id] = cards.map(item => (item.id === result.card.id ? result.card : item))
+    if (result.error) {
+      // Alma still answers with the card; keep the form open so the text is not lost.
+      dialogState.boardSendError = `发送失败：${result.error}`
+    } else {
+      dialogState.boardSend = ''
+      dialogState.boardSendText = ''
+      showFeedback(`已把这件事交给「${result.card.title}」`)
+    }
+    void loadBoards({ quiet: true })
+  } catch (error) {
+    dialogState.boardSendError = `发送失败：${errorText(error)}`
+  } finally {
+    dialogState.boardSendBusy = false
+    dialogState.boardCardBusy = ''
     renderBoards()
   }
 }

@@ -1781,6 +1781,51 @@ test('alma.board.add names a missing board or title, long fields, a deleted boar
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.board.send hands trimmed work to a card and keeps the card and Alma\'s start error', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/boards\/cards\/c1\/send$/, body => {
+      seen = body
+      return ok({ card: { id: 'c1', title: '修复登录', body: '复现并修复', column: 'doing', order: 0, agent: 'claude', needsYou: false, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'working', title: '修复登录' } } })
+    }]
+  ])
+  const sent = await entry.worker.request('alma.board.send', { cardId: '  c1 ', text: '  补一个回归测试  ' })
+  assert.deepEqual(seen, { text: '补一个回归测试' })
+  assert.equal(sent.card.column, 'doing')
+  assert.equal(sent.error, null)
+  assert.deepEqual(sent.card.chat, { paneId: 'p1', agent: 'claude', status: 'working', title: '修复登录' })
+
+  // A card whose chat is gone is appended to and started; Alma's start failure comes back as `error`.
+  const refused = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/boards\/cards\/c2\/send$/, () => ok({ card: { id: 'c2', title: '写文档', column: 'todo' }, error: ' 没有可用的终端工作区 ' })]
+  ])
+  const answer = await refused.worker.request('alma.board.send', { cardId: 'c2', text: '继续' })
+  assert.equal(answer.error, '没有可用的终端工作区')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.send names a missing card or text, long work, a deleted card, offline herdr and an unreadable answer', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.board.send', { cardId: '  ', text: 'x' }).catch((error: Error) => error.message), '卡片 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.board.send', { cardId: 'c1', text: '   ' }).catch((error: Error) => error.message), '要发送的内容 不能为空')
+  assert.equal(await entry.worker.request('alma.board.send', { cardId: 'c1', text: 'x'.repeat(20001) }).catch((error: Error) => error.message), '要发送的内容太长了')
+
+  const gone = await mount([...catalogRoutes(), [/^POST \/api\/boards\/cards\/gone\/send$/, () => ({ status: 404, body: { error: 'Card not found' } })]])
+  assert.equal(await gone.worker.request('alma.board.send', { cardId: 'gone', text: 'x' }).catch((error: Error) => error.message), '卡片不存在或已被删除')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/boards\/cards\/c1\/send$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.board.send', { cardId: 'c1', text: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法把任务交给这张卡片')
+
+  const refused = await mount([...catalogRoutes(), [/^POST \/api\/boards\/cards\/c1\/send$/, () => ok({ error: { code: 'bad_request', message: 'no live chat' } })]])
+  assert.equal(await refused.worker.request('alma.board.send', { cardId: 'c1', text: 'x' }).catch((error: Error) => error.message), 'no live chat')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/boards\/cards\/c1\/send$/, () => ok({})]])
+  assert.equal(await silent.worker.request('alma.board.send', { cardId: 'c1', text: 'x' }).catch((error: Error) => error.message), 'Alma 返回的看板卡片无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.swarms keeps Alma order, clamps counts and reads herdr availability', async () => {
   const entry = await mount([
     ...catalogRoutes(),

@@ -5,7 +5,7 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
-  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCounts, AlmaBoards,
+  AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose,
@@ -1067,6 +1067,23 @@ async function runBoardCard(base: string, cardId: unknown): Promise<AlmaBoardCar
     throw missing(error) ? new Error('卡片不存在或已被删除') : error
   })
   if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法运行这张卡片')
+  const card = mapBoardCard(result?.card)
+  if (!card) throw new Error('Alma 返回的看板卡片无法读取')
+  return { card, error: text(result.error).trim() || null }
+}
+
+// Sending more work hands the text to the card's own chat and puts the card back in progress. When
+// the chat is gone Alma appends the text to the card and starts it instead, so this can spend that
+// agent's quota; a start Alma could not do still answers with the card and puts the reason in `error`.
+async function sendBoardCard(base: string, input: { cardId?: unknown; text?: unknown }): Promise<AlmaBoardCardSend> {
+  const id = required(input?.cardId, '卡片 ID ').trim()
+  const work = required(input?.text, '要发送的内容 ').trim()
+  if (work.length > 20000) throw new Error('要发送的内容太长了')
+  const result = await api<any>(base, `/api/boards/cards/${encodeURIComponent(id)}/send`, 'POST', json({ text: work })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法把任务交给这张卡片')
+    throw missing(error) ? new Error('卡片不存在或已被删除') : error
+  })
+  if (result?.error && typeof result.error === 'object') throw new Error(text(result.error.message).trim() || 'Alma 无法把任务交给这张卡片')
   const card = mapBoardCard(result?.card)
   if (!card) throw new Error('Alma 返回的看板卡片无法读取')
   return { card, error: text(result.error).trim() || null }
@@ -2339,6 +2356,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.board.run', async ({ cardId }) => {
     const base = await baseUrl(orca)
     return runBoardCard(base, cardId)
+  })
+  orca.panels.handle('alma.board.send', async input => {
+    const base = await baseUrl(orca)
+    return sendBoardCard(base, input)
   })
   orca.panels.handle('alma.board.add', async input => {
     const base = await baseUrl(orca)
