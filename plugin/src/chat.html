@@ -367,7 +367,24 @@
         <div id="swarms-error" class="dialog-error" role="alert" hidden></div>
       </section>
       <section>
-        <h3 class="usage-heading" id="herdr-heading">终端会话</h3>
+        <div class="herdr-head">
+          <h3 class="usage-heading" id="herdr-heading">终端会话</h3>
+          <button type="button" id="herdr-new">新建会话</button>
+        </div>
+        <form id="herdr-form" class="herdr-form" hidden>
+          <div class="herdr-form-row">
+            <select id="herdr-workspace" aria-label="终端工作区"></select>
+            <select id="herdr-agent" aria-label="编码 agent"></select>
+          </div>
+          <input id="herdr-title" type="text" maxlength="120" placeholder="会话名称（可选）" aria-label="会话名称" autocomplete="off">
+          <textarea id="herdr-task" rows="3" maxlength="20000" placeholder="交给这个终端会话的任务" aria-label="任务内容"></textarea>
+          <div id="herdr-form-error" class="dialog-error" role="alert" hidden></div>
+          <div class="herdr-form-actions">
+            <button type="button" id="herdr-cancel">取消</button>
+            <button type="submit" id="herdr-start">启动</button>
+          </div>
+          <p class="project-hint">启动会打开一个真实的编码 agent 并把任务发过去，消耗该 agent 自己的额度。</p>
+        </form>
         <div id="herdr-workspaces" class="herdr-workspaces" role="list" aria-live="polite"></div>
         <div id="herdr-workspaces-error" class="dialog-error" role="alert" hidden></div>
       </section>

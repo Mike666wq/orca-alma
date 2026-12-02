@@ -505,6 +505,22 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .swarm-count[data-kind="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
 .swarm-meta { color: var(--muted); font-size: 9.5px; }
 /* Herdr workspaces and their chats: read-only, one workspace expanding to its panes. */
+.herdr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.herdr-head .usage-heading { margin-bottom: 6px; }
+#herdr-new { flex: none; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10.5px; }
+#herdr-new:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+#herdr-new:disabled { opacity: .45; }
+.herdr-form { display: grid; gap: 6px; margin: 0 0 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.herdr-form[hidden] { display: none; }
+.herdr-form-row { display: flex; gap: 6px; }
+.herdr-form-row select { flex: 1; width: auto; min-width: 0; padding: 5px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--canvas); color: var(--ink); font-size: 12px; }
+.herdr-form input, .herdr-form textarea { width: 100%; box-sizing: border-box; padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--canvas); color: var(--ink); font: inherit; font-size: 12px; }
+.herdr-form textarea { resize: vertical; min-height: 58px; line-height: 1.45; }
+.herdr-form-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.herdr-form-actions button { padding: 4px 12px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 11.5px; }
+.herdr-form-actions #herdr-start { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.herdr-form-actions #herdr-start:disabled { opacity: .55; }
+.herdr-form .project-hint { margin: 0; }
 .herdr-workspaces { display: grid; gap: 3px; }
 .herdr-workspace { border: 1px solid transparent; border-radius: 8px; }
 .herdr-workspace:hover { border-color: var(--line); background: var(--hover); }

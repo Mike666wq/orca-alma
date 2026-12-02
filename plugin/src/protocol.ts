@@ -307,6 +307,15 @@ export type AlmaHerdrWorkspace = {
 export type AlmaHerdrWorkspaces = {
   workspaces: AlmaHerdrWorkspace[]
 }
+// What Alma reports after opening a chat or handing a task to one. `reused` means a free pane in
+// the workspace took the task instead of a new one being opened.
+export type AlmaHerdrLaunch = {
+  paneId: string | null
+  workspaceId: string | null
+  workspace: string | null
+  agent: string | null
+  reused: boolean
+}
 // One stored memory. `metadata` is Alma's own bag: the panel keeps the source, durability and tags it
 // draws and drops the rest, so a later Alma field cannot leak into the frame. `score` is present only
 // on a semantic search answer.
@@ -546,6 +555,10 @@ export type AlmaRequests = {
   // Alma's swarms and the herdr layer they run in, read-only.
   'alma.swarms': { input: Record<string, never>; output: AlmaSwarms }
   'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }
+  'alma.herdr.new': {
+    input: { workspace: string; text: string; agent?: string; title?: string }
+    output: AlmaHerdrLaunch
+  }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

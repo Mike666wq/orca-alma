@@ -1954,6 +1954,61 @@ test('alma.herdr.workspaces accepts an empty herdr and names an unreadable list'
   assert.deepEqual(broken.worker.refusals, [])
 })
 
+test('alma.herdr.new sends the task once and maps the pane Alma opened or reused', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, body => {
+      seen = body
+      return ok({
+        result: { pane_id: 'hc:t9', workspace_id: 'hc:w1', workspace: 'Alma-work', agent: 'claude', reused: false },
+        line: 'opened hc:t9'
+      })
+    }]
+  ])
+  const opened = await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '  跑冒烟  ', agent: 'claude', title: ' 发布 ' })
+  assert.deepEqual(seen, { workspace: 'hc:w1', agent: 'claude', title: '发布', text: '跑冒烟' })
+  assert.deepEqual(opened, { paneId: 'hc:t9', workspaceId: 'hc:w1', workspace: 'Alma-work', agent: 'claude', reused: false })
+
+  // Defaults are omitted rather than sent empty, and a reused free pane is reported.
+  const defaults = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/task$/, body => {
+      seen = body
+      return ok({ result: { pane_id: 'hc:t2', workspace_id: 'hc:w1', reused: true } })
+    }]
+  ])
+  const reused = await defaults.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: '继续', agent: '', title: '   ' })
+  assert.deepEqual(seen, { workspace: 'hc:w1', text: '继续' })
+  assert.equal(reused.paneId, 'hc:t2')
+  assert.equal(reused.reused, true)
+  assert.equal(reused.agent, null)
+  assert.equal(reused.workspace, null)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.new names a missing task or workspace, an offline herdr and Alma\'s own refusal', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.herdr.new', bad<{ workspace: string; text: string }>({ workspace: ' ', text: 'x' })).catch((error: Error) => error.message), '终端工作区 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.new', bad<{ workspace: string; text: string }>({ workspace: 'hc:w1', text: '  ' })).catch((error: Error) => error.message), '任务内容 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x'.repeat(20001) }).catch((error: Error) => error.message), '任务内容太长了')
+  assert.equal(await entry.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x', agent: 'vim' as any }).catch((error: Error) => error.message), 'agent 只能是 claude、codex 或 pi')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x' }).catch((error: Error) => error.message), 'Herdr 离线，无法启动终端会话')
+
+  // A busy pane is an HTTP 200 with an error object; its message is what the person needs to see.
+  const busy = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ error: { code: 'busy', message: 'chat hc:t2 is busy' } })]])
+  assert.equal(await busy.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x' }).catch((error: Error) => error.message), 'chat hc:t2 is busy')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ error: { code: 'busy' } })]])
+  assert.equal(await silent.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x' }).catch((error: Error) => error.message), 'Alma 无法启动这个终端会话')
+
+  const broken = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/task$/, () => ok({ result: {} })]])
+  assert.equal(await broken.worker.request('alma.herdr.new', { workspace: 'hc:w1', text: 'x' }).catch((error: Error) => error.message), 'Alma 没有返回新的终端会话')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

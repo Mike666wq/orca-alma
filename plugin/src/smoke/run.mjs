@@ -733,8 +733,14 @@ try {
       await page.waitForFunction(count => document.querySelectorAll('#herdr-workspaces .herdr-workspace .herdr-chat').length === count, panes.length, { timeout: 10000 })
       const drawn = await page.locator('#herdr-workspaces .herdr-workspace .herdr-chat-pane').allTextContents()
       assert(drawn.join() === panes.map(chat => chat.pane_id).join(), 'the expanded chats do not follow Alma')
+      // The launch form opens in the real panel; Cancel closes it without starting an agent.
+      await page.click('#herdr-new')
+      await page.waitForSelector('#herdr-form', { state: 'visible', timeout: 5000 })
+      await shot('08k-herdr-form')
+      await page.click('#herdr-cancel')
+      await page.waitForSelector('#herdr-form', { state: 'hidden', timeout: 5000 })
     }
-    // The workspaces are read-only: no other herdr route was sent.
+    // The workspaces are read-only in this run: no launch and no other herdr route was sent.
     const requests = (await state()).requests.map(entry => entry.name)
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
     assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces'), `a herdr route was sent: ${herdrRoutes.join(',')}`)

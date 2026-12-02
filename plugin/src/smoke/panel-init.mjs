@@ -307,6 +307,22 @@ const shim = mode => `(() => {
         ]
         window.__smoke.workspaceRequests ||= 0
         if (name === 'alma.herdr.workspaces') { window.__smoke.workspaceRequests += 1; return { workspaces: window.__smoke.workspaces } }
+        window.__smoke.workspaceSeq ||= 0
+        if (name === 'alma.herdr.new') {
+          const workspace = window.__smoke.workspaces.find(item => item.id === input?.workspace)
+          if (!workspace) throw new Error('终端工作区不存在')
+          const pane = {
+            paneId: 'hc:new' + (++window.__smoke.workspaceSeq),
+            tab: input?.title || String(input?.text || '').slice(0, 20) || '新会话',
+            agent: input?.agent || 'claude',
+            status: 'working',
+            title: 'Claude Code',
+            cwd: workspace.folder,
+            followed: false
+          }
+          workspace.chats.push(pane)
+          return { paneId: pane.paneId, workspaceId: workspace.id, workspace: workspace.label, agent: pane.agent, reused: false }
+        }
         ` : ''}
         ${mode === 'memories' ? `
         if (name === 'alma.models') return []
@@ -1820,18 +1836,48 @@ async function checkHerdr() {
       return item?.textContent.includes('这个工作区还没有会话')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!empty) return fail('an empty workspace did not explain itself')
+    // Launching a chat: an empty task never reaches the worker, then one task sends and its pane
+    // appears in the expanded workspace.
+    await page.click('#herdr-new')
+    if (!(await page.locator('#herdr-form').isVisible())) return fail('the launch form did not open')
+    const workspaceOptions = await page.locator('#herdr-workspace option').allTextContents()
+    if (workspaceOptions.join(',') !== 'Alma-work · alma-work,skate-dev') return fail(`the workspace options read ${workspaceOptions.join(',')}`)
+    const agentOptions = await page.locator('#herdr-agent option').allTextContents()
+    if (agentOptions.join(',') !== 'Alma 默认 agent,claude,codex,pi') return fail(`the agent options read ${agentOptions.join(',')}`)
+    await page.click('#herdr-start')
+    if (!((await page.textContent('#herdr-form-error')) || '').includes('先写下')) return fail('an empty task was accepted')
+    const launchRequests = () => page.evaluate(() => window.__smoke.requests().filter(([name]) => name === 'alma.herdr.new'))
+    if ((await launchRequests()).length) return fail('an empty task reached the worker')
+    await page.selectOption('#herdr-workspace', 'hc:w1')
+    await page.selectOption('#herdr-agent', 'codex')
+    await page.fill('#herdr-title', '新终端')
+    await page.fill('#herdr-task', '跑冒烟')
+    await page.click('#herdr-start')
+    const launched = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'Alma-work')
+      return document.querySelector('#herdr-form')?.hidden === true
+        && item?.querySelectorAll('.herdr-chat').length === 4
+        && item?.textContent.includes('hc:new1')
+        && item?.textContent.includes('工作中')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!launched) return fail('the launched chat did not appear')
+    const launchCall = (await launchRequests())[0]?.[1]
+    if (launchCall?.workspace !== 'hc:w1' || launchCall?.text !== '跑冒烟' || launchCall?.agent !== 'codex' || launchCall?.title !== '新终端') return fail(`launch sent ${JSON.stringify(launchCall)}`)
     // An empty herdr explains itself too.
     await page.evaluate(() => { window.__smoke.workspaces.length = 0 })
     await page.click('#orchestration-refresh')
     const emptyAll = await page.waitForFunction(() => document.querySelector('#herdr-workspaces')?.textContent.includes('还没有终端会话'), null, { timeout: 5000 }).then(() => true, () => false)
     if (!emptyAll) return fail('an empty herdr did not explain itself')
-    // Read-only: no herdr route other than the workspace read was sent.
+    // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    if (herdrRoutes.some(name => name !== 'alma.herdr.workspaces')) return fail(`a herdr route was sent: ${herdrRoutes.join(',')}`)
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new')
+    if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
+    if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse and the empty states all read only`)
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch and the empty states`)
   } finally {
     if (errors.length) {
       failed = true

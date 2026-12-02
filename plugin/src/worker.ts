@@ -7,7 +7,7 @@ import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
-  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces,
+  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1114,6 +1114,34 @@ async function getHerdrWorkspaces(base: string): Promise<AlmaHerdrWorkspaces> {
   }
 }
 
+// Opening a chat (or handing the task to a free one in the workspace) is the one herdr write the
+// panel makes. Alma answers a busy or blocked pane with HTTP 200 and an `error` object, so that is
+// checked here as well as the plain HTTP failures.
+async function launchHerdrChat(base: string, input: { workspace?: unknown; text?: unknown; agent?: unknown; title?: unknown }): Promise<AlmaHerdrLaunch> {
+  const workspace = required(input?.workspace, '终端工作区 ').trim()
+  const task = required(input?.text, '任务内容 ').trim()
+  if (task.length > 20000) throw new Error('任务内容太长了')
+  const agent = typeof input?.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined
+  if (agent && !['claude', 'codex', 'pi'].includes(agent)) throw new Error('agent 只能是 claude、codex 或 pi')
+  const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 120) : undefined
+  const result = await api<any>(base, '/api/herdr/task', 'POST', json({ workspace, agent, title, text: task })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法启动终端会话')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || 'Alma 无法启动这个终端会话')
+  }
+  const paneId = text(result?.result?.pane_id).trim()
+  if (!paneId) throw new Error('Alma 没有返回新的终端会话')
+  return {
+    paneId,
+    workspaceId: text(result.result.workspace_id).trim() || null,
+    workspace: text(result.result.workspace).trim() || null,
+    agent: text(result.result.agent).trim() || null,
+    reused: result.result.reused === true
+  }
+}
+
 // Alma stores a memory's extra fields as one bag; the panel draws only the source, durability and
 // tags, so everything else stays in the worker. Older rows may hold that bag as a JSON string.
 function memoryMetadata(value: unknown): Record<string, any> {
@@ -2158,6 +2186,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.workspaces', async () => {
     const base = await baseUrl(orca)
     return getHerdrWorkspaces(base)
+  })
+  orca.panels.handle('alma.herdr.new', async input => {
+    const base = await baseUrl(orca)
+    return launchHerdrChat(base, input)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

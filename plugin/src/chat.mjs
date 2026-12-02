@@ -66,7 +66,7 @@ const state = {
     swarms: null, swarmLoading: false, swarmError: '',
     // Herdr's workspaces and the chats in them, also read-only. `herdrOpen` says which workspace is
     // expanded; a workspace's chats stay cached when it collapses.
-    herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}
+    herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}, herdrSaving: false
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -2114,6 +2114,7 @@ function renderHerdr() {
     children.push(...data.workspaces.map(herdrWorkspaceRow))
   }
   $('herdr-workspaces').replaceChildren(...children)
+  $('herdr-new').disabled = !data || data.workspaces.length === 0
 }
 
 async function loadHerdr() {
@@ -2129,6 +2130,75 @@ async function loadHerdr() {
   } finally {
     dialogState.herdrLoading = false
     renderHerdr()
+  }
+}
+
+// Launching a chat is the one herdr write here. The form only offers workspaces Alma already has,
+// and the panel reloads the workspaces afterwards so the new (or reused) pane is visible.
+function showHerdrFormError(message) {
+  $('herdr-form-error').textContent = message
+  $('herdr-form-error').hidden = !message
+}
+
+function openHerdrForm() {
+  const dialogState = state.orchestrationDialog
+  const workspaces = dialogState.herdr?.workspaces || []
+  if (!workspaces.length) return
+  const workspaceSelect = $('herdr-workspace')
+  workspaceSelect.replaceChildren(...workspaces.map(workspace => {
+    const folder = workspace.folder ? folderName(workspace.folder) : ''
+    const option = make('option', folder && folder !== workspace.label ? `${workspace.label} · ${folder}` : workspace.label)
+    option.value = workspace.id
+    return option
+  }))
+  const agents = dialogState.swarms?.agents?.length ? dialogState.swarms.agents : ['claude', 'codex', 'pi']
+  const agentSelect = $('herdr-agent')
+  const options = [''].concat(agents).map(agent => {
+    const option = make('option', agent ? agent : 'Alma 默认 agent')
+    option.value = agent
+    return option
+  })
+  agentSelect.replaceChildren(...options)
+  showHerdrFormError('')
+  $('herdr-form').hidden = false
+  $('herdr-new').hidden = true
+  $('herdr-task').focus()
+}
+
+function closeHerdrForm() {
+  state.orchestrationDialog.herdrSaving = false
+  $('herdr-start').disabled = false
+  $('herdr-form').hidden = true
+  $('herdr-form').reset()
+  showHerdrFormError('')
+  $('herdr-new').hidden = false
+}
+
+async function launchHerdr() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.herdrSaving) return
+  const workspace = $('herdr-workspace').value
+  const task = $('herdr-task').value.trim()
+  if (!workspace) return showHerdrFormError('先选择一个终端工作区')
+  if (!task) {
+    showHerdrFormError('先写下要交给这个会话的任务')
+    $('herdr-task').focus()
+    return
+  }
+  const agent = $('herdr-agent').value
+  const title = $('herdr-title').value.trim()
+  dialogState.herdrSaving = true
+  $('herdr-start').disabled = true
+  try {
+    const result = await call('alma.herdr.new', { workspace, text: task, ...(agent && { agent }), ...(title && { title }) })
+    dialogState.herdrOpen[result.workspaceId || workspace] = true
+    closeHerdrForm()
+    await loadHerdr()
+  } catch (error) {
+    showHerdrFormError(errorText(error))
+  } finally {
+    dialogState.herdrSaving = false
+    $('herdr-start').disabled = false
   }
 }
 
@@ -2278,7 +2348,7 @@ function openOrchestrationDialog() {
 }
 
 function closeOrchestrationDialog() {
-  if (state.orchestrationDialog.sending) return
+  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) return
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
   state.orchestrationDialog.confirmStop = ''
@@ -3765,6 +3835,9 @@ promptsDialog.addEventListener('cancel', event => {
 $('open-orchestration').onclick = openOrchestrationDialog
 $('close-orchestration').onclick = closeOrchestrationDialog
 $('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms(); void loadHerdr() }
+$('herdr-new').onclick = openHerdrForm
+$('herdr-cancel').onclick = closeHerdrForm
+$('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
@@ -3772,7 +3845,17 @@ $('dispatch-task').onkeydown = event => {
     void dispatchTask()
   }
 }
-orchestrationDialog.addEventListener('cancel', event => { if (state.orchestrationDialog.sending) event.preventDefault() })
+orchestrationDialog.addEventListener('cancel', event => {
+  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) {
+    event.preventDefault()
+    return
+  }
+  // Esc closes the launch form first, then the dialog.
+  if (!$('herdr-form').hidden) {
+    event.preventDefault()
+    closeHerdrForm()
+  }
+})
 orchestrationDialog.addEventListener('close', () => {
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
@@ -3781,6 +3864,7 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.routineConfirm = ''
   state.orchestrationDialog.boardBusy = ''
   state.orchestrationDialog.boardOpen = {}
+  closeHerdrForm()
 })
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }
