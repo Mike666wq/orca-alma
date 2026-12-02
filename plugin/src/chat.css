@@ -430,6 +430,37 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .routine-run { display: flex; gap: 6px; align-items: baseline; padding: 3px 4px; border-radius: 5px; text-align: left; background: none; color: inherit; font-size: 10.5px; }
 .routine-run-time { flex: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .routine-run-result { min-width: 0; overflow-wrap: anywhere; }
+/* Boards: read-only rows above the routines, each expanding to its cards grouped by column. */
+.boards-list { display: grid; gap: 3px; }
+.board-item { border: 1px solid transparent; border-radius: 8px; }
+.board-item:hover { border-color: var(--line); background: var(--hover); }
+.board-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; width: 100%; padding: 6px 4px 6px 6px; border: 1px solid transparent; border-radius: 8px; background: none; color: inherit; text-align: left; }
+.board-row:hover { border-color: var(--line); background: var(--hover); }
+.board-row[aria-expanded="true"] { border-color: var(--line); }
+.board-main { flex: 1 1 150px; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
+.board-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-parallel { flex: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.board-counts { flex: none; display: flex; flex-wrap: wrap; gap: 3px; margin-left: auto; }
+.board-count { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.board-count[data-kind="todo"] { color: var(--ink); }
+.board-count[data-kind="doing"] { background: var(--accent-soft); color: var(--accent); }
+.board-count[data-kind="review"] { background: color-mix(in srgb, #a16207 14%, transparent); color: #a16207; }
+.board-count[data-kind="done"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.board-needs { padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.board-cards { display: grid; gap: 6px; margin: 0 6px 6px 14px; padding-left: 8px; border-left: 1px solid var(--line); }
+.board-column { display: grid; gap: 3px; }
+.board-column-head { color: var(--muted); font-size: 10px; font-weight: 600; }
+.board-card { display: grid; gap: 1px; padding: 4px 6px; border: 1px solid transparent; border-radius: 6px; }
+.board-card:hover { border-color: var(--line); }
+.board-card-title { font-size: 11.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; color: var(--muted); font-size: 10px; }
+.board-card-agent { white-space: nowrap; }
+.board-card-status { white-space: nowrap; }
+.board-card-status[data-state="working"] { color: var(--accent); }
+.board-card-status[data-state="blocked"] { color: var(--danger); font-weight: 600; }
+.board-card-status[data-state="done"] { color: var(--good); }
+.board-card-body { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.board-card-error { color: var(--danger); font-size: 10.5px; overflow-wrap: anywhere; }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

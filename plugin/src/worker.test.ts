@@ -1504,6 +1504,84 @@ test('alma.routine.runs maps history, clamps the limit and names a missing job',
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.boards maps counts, drops nameless rows and sorts by name then id', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/boards$/, () => ok({
+      boards: [
+        { id: 'b2', name: 'Beta', parallel: '3', follow: 1, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-02T09:00:00Z', counts: { todo: '2', doing: -1, review: 1.9, done: null, needsYou: 'x' } },
+        { id: 'b1', name: 'Alpha', parallel: -2, follow: true, counts: { todo: 0, doing: 4, review: 0, done: 3, needsYou: 1 } },
+        { id: 'b3', name: 'Alpha' },
+        { id: '', name: 'No id' },
+        { id: 'b4', name: '   ' },
+        'nonsense'
+      ]
+    })]
+  ])
+  const data = await entry.worker.request('alma.boards', {})
+  // By name, then by id; a row without an id or a name is dropped.
+  assert.deepEqual(data.boards.map(board => board.id), ['b1', 'b3', 'b2'])
+  assert.deepEqual(data.boards[2], {
+    id: 'b2', name: 'Beta', parallel: 3, follow: false, agent: 'claude', workspace: 'w1',
+    updatedAt: '2026-12-02T09:00:00Z', counts: { todo: 2, doing: 0, review: 1, done: 0, needsYou: 0 }
+  })
+  // Missing fields are explicit null/zero/false: nothing reaches the frame as undefined.
+  assert.deepEqual(data.boards[1], {
+    id: 'b3', name: 'Alpha', parallel: 0, follow: false, agent: null, workspace: null, updatedAt: null,
+    counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 }
+  })
+  assert.equal(data.boards[0].follow, true)
+  for (const board of data.boards) assert.ok(Object.values(board).every(value => value !== undefined))
+  assert.ok(!JSON.stringify(data).includes('undefined'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.cards maps columns, chat and needs-you, dropping malformed cards', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/boards\/b1$/, () => ok({
+      board: { id: 'b1', name: 'Alpha', counts: { todo: 1, doing: 1, review: 1, done: 1, needsYou: 1 } },
+      cards: [
+        { id: 'c1', title: ' 修复登录 ', body: '第一行\n第二行', column: 'review', order: '2', agent: 'claude', needsYou: true, error: ' 打包失败 ', chat: { paneId: 'p1', workspaceId: 'w1', workspace: 'Smoke', agent: 'claude', status: 'blocked', title: '修复登录' } },
+        { id: 'c2', title: '无会话', column: 'weird', order: -3 },
+        { id: 'c3', title: '完成中', column: 'done', chat: { paneId: 'p3', agent: 'claude', status: ' ' } },
+        { id: 'c4', title: '空会话', column: 'doing', chat: { paneId: '  ', status: 'blocked' } },
+        { id: '', title: '没有 id' },
+        { id: 'c5', title: '   ' },
+        'nonsense'
+      ]
+    })]
+  ])
+  const cards = await entry.worker.request('alma.board.cards', { boardId: 'b1' })
+  assert.deepEqual(cards.map(card => card.id), ['c1', 'c2', 'c3', 'c4'])
+  assert.deepEqual(cards[0], {
+    id: 'c1', title: '修复登录', body: '第一行\n第二行', column: 'review', order: 2, agent: 'claude',
+    needsYou: true, error: '打包失败', chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: '修复登录' }
+  })
+  // An unknown column falls back to the first, and a card without chat or needs-you reads as neither.
+  assert.deepEqual(cards[1], {
+    id: 'c2', title: '无会话', body: '', column: 'todo', order: 0, agent: null,
+    needsYou: false, error: null, chat: null
+  })
+  // A missing status is `unknown`; a chat without a pane is no chat at all.
+  assert.equal(cards[2].chat?.status, 'unknown')
+  assert.equal(cards[2].chat?.title, null)
+  assert.equal(cards[2].needsYou, false)
+  assert.equal(cards[3].chat, null)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.board.cards names a missing board and refuses an empty id', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/boards\/gone$/, () => ({ status: 404, body: { error: 'Board not found' } })]
+  ])
+  assert.equal(await entry.worker.request('alma.board.cards', { boardId: 'gone' }).catch((error: Error) => error.message), '看板不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.board.cards', bad<{ boardId: string }>({ boardId: '' })).catch((error: Error) => error.message), '看板 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.board.cards', bad<{ boardId: string }>({ boardId: '  ' })).catch((error: Error) => error.message), '看板 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

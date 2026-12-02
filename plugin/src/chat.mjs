@@ -52,7 +52,11 @@ const state = {
   orchestrationDialog: {
     data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '',
     steerId: '', steerText: '', steering: false, steerError: '',
-    routines: null, routineLoading: false, routineError: '', routineBusy: '', routineConfirm: '', routineHistory: {}
+    routines: null, routineLoading: false, routineError: '', routineBusy: '', routineConfirm: '', routineHistory: {},
+    // Boards are read-only and change slowly, so they load on open and on refresh only. `boardCards`
+    // caches one board's cards by id, and `boardOpen` says which of them is expanded: collapsing a
+    // board keeps its cards, so reopening it never asks Alma again.
+    boards: null, boardLoading: false, boardError: '', boardCards: {}, boardOpen: {}, boardBusy: ''
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -1493,6 +1497,148 @@ function renderRoutines() {
   restoreFocusKey(focusedKey)
 }
 
+// Alma's board columns, in Alma's own order, and the labels its card chats carry. A board is drawn
+// read-only: a row opens its cards, and nothing here writes to Alma.
+const boardColumns = [['todo', '待办'], ['doing', '进行'], ['review', '评审'], ['done', '完成']]
+const boardStatusLabels = { working: '工作中', blocked: '等待你', done: '完成', unknown: '状态未知', gone: '会话已关闭' }
+
+function boardCard(card) {
+  const node = make('div', '', 'board-card')
+  node.append(make('div', card.title, 'board-card-title'))
+  const meta = make('div', '', 'board-card-meta')
+  if (card.agent) meta.append(make('span', card.agent, 'board-card-agent'))
+  if (card.chat) {
+    const status = make('span', boardStatusLabels[card.chat.status] || card.chat.status || '状态未知', 'board-card-status')
+    status.dataset.state = card.chat.status
+    meta.append(status)
+  } else {
+    meta.append(make('span', '无会话', 'board-card-status'))
+  }
+  if (card.needsYou) meta.append(make('span', '需要你', 'board-needs'))
+  node.append(meta)
+  if (card.body) node.append(make('div', card.body, 'board-card-body'))
+  if (card.error) node.append(make('div', card.error, 'board-card-error'))
+  return node
+}
+
+function boardCardsBox(board) {
+  const dialogState = state.orchestrationDialog
+  const box = make('div', '', 'board-cards')
+  const cards = dialogState.boardCards[board.id]
+  if (!cards) {
+    box.append(make('div', dialogState.boardBusy === board.id ? '正在读取卡片…' : '', 'nav-empty'))
+    return box
+  }
+  for (const [key, label] of boardColumns) {
+    const column = make('div', '', 'board-column')
+    column.dataset.column = key
+    const inColumn = cards.filter(card => card.column === key)
+    column.append(make('div', `${label} · ${inColumn.length}`, 'board-column-head'))
+    for (const card of inColumn) column.append(boardCard(card))
+    box.append(column)
+  }
+  return box
+}
+
+function boardRow(board) {
+  const dialogState = state.orchestrationDialog
+  const open = !!dialogState.boardOpen[board.id]
+  const item = make('div', '', 'board-item')
+  item.setAttribute('role', 'listitem')
+  const row = button('', 'board-row', () => void toggleBoardCards(board.id))
+  row.dataset.focusKey = `board-open:${board.id}`
+  row.setAttribute('aria-expanded', open ? 'true' : 'false')
+  row.setAttribute('aria-label', `${open ? '收起' : '展开'}看板 ${board.name}`)
+  const main = make('div', '', 'board-main')
+  const name = make('span', board.name, 'board-name')
+  main.append(name)
+  if (board.parallel > 0) main.append(make('span', `并发 ${board.parallel}`, 'board-parallel'))
+  const counts = make('div', '', 'board-counts')
+  for (const [key, label] of boardColumns) {
+    const chip = make('span', `${label} ${board.counts[key] || 0}`, 'board-count')
+    chip.dataset.kind = key
+    counts.append(chip)
+  }
+  if (board.counts.needsYou > 0) counts.append(make('span', `需要你 ${board.counts.needsYou}`, 'board-needs'))
+  row.append(main, counts)
+  item.append(row)
+  if (open) item.append(boardCardsBox(board))
+  return item
+}
+
+function renderBoards() {
+  const dialogState = state.orchestrationDialog
+  const focusedKey = focusKeyNow()
+  const data = dialogState.boards
+  $('boards-heading').textContent = data ? `看板 · ${data.boards.length}` : '看板'
+  $('boards-error').textContent = dialogState.boardError
+  $('boards-error').hidden = !dialogState.boardError
+  const children = []
+  if (!data) {
+    children.push(make('div', dialogState.boardLoading ? '正在读取…' : '', 'nav-empty'))
+  } else if (!data.boards.length) {
+    children.push(make('div', 'Alma 里还没有看板。在 Alma 中创建后这里会显示。', 'nav-empty'))
+  } else {
+    children.push(...data.boards.map(boardRow))
+  }
+  $('boards-list').replaceChildren(...children)
+  restoreFocusKey(focusedKey)
+}
+
+// Boards change slowly: read them on open and on refresh, never by the four-second run poll.
+async function loadBoards({ quiet = false } = {}) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardLoading) return
+  dialogState.boardLoading = true
+  if (!quiet) {
+    dialogState.boardError = ''
+    renderBoards()
+  }
+  try {
+    dialogState.boards = await call('alma.boards')
+    dialogState.boardError = ''
+  } catch (error) {
+    dialogState.boardError = `读取看板失败：${errorText(error)}`
+  } finally {
+    dialogState.boardLoading = false
+    renderBoards()
+  }
+}
+
+// One click opens a board: the first load asks Alma for its cards, later clicks reuse the cache. A
+// second click on an open board collapses it without another request.
+async function toggleBoardCards(id) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.boardOpen[id]) {
+    dialogState.boardOpen[id] = false
+    renderBoards()
+    return
+  }
+  if (dialogState.boardCards[id]) {
+    dialogState.boardOpen[id] = true
+    renderBoards()
+    return
+  }
+  if (dialogState.boardBusy) return
+  const revision = orchestrationRevision
+  dialogState.boardBusy = id
+  dialogState.boardError = ''
+  renderBoards()
+  try {
+    const cards = await call('alma.board.cards', { boardId: id })
+    // A write elsewhere in the dialog may have raced this read; its answer would be stale.
+    if (revision !== orchestrationRevision) return
+    dialogState.boardCards[id] = cards
+    dialogState.boardOpen[id] = true
+  } catch (error) {
+    if (revision === orchestrationRevision) dialogState.boardError = `读取看板卡片失败：${errorText(error)}`
+  } finally {
+    if (dialogState.boardBusy === id) dialogState.boardBusy = ''
+    // Always redraw: a stale read still has to drop its "正在读取卡片…" placeholder.
+    renderBoards()
+  }
+}
+
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
@@ -1619,11 +1765,16 @@ function openOrchestrationDialog() {
   resetSteer()
   dialogState.routineConfirm = ''
   dialogState.routineHistory = {}
+  dialogState.boardError = ''
+  dialogState.boardCards = {}
+  dialogState.boardOpen = {}
+  dialogState.boardBusy = ''
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
   void loadRoutines()
+  void loadBoards()
   startOrchestrationPoll()
   $('dispatch-task').focus()
 }
@@ -1634,6 +1785,8 @@ function closeOrchestrationDialog() {
   clearTimeout(confirmStopTimer)
   state.orchestrationDialog.confirmStop = ''
   state.orchestrationDialog.routineConfirm = ''
+  state.orchestrationDialog.boardBusy = ''
+  state.orchestrationDialog.boardOpen = {}
   orchestrationDialog.close()
   $('open-orchestration').focus()
 }
@@ -3075,7 +3228,7 @@ promptsDialog.addEventListener('cancel', event => {
 })
 $('open-orchestration').onclick = openOrchestrationDialog
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards() }
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
@@ -3090,6 +3243,8 @@ orchestrationDialog.addEventListener('close', () => {
   state.orchestrationDialog.confirmStop = ''
   resetSteer()
   state.orchestrationDialog.routineConfirm = ''
+  state.orchestrationDialog.boardBusy = ''
+  state.orchestrationDialog.boardOpen = {}
 })
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }

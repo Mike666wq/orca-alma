@@ -195,6 +195,38 @@ export type AlmaRoutineRun = {
   threadId: string
 }
 export type AlmaRoutines = { jobs: AlmaRoutine[] }
+// An Alma board: a task board whose cards each run in their own herdr chat. `counts` is Alma's own
+// per-column tally plus the cards waiting on the person. The panel reads boards, never writes them.
+export type AlmaBoardCounts = { todo: number; doing: number; review: number; done: number; needsYou: number }
+export type AlmaBoard = {
+  id: string
+  name: string
+  parallel: number
+  follow: boolean
+  agent: string | null
+  workspace: string | null
+  updatedAt: string | null
+  counts: AlmaBoardCounts
+}
+// The chat behind a card, when it has one: where it runs and what it is doing.
+export type AlmaBoardCardChat = {
+  paneId: string
+  agent: string
+  status: string
+  title: string | null
+}
+export type AlmaBoardCard = {
+  id: string
+  title: string
+  body: string
+  column: string
+  order: number
+  agent: string | null
+  needsYou: boolean
+  error: string | null
+  chat: AlmaBoardCardChat | null
+}
+export type AlmaBoards = { boards: AlmaBoard[] }
 // How full the thread's context is for the model it would run with. `contextWindow` is the model's
 // window, `outputReserve` the part Alma keeps for the reply.
 export type AlmaContextUsage = {
@@ -398,6 +430,10 @@ export type AlmaRequests = {
   'alma.routine.toggle': { input: { id: string; enabled: boolean }; output: AlmaRoutine }
   'alma.routine.run': { input: { id: string }; output: { ok: true } }
   'alma.routine.runs': { input: { id: string; limit?: number }; output: AlmaRoutineRun[] }
+
+  // Alma's task boards, read-only: the list with per-column counts, then one board's cards.
+  'alma.boards': { input: Record<string, never>; output: AlmaBoards }
+  'alma.board.cards': { input: { boardId: string }; output: AlmaBoardCard[] }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).
   'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.

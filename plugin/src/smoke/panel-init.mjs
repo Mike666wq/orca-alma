@@ -234,6 +234,25 @@ const shim = mode => `(() => {
           return { deleted: true }
         }
         ` : ''}
+        ${mode === 'boards' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.boards ||= [
+          { id: 'b1', name: '发布看板', parallel: 5, follow: false, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-02T09:00:00Z', counts: { todo: 2, doing: 1, review: 0, done: 3, needsYou: 1 } },
+          { id: 'b2', name: '空看板', parallel: 0, follow: true, agent: null, workspace: null, updatedAt: null, counts: { todo: 0, doing: 0, review: 0, done: 0, needsYou: 0 } }
+        ]
+        window.__smoke.boardCardRequests ||= 0
+        if (name === 'alma.boards') return { boards: window.__smoke.boards }
+        if (name === 'alma.board.cards') {
+          window.__smoke.boardCardRequests += 1
+          if (input?.boardId !== 'b1') return []
+          return [
+            { id: 'c1', title: '修复登录', body: '复现并修复登录失败', column: 'doing', order: 0, agent: 'claude', needsYou: true, error: null, chat: { paneId: 'p1', agent: 'claude', status: 'blocked', title: '修复登录' } },
+            { id: 'c2', title: '写文档', body: '', column: 'todo', order: 1, agent: 'claude', needsYou: false, error: null, chat: null },
+            { id: 'c3', title: '发布 0.18.0', body: '', column: 'done', order: 0, agent: null, needsYou: false, error: '打包失败', chat: null }
+          ]
+        }
+        ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -316,7 +335,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context', 'usage', 'prompts', 'orchestration', 'routines', 'boards'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -351,7 +370,8 @@ const labels = {
   usage: 'usage totals, period switch and daily columns with a worker shim',
   prompts: 'prompt library with a worker shim',
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
-  routines: 'scheduled routines, two-click run, history and open-thread with a worker shim'
+  routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
+  boards: 'read-only boards, per-column cards and needs-you with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -1311,6 +1331,87 @@ async function checkRoutines() {
   }
 }
 
+// Alma's boards sit above the routines, read-only: a row shows its counts and needs-you mark,
+// opening it draws its cards under the four column labels, and collapsing keeps them cached so
+// reopening asks Alma for nothing.
+async function checkBoards() {
+  const label = 'boards'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=boards`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#boards-list .board-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the boards did not load into the dialog')
+    if ((await page.textContent('#boards-heading')) !== '看板 · 2') return fail('the heading does not count the boards')
+    const names = await page.locator('#boards-list .board-name').allTextContents()
+    if (names.join(',') !== '发布看板,空看板') return fail(`the board order is ${names.join(',')}`)
+    const row = page.locator('#boards-list .board-item', { hasText: '发布看板' })
+    const counts = await row.locator('.board-count').allTextContents()
+    if (counts.join(',') !== '待办 2,进行 1,评审 0,完成 3') return fail(`the counts are ${counts.join(',')}`)
+    if ((await row.locator('.board-needs').textContent()) !== '需要你 1') return fail('the needs-you count did not render')
+    if ((await row.locator('.board-parallel').textContent()) !== '并发 5') return fail('the parallel count did not render')
+    const openRow = row.locator('.board-row')
+    if ((await openRow.getAttribute('aria-expanded')) !== 'false') return fail('the board started expanded')
+    await openRow.click()
+    const expanded = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelector('.board-row')?.getAttribute('aria-expanded') === 'true' && item.querySelectorAll('.board-card').length === 3
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('the board cards did not expand')
+    const headings = await page.locator('#boards-list .board-column-head').allTextContents()
+    if (headings.join(',') !== '待办 · 1,进行 · 1,评审 · 0,完成 · 1') return fail(`the columns are ${headings.join(',')}`)
+    const doing = row.locator('.board-column[data-column="doing"]')
+    const doingText = (await doing.textContent()) || ''
+    if (!doingText.includes('修复登录') || !doingText.includes('需要你') || !doingText.includes('等待你')) return fail(`the doing card reads ${JSON.stringify(doingText)}`)
+    const done = row.locator('.board-column[data-column="done"]')
+    if (!((await done.textContent()) || '').includes('打包失败')) return fail('the card error did not render')
+    const first = await page.evaluate(() => window.__smoke.boardCardRequests)
+    if (first !== 1) return fail(`opening asked for the cards ${first} times`)
+    // Collapsing keeps the loaded cards; reopening them asks Alma for nothing.
+    await openRow.click()
+    const collapsed = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelector('.board-row')?.getAttribute('aria-expanded') === 'false' && !item.querySelector('.board-cards')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!collapsed) return fail('the board did not collapse')
+    await openRow.click()
+    const reopened = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#boards-list .board-item')]
+        .find(node => node.querySelector('.board-name')?.textContent === '发布看板')
+      return item?.querySelectorAll('.board-card').length === 3
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!reopened) return fail('the cached cards did not reopen')
+    if ((await page.evaluate(() => window.__smoke.boardCardRequests)) !== first) return fail('reopening asked Alma for the cards again')
+    // An empty list explains itself.
+    await page.evaluate(() => { window.__smoke.boards.length = 0 })
+    await page.click('#orchestration-refresh')
+    const empty = await page.waitForFunction(() => document.querySelector('#boards-list')?.textContent.includes('Alma 里还没有看板'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('an empty board list did not explain itself')
+    // Read-only: only the two board reads went out, and nothing mutating did.
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const boardReads = [...new Set(requests.filter(name => name.startsWith('alma.board')))]
+    if (boardReads.sort().join(',') !== 'alma.board.cards,alma.boards') return fail(`unexpected board requests ${boardReads.join(',')}`)
+    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.run$|\.save$|\.delete$|\.create$|\.send$|\.move$|\.update$/.test(name))
+    if (mutating.length) return fail(`a mutating route was sent: ${mutating.join(',')}`)
+    await page.click('#close-orchestration')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    console.log(`ok    ${label}: counts, needs-you, columns, cached collapse and the empty state all read only`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -1328,6 +1429,7 @@ try {
   await checkPrompts()
   await checkOrchestration()
   await checkRoutines()
+  await checkBoards()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))
