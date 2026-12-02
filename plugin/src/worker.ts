@@ -747,6 +747,17 @@ async function stopPersonalRun(base: string, runId: string): Promise<boolean> {
   return result?.stopped !== false
 }
 
+// Guidance for a run that is already going: Alma hands the text to that run's own conversation, so it
+// joins the work in progress instead of starting another run.
+async function steerPersonalRun(base: string, runId: string, value: unknown): Promise<boolean> {
+  const text = required(value, '跟进内容 ').trim()
+  if (text.length > 4000) throw new Error('跟进内容太长了')
+  const result = await api<any>(base, '/api/personal/send', 'POST', json({ runId, text })).catch((error: unknown) => {
+    throw missing(error) ? new Error('这次运行不存在或已经结束') : error
+  })
+  return result?.ok !== false
+}
+
 // `decision` is the one field Alma's own approval screen posts; a missing approval reads as 404.
 async function decidePersonalApproval(base: string, id: string, approve: boolean): Promise<void> {
   await api<any>(base, `/api/personal/approvals/${encodeURIComponent(id)}`, 'POST', { decision: approve ? 'approve' : 'deny' }).catch((error: unknown) => {
@@ -1614,6 +1625,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.personal.stop', async ({ runId }) => {
     const base = await baseUrl(orca)
     return { stopped: await stopPersonalRun(base, required(runId, '运行 ID ')) }
+  })
+  orca.panels.handle('alma.personal.steer', async ({ runId, text }) => {
+    const base = await baseUrl(orca)
+    return { ok: await steerPersonalRun(base, required(runId, '运行 ID '), text) }
   })
   orca.panels.handle('alma.personal.decide', async ({ id, approve }) => {
     const base = await baseUrl(orca)

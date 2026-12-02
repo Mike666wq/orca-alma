@@ -406,6 +406,12 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .run-action { padding: 2px 6px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
 .run-action:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .run-action[data-confirm="true"] { color: var(--danger); font-weight: 600; }
+.run-item { display: grid; gap: 2px; }
+.run-steer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 4px 6px 30px; }
+.run-steer input { flex: 1; width: auto; min-width: 0; padding: 4px 7px; font-size: 12px; }
+.run-steer button { flex: none; padding: 2px 8px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
+.run-steer button:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.run-steer-error { flex-basis: 100%; color: var(--danger); font-size: 10.5px; }
 .approval-allow { color: var(--accent); }
 
 @media (max-width: 630px) {

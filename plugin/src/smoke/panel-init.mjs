@@ -261,6 +261,7 @@ const shim = mode => `(() => {
           window.__smoke.orchestration.running = Math.max(0, window.__smoke.orchestration.running - 1)
           return { stopped: true }
         }
+        if (name === 'alma.personal.steer') return { ok: true }
         if (name === 'alma.personal.decide') {
           window.__smoke.orchestration.approvals = window.__smoke.orchestration.approvals.filter(item => item.id !== input?.id)
           window.__smoke.orchestration.pendingApprovals = window.__smoke.orchestration.approvals.length
@@ -1187,8 +1188,21 @@ async function checkOrchestration() {
     const dispatchCall = (await asked('alma.personal.dispatch')).at(-1)?.[1]
     if (dispatchCall?.task !== '整理今天的邮件' || dispatchCall?.title !== '邮件整理' || dispatchCall?.model !== 'p:m1') return fail(`dispatch sent ${JSON.stringify(dispatchCall)}`)
     if ((await page.inputValue('#dispatch-task')) !== '') return fail('the task box was not cleared')
+    // Guidance opens under the running row, focuses its input, refuses empty text, and sends Enter.
+    await page.getByRole('button', { name: '跟进 写文档' }).click()
+    const steerOpen = await page.waitForFunction(() => document.querySelector('#runs-list .run-steer input') === document.activeElement, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!steerOpen) return fail('the steer form did not open with the input focused')
+    await page.getByRole('button', { name: '发送跟进给 写文档' }).click()
+    if (!(await page.textContent('#runs-list .run-steer-error')).includes('先写下')) return fail('empty guidance was accepted')
+    if ((await asked('alma.personal.steer')).length) return fail('empty guidance reached the worker')
+    await page.fill('#runs-list .run-steer input', '先补一段测试说明')
+    await page.press('#runs-list .run-steer input', 'Enter')
+    const steerClosed = await page.waitForFunction(() => !document.querySelector('#runs-list .run-steer'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!steerClosed) return fail('the steer form stayed open after sending')
+    const steerCall = (await asked('alma.personal.steer')).at(-1)?.[1]
+    if (steerCall?.runId !== 'r1' || steerCall?.text !== '先补一段测试说明') return fail(`steer sent ${JSON.stringify(steerCall)}`)
     // Stopping is two clicks: the first only arms the button.
-    const stop = page.locator('#runs-list .run-row', { hasText: '写文档' }).locator('.run-action')
+    const stop = page.getByRole('button', { name: '停止 写文档' })
     await stop.click()
     if (!(await stop.textContent()).includes('确认停止')) return fail('the first click did not ask to confirm')
     if ((await asked('alma.personal.stop')).length) return fail('the first click already stopped the run')
@@ -1209,7 +1223,7 @@ async function checkOrchestration() {
     if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 't2') return fail('the run did not open its thread')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: summary, dispatch, two-click stop, approval and open-thread reach the worker`)
+    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker`)
   } finally {
     if (errors.length) {
       failed = true

@@ -363,6 +363,8 @@ export type AlmaRequests = {
   'alma.personal.dispatch': { input: { title?: string; task: string; model?: string }; output: AlmaPersonalRun }
   // Stop one running run (Alma also has a stop-all, which the panel does not offer).
   'alma.personal.stop': { input: { runId: string }; output: { stopped: boolean } }
+  // Send guidance into a run that is already going; Alma delivers it to that run's conversation.
+  'alma.personal.steer': { input: { runId: string; text: string }; output: { ok: boolean } }
   // Allow or decline an action a run is waiting on.
   'alma.personal.decide': { input: { id: string; approve: boolean }; output: { ok: boolean } }
   // The thread's context usage for the model it would run with (the draft's choice, else its own).

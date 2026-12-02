@@ -47,8 +47,9 @@ const state = {
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, and
-  // today's budget. Re-read while the dialog is open; the dispatch form keeps what was typed.
-  orchestrationDialog: { data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '' },
+  // today's budget. Re-read while the dialog is open; the dispatch form keeps what was typed, and the
+  // steer form keeps the one run it writes to plus its draft, error and in-flight flag.
+  orchestrationDialog: { data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '', steerId: '', steerText: '', steering: false, steerError: '' },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -1228,8 +1229,17 @@ function populateDispatchModels() {
   select.value = options.some(([value]) => value === current) ? current : ''
 }
 
+// Drop the steer form and everything typed into it; the caller decides what to render next.
+function resetSteer() {
+  const dialogState = state.orchestrationDialog
+  dialogState.steerId = ''
+  dialogState.steerText = ''
+  dialogState.steerError = ''
+}
+
 function runRow(run) {
   const dialogState = state.orchestrationDialog
+  const item = make('div', '', 'run-item')
   const row = make('div', '', 'run-row')
   row.setAttribute('role', 'listitem')
   const status = make('span', runStatusLabels[run.status] || run.status, 'run-status')
@@ -1252,6 +1262,13 @@ function runRow(run) {
   if (detail) main.append(make('span', detail, 'run-detail'))
   const actions = make('div', '', 'run-actions')
   if (run.status === 'running' || run.status === 'waiting') {
+    // Guidance only goes to a run that is still going; the form opens under this row.
+    const steer = button('跟进', 'run-action', () => openSteer(run))
+    steer.dataset.focusKey = `run-steer:${run.id}`
+    steer.setAttribute('aria-label', `跟进 ${run.title}`)
+    steer.setAttribute('aria-expanded', String(dialogState.steerId === run.id))
+    steer.disabled = dialogState.steering
+    actions.append(steer)
     const confirming = dialogState.confirmStop === run.id
     const stop = button(dialogState.stopping === run.id ? '停止中…' : confirming ? '确认停止' : '停止', 'run-action', () => void requestStopRun(run))
     if (confirming) stop.dataset.confirm = 'true'
@@ -1261,7 +1278,101 @@ function runRow(run) {
     actions.append(stop)
   }
   row.append(status, main, actions)
-  return row
+  item.append(row)
+  if (dialogState.steerId === run.id) item.append(steerForm(run))
+  return item
+}
+
+function steerInput(run) {
+  return document.querySelector(`[data-focus-key="${CSS.escape(`run-steer-input:${run.id}`)}"]`)
+}
+
+function openSteer(run) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.steering) return
+  // One form at a time: opening another row's form closes the first and drops its draft.
+  if (dialogState.steerId !== run.id) {
+    resetSteer()
+    dialogState.steerId = run.id
+  }
+  renderOrchestration()
+  steerInput(run)?.focus()
+}
+
+function closeSteer(run) {
+  if (state.orchestrationDialog.steering) return
+  resetSteer()
+  renderOrchestration()
+  document.querySelector(`[data-focus-key="${CSS.escape(`run-steer:${run.id}`)}"]`)?.focus()
+}
+
+function steerForm(run) {
+  const dialogState = state.orchestrationDialog
+  const form = make('form', '', 'run-steer')
+  form.addEventListener('submit', event => { event.preventDefault(); void submitSteer(run) })
+  const input = make('input')
+  input.type = 'text'
+  input.placeholder = '告诉它下一步怎么做'
+  input.maxLength = 4000
+  input.autocomplete = 'off'
+  input.value = dialogState.steerText
+  input.dataset.focusKey = `run-steer-input:${run.id}`
+  input.setAttribute('aria-label', `跟进 ${run.title}`)
+  input.disabled = dialogState.steering
+  input.addEventListener('input', () => { dialogState.steerText = input.value })
+  input.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return
+    if (event.key === 'Escape') {
+      // Escape closes this form, not the whole dialog.
+      event.preventDefault()
+      event.stopPropagation()
+      closeSteer(run)
+    } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      void submitSteer(run)
+    }
+  })
+  const send = button(dialogState.steering ? '发送中…' : '发送', 'run-steer-send', () => {})
+  send.type = 'submit'
+  send.dataset.focusKey = `run-steer-send:${run.id}`
+  send.setAttribute('aria-label', `发送跟进给 ${run.title}`)
+  send.disabled = dialogState.steering
+  const cancel = button('取消', 'run-steer-cancel', () => closeSteer(run))
+  cancel.dataset.focusKey = `run-steer-cancel:${run.id}`
+  cancel.setAttribute('aria-label', `取消跟进 ${run.title}`)
+  cancel.disabled = dialogState.steering
+  form.append(input, send, cancel)
+  if (dialogState.steerError) form.append(make('span', dialogState.steerError, 'run-steer-error'))
+  return form
+}
+
+async function submitSteer(run) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.steering) return
+  const text = (dialogState.steerText || '').trim()
+  dialogState.steerError = ''
+  if (!text) {
+    dialogState.steerError = '先写下要告诉它的内容'
+    renderOrchestration()
+    steerInput(run)?.focus()
+    return
+  }
+  dialogState.steering = true
+  renderOrchestration()
+  try {
+    const result = await call('alma.personal.steer', { runId: run.id, text })
+    if (result?.ok === false) throw new Error('跟进没有发送成功')
+    resetSteer()
+    showFeedback(`已把跟进发给「${run.title}」`)
+  } catch (error) {
+    dialogState.steerError = errorText(error)
+  } finally {
+    dialogState.steering = false
+    renderOrchestration()
+    // After a success the form is gone, so focus returns to the row's own action.
+    if (dialogState.steerError) steerInput(run)?.focus()
+    else document.querySelector(`[data-focus-key="${CSS.escape(`run-steer:${run.id}`)}"]`)?.focus()
+  }
 }
 
 function approvalRow(approval) {
@@ -1293,6 +1404,8 @@ function approvalRow(approval) {
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
+  // A reload that no longer lists the steered run closes its form: there is nothing left to steer.
+  if (data && dialogState.steerId && !data.runs.some(run => run.id === dialogState.steerId)) resetSteer()
   // Replacing a row drops focus to <body>; put it back on the same control after the rebuild.
   const focusedKey = orchestrationDialog.open ? document.activeElement?.dataset?.focusKey || '' : ''
   const restoreFocus = () => {
@@ -1391,6 +1504,7 @@ function openOrchestrationDialog() {
   const dialogState = state.orchestrationDialog
   dialogState.dispatchError = ''
   dialogState.confirmStop = ''
+  resetSteer()
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
@@ -1471,6 +1585,8 @@ async function requestStopRun(run) {
   clearTimeout(confirmStopTimer)
   dialogState.confirmStop = ''
   dialogState.stopping = run.id
+  // A stop makes any steer form moot: the run this row was steering is going away.
+  resetSteer()
   dialogState.error = ''
   renderOrchestration()
   try {
@@ -2773,6 +2889,7 @@ orchestrationDialog.addEventListener('close', () => {
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
   state.orchestrationDialog.confirmStop = ''
+  resetSteer()
 })
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }

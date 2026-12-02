@@ -1378,6 +1378,31 @@ test('dispatch, stop and approval decisions write only the fields Alma reads', a
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('steer sends trimmed guidance into the named run', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/personal\/send$/, body => {
+      if (body.runId === 'gone') return { status: 404, body: { error: 'Run not found' } }
+      if (body.runId === 'reject') return ok({ ok: false })
+      return ok({ ok: true })
+    }]
+  ])
+  // The body Alma reads is exactly the run and its guidance, with the text trimmed.
+  assert.deepEqual(await entry.worker.request('alma.personal.steer', { runId: 'r1', text: '  先写测试  ' }), { ok: true })
+  const sent = entry.calls.filter(call => call.path === '/api/personal/send').map(call => call.body)
+  assert.deepEqual(sent, [{ runId: 'r1', text: '先写测试' }])
+  // Alma's own `ok:false` is echoed, and a missing run gets the plain message.
+  assert.deepEqual(await entry.worker.request('alma.personal.steer', { runId: 'reject', text: 'x' }), { ok: false })
+  assert.equal(await entry.worker.request('alma.personal.steer', { runId: 'gone', text: 'x' }).catch((error: Error) => error.message), '这次运行不存在或已经结束')
+  // Both fields are required, an empty message never reaches Alma, and 4000 characters is the cap.
+  assert.equal(await entry.worker.request('alma.personal.steer', bad<{ runId: string; text: string }>({ runId: ' ', text: 'x' })).catch((error: Error) => error.message), '运行 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.personal.steer', bad<{ runId: string; text: string }>({ runId: 'r1', text: '   ' })).catch((error: Error) => error.message), '跟进内容 不能为空')
+  assert.equal(await entry.worker.request('alma.personal.steer', { runId: 'r1', text: 'x'.repeat(4001) }).catch((error: Error) => error.message), '跟进内容太长了')
+  assert.deepEqual(await entry.worker.request('alma.personal.steer', { runId: 'r1', text: 'x'.repeat(4000) }), { ok: true })
+  assert.equal(entry.calls.filter(call => call.path === '/api/personal/send').length, 4)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([
