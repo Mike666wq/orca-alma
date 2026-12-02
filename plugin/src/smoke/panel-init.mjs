@@ -389,7 +389,22 @@ const shim = (mode, config = {}) => `(() => {
           before: null,
           messages: [{ id: 't-act--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'hello' }] }]
         }
-        if (name === 'alma.thread.activity') return {
+        if (name === 'alma.thread.activity') {
+          if (window.__smoke.goalOnly) return {
+            threadId: input?.threadId, busy: false, state: 'done', generating: false,
+            backgroundShells: 0, backgroundTasks: 0, queuedSteers: 0, pendingResumes: 0,
+            goalRunning: false, endedAt: null,
+            diff: { additions: 0, deletions: 0, filesChanged: 0 },
+            files: [], subagents: [], missions: [],
+            goal: {
+              condition: '只靠目标也要显示', active: true, paused: true, achieved: false,
+              setAt: 1700000000000, turnsEvaluated: 1, tokensSpent: 20,
+              lastReason: '', achievedAt: null, pausedAt: 1700003600000
+            },
+            loop: null,
+            truncated: { files: false, subagents: false, missions: false }
+          }
+          return {
           threadId: input?.threadId, busy: true, state: 'running', generating: false,
           backgroundShells: 2, backgroundTasks: 0, queuedSteers: 0, pendingResumes: 0,
           goalRunning: false, endedAt: null,
@@ -397,7 +412,33 @@ const shim = (mode, config = {}) => `(() => {
           files: [{ type: 'write', filePath: '/tmp/smoke/a.txt', bytes: 42, at: 1700000000000 }],
           subagents: [{ taskId: 'task-1', lastSeq: 3, preview: '整理发布清单' }],
           missions: [{ id: 'm1', title: '发布准备', status: 'running', totalRuns: 4, completedRuns: 2, failedRuns: 0, activeRuns: 1, latestAgent: 'claude', latestStatus: 'running', updatedAt: 1700000000000 }],
+          goal: {
+            condition: '把发布清单全部做完再交付', active: true, paused: false, achieved: false,
+            setAt: 1700000000000, turnsEvaluated: 6, tokensSpent: 2450,
+            lastReason: '还差一条变更日志', achievedAt: null, pausedAt: null
+          },
+          loop: {
+            prompt: '每半小时检查一次构建', active: true, intervalMs: 1800000, interval: '30m',
+            startedAt: 1700000000000, lastFiredAt: 1700001800000, iterations: 4,
+            stoppedAt: null, stopReason: ''
+          },
           truncated: { files: false, subagents: false, missions: false }
+          }
+        }
+        if (name === 'alma.thread.goal.paused') {
+          window.__smoke.goalWrites ||= []
+          window.__smoke.goalWrites.push(input)
+          return { goal: { condition: '把发布清单全部做完再交付', active: true, paused: Boolean(input?.paused), achieved: false, setAt: 1700000000000, turnsEvaluated: 6, tokensSpent: 2450, lastReason: '还差一条变更日志', achievedAt: null, pausedAt: input?.paused ? 1700003600000 : null } }
+        }
+        if (name === 'alma.thread.goal.clear') {
+          window.__smoke.goalClears ||= []
+          window.__smoke.goalClears.push(input)
+          return { cleared: '把发布清单全部做完再交付' }
+        }
+        if (name === 'alma.thread.loop.stop') {
+          window.__smoke.loopStops ||= []
+          window.__smoke.loopStops.push(input)
+          return { stopped: '每半小时检查一次构建' }
         }
         ` : ''}
         ${mode === 'usage' ? `
@@ -2601,6 +2642,22 @@ async function checkActivity() {
         && text.includes('task-1') && text.includes('整理发布清单') && text.includes('发布准备')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!panel) return fail('the activity panel did not show every section')
+    // 目标 and 循环 draw after 状态: the condition, its state, the counters, the prompt and its cadence.
+    const goalLoop = await page.waitForFunction(() => {
+      const text = document.querySelector('#activity-panel')?.textContent || ''
+      return text.includes('把发布清单全部做完再交付') && text.includes('状态 运行中')
+        && text.includes('第 6 次评估 · 2450 tokens') && text.includes('还差一条变更日志')
+        && text.includes('每半小时检查一次构建') && text.includes('每 30m · 已运行 4 次')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!goalLoop) return fail('the goal and loop sections did not draw')
+    // The sections sit between 状态 and 文件改动.
+    const order = await page.evaluate(() => {
+      const headings = [...document.querySelectorAll('#activity-panel .activity-heading')].map(node => node.textContent)
+      return headings
+    })
+    if (JSON.stringify(order.slice(0, 4)) !== JSON.stringify(['状态', '目标', '循环', '文件改动'])) {
+      return fail(`the goal and loop sections are out of order: ${JSON.stringify(order)}`)
+    }
     // Opening the popover asks for the activity read and nothing else. The transcript's own 5-second
     // poll may land in the same window; history and status are its pair, not the popover's.
     const made = await page.evaluate(count => (window.__smoke.requests() || []).slice(count), before)
@@ -2609,6 +2666,62 @@ async function checkActivity() {
     if (!made.some(([name]) => name === 'alma.thread.activity')) return fail('opening the popover made no activity read')
     const activity = (await asked('alma.thread.activity')).at(-1)?.[1]
     if (activity?.threadId !== 't-act') return fail(`alma.thread.activity asked for ${JSON.stringify(activity)}`)
+    // 暂停目标 sends exactly {threadId, paused:true} and nothing else; the refresh that follows is a read.
+    await page.locator('#activity-panel .activity-action', { hasText: '暂停目标' }).click()
+    const paused = await page.waitForFunction(() => (window.__smoke.goalWrites || []).length === 1)
+      .then(() => true, () => false)
+    if (!paused) return fail('the pause action sent no alma.thread.goal.paused')
+    const writes = await page.evaluate(() => window.__smoke.goalWrites || [])
+    if (JSON.stringify(writes[0]) !== JSON.stringify({ threadId: 't-act', paused: true })) {
+      return fail(`alma.thread.goal.paused asked for ${JSON.stringify(writes[0])}`)
+    }
+    // The armed actions need two clicks: one only relabels, the second writes.
+    await page.locator('#activity-panel .activity-action', { hasText: '清除目标' }).click()
+    const armedClear = await page.waitForFunction(() => [...document.querySelectorAll('#activity-panel .activity-action')]
+      .some(node => node.textContent === '确认清除目标' && node.classList.contains('armed')))
+      .then(() => true, () => false)
+    if (!armedClear) return fail('the first click on 清除目标 did not arm it')
+    if ((await page.evaluate(() => (window.__smoke.goalClears || []).length)) !== 0) {
+      return fail('the first click on 清除目标 already cleared the goal')
+    }
+    await page.locator('#activity-panel .activity-action', { hasText: '确认清除目标' }).click()
+    const cleared = await page.waitForFunction(() => (window.__smoke.goalClears || []).length === 1)
+      .then(() => true, () => false)
+    if (!cleared) return fail('the second click on 清除目标 did not clear the goal')
+    if (JSON.stringify(await page.evaluate(() => window.__smoke.goalClears[0])) !== JSON.stringify({ threadId: 't-act' })) {
+      return fail('alma.thread.goal.clear asked for the wrong input')
+    }
+    await page.locator('#activity-panel .activity-action', { hasText: '停止循环' }).click()
+    const armedStop = await page.waitForFunction(() => [...document.querySelectorAll('#activity-panel .activity-action')]
+      .some(node => node.textContent === '确认停止循环'))
+      .then(() => true, () => false)
+    if (!armedStop) return fail('the first click on 停止循环 did not arm it')
+    if ((await page.evaluate(() => (window.__smoke.loopStops || []).length)) !== 0) {
+      return fail('the first click on 停止循环 already stopped the loop')
+    }
+    await page.locator('#activity-panel .activity-action', { hasText: '确认停止循环' }).click()
+    const stopped = await page.waitForFunction(() => (window.__smoke.loopStops || []).length === 1)
+      .then(() => true, () => false)
+    if (!stopped) return fail('the second click on 停止循环 did not stop the loop')
+    // The chip stays visible for a thread whose only activity is a goal, and it still reads 运行中 only
+    // when the thread is running. A paused goal alone does not make it say 运行中.
+    await page.click('#activity-usage')
+    await page.evaluate(() => { window.__smoke.goalOnly = true })
+    await page.click('#activity-usage')
+    const chipGoal = await page.waitForFunction(() => {
+      const button = document.querySelector('#activity-usage')
+      const text = button?.textContent || ''
+      return button && !button.hidden && text.includes('运行') && !text.includes('运行中')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!chipGoal) return fail('the chip did not stay visible for a goal-only thread, or it claimed 运行中 while paused')
+    // The paused goal draws 已暂停 with a 继续目标 action, not 暂停目标.
+    const pausedGoal = await page.waitForFunction(() => {
+      const node = document.querySelector('#activity-panel')
+      const text = node?.textContent || ''
+      return node && !node.hidden && text.includes('只靠目标也要显示') && text.includes('状态 已暂停')
+        && text.includes('继续目标') && !text.includes('暂停目标')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!pausedGoal) return fail('the paused goal did not draw 已暂停 with 继续目标')
     // A second click closes it again.
     await page.click('#activity-usage')
     const closed = await page.waitForFunction(() => {
@@ -2616,7 +2729,7 @@ async function checkActivity() {
       return node && node.hidden && document.querySelector('#activity-usage').getAttribute('aria-expanded') === 'false'
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!closed) return fail('the second click did not close the activity popover')
-    console.log(`ok    ${label}: one read draws every section and the second click closes it`)
+    console.log(`ok    ${label}: one read draws every section, goal and loop actions write, the second click closes it`)
   } finally {
     if (errors.length) {
       failed = true

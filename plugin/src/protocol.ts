@@ -536,6 +536,33 @@ export type AlmaThreadMission = {
   totalRuns: number; completedRuns: number; failedRuns: number; activeRuns: number
   latestAgent: string; latestStatus: string; updatedAt: number | null
 }
+// A goal Alma is pursuing inside a thread. `active` is Alma's own answer: a paused goal still reports
+// active, so the panel reads `paused` and `achieved` to say which state it is really in.
+export type AlmaThreadGoal = {
+  condition: string
+  active: boolean
+  paused: boolean
+  achieved: boolean
+  setAt: number | null
+  turnsEvaluated: number
+  tokensSpent: number
+  lastReason: string
+  achievedAt: number | null
+  pausedAt: number | null
+}
+// A recurring loop Alma's timer runs for a thread: its prompt, how often it fires and how many times
+// it has. `active` means the timer is running it now.
+export type AlmaThreadLoop = {
+  prompt: string
+  active: boolean
+  intervalMs: number
+  interval: string
+  startedAt: number | null
+  lastFiredAt: number | null
+  iterations: number
+  stoppedAt: number | null
+  stopReason: string
+}
 export type AlmaThreadActivity = {
   threadId: string
   busy: boolean
@@ -551,6 +578,8 @@ export type AlmaThreadActivity = {
   files: AlmaThreadActivityFile[]
   subagents: AlmaThreadSubagent[]
   missions: AlmaThreadMission[]
+  goal: AlmaThreadGoal | null
+  loop: AlmaThreadLoop | null
   truncated: { files: boolean; subagents: boolean; missions: boolean }
 }
 
@@ -945,8 +974,15 @@ export type AlmaRequests = {
   // Summarise the earlier messages in place; Alma archives the originals to a new thread.
   'alma.thread.compact': { input: { threadId: string }; output: AlmaCompactResult }
   // Read-only: what Alma is doing inside the thread right now (run state, diff, file writes,
-  // subagents, missions). Run status and diff are required; the rest degrade to empty.
+  // subagents, missions, its goal and its loop). Run status and diff are required; the rest degrade.
   'alma.thread.activity': { input: { threadId: string }; output: AlmaThreadActivity }
+  // Pause or resume the thread's existing goal. Alma requires the condition on every write, so the
+  // worker re-reads the goal first; there is no creation here.
+  'alma.thread.goal.paused': { input: { threadId: string; paused: boolean }; output: { goal: AlmaThreadGoal | null } }
+  // Clear the thread's goal. Alma answers with the condition it removed, or null when there was none.
+  'alma.thread.goal.clear': { input: { threadId: string }; output: { cleared: string | null } }
+  // Stop the thread's loop timer. Alma answers with the prompt it stopped, or null when none ran.
+  'alma.thread.loop.stop': { input: { threadId: string }; output: { stopped: string | null } }
   // What Alma's own usage screen totals for a period, narrowed to the numbers the panel draws.
   'alma.usage': { input: { period: AlmaUsagePeriod }; output: AlmaUsage }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }

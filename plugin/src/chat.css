@@ -247,6 +247,12 @@ textarea::placeholder, input::placeholder { color: var(--muted); }
 .activity-error { margin: 4px; color: var(--danger); font-size: 11px; overflow-wrap: anywhere; }
 .activity-retry { margin: 4px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 11.5px; }
 .activity-retry:hover:not(:disabled) { background: var(--hover); }
+/* The goal and loop actions: one compact row of buttons under their section's text. */
+.activity-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.activity-action { padding: 3px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 10.5px; line-height: 1.3; }
+.activity-action:hover:not(:disabled) { background: var(--hover); }
+.activity-action:disabled { opacity: .55; }
+.activity-action.armed, .activity-action.activity-danger.armed { color: var(--danger); border-color: currentColor; }
 .composer-hint span { padding: 0 3px; }
 
 /* Attachments: chips above the draft, and the path popover that adds them. */

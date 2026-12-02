@@ -4640,25 +4640,71 @@ test('alma.thread.activity reads five GETs, bounds each list, and never returns 
     [/^GET \/api\/threads\/t1\/file-writes$/, () => ok({ fileWrites: files })],
     [/^GET \/api\/threads\/t1\/subagents\/live$/, () => ok(subagents)],
     [/^GET \/api\/threads\/t1\/agent-crew$/, () => ok({ missions })],
+    [/^GET \/api\/threads\/t1\/goal$/, () => ok({
+      active: true,
+      goal: {
+        condition: '  ship the release  ',
+        setAt: '2026-02-01T00:00:00.000Z',
+        turnsEvaluated: 4,
+        tokensSpent: 1200,
+        lastReason: 'need\nthe changelog',
+        achievedAt: null,
+        pausedAt: null,
+        internal: 'SECRET-GOAL'
+      }
+    })],
+    [/^GET \/api\/threads\/t1\/loop$/, () => ok({
+      active: true,
+      loop: {
+        prompt: '  re-check the build  ',
+        intervalMs: 1_800_000,
+        startedAt: '2026-02-01T01:00:00.000Z',
+        lastFiredAt: '2026-02-01T02:00:00.000Z',
+        iterations: 3,
+        stoppedAt: null,
+        stoppedReason: null,
+        internal: 'SECRET-LOOP'
+      }
+    })],
     [/^GET \/api\/threads\/old\/run-status$/, () => ok({ busy: false, state: 'done', activity: {}, endedAt: '2026-01-01T00:00:00.000Z' })],
     [/^GET \/api\/threads\/old\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
     [/^GET \/api\/threads\/old\/file-writes$/, () => ok({ error: 'Not found' }, 404)],
     [/^GET \/api\/threads\/old\/subagents\/live$/, () => ok({ error: 'Not found' }, 404)],
     [/^GET \/api\/threads\/old\/agent-crew$/, () => ok({ error: 'Not found' }, 404)],
+    [/^GET \/api\/threads\/old\/goal$/, () => ok({ error: 'Not found' }, 404)],
+    [/^GET \/api\/threads\/old\/loop$/, () => ok({ error: 'Not found' }, 404)],
+    // A newer Alma that has neither a goal nor a loop answers with the null member, not a 404.
+    [/^GET \/api\/threads\/empty\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
+    [/^GET \/api\/threads\/empty\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
+    [/^GET \/api\/threads\/empty\/goal$/, () => ok({ goal: null, active: false })],
+    [/^GET \/api\/threads\/empty\/loop$/, () => ok({ loop: null, active: false })],
+    // The three interval shapes the panel labels.
+    [/^GET \/api\/threads\/hours\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
+    [/^GET \/api\/threads\/hours\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
+    [/^GET \/api\/threads\/hours\/loop$/, () => ok({ active: true, loop: { prompt: 'hourly', intervalMs: 7_200_000, iterations: 1 } })],
+    [/^GET \/api\/threads\/days\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
+    [/^GET \/api\/threads\/days\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
+    [/^GET \/api\/threads\/days\/loop$/, () => ok({ active: false, loop: { prompt: 'daily', intervalMs: 86_400_000, iterations: 2, stoppedAt: '2026-02-02T00:00:00.000Z', stoppedReason: '  done  ' } })],
+    // A paused goal still reports active in Alma's own reply; the mapping reads pausedAt instead.
+    [/^GET \/api\/threads\/paused\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
+    [/^GET \/api\/threads\/paused\/diff-stats$/, () => ok({ additions: 0, deletions: 0, filesChanged: 0 })],
+    [/^GET \/api\/threads\/paused\/goal$/, () => ok({ active: true, goal: { condition: 'wait', pausedAt: '2026-02-03T00:00:00.000Z', achievedAt: null, turnsEvaluated: -2, tokensSpent: 'nope' } })],
     [/^GET \/api\/threads\/gone\/run-status$/, () => ok({ error: 'Thread not found' }, 404)],
     [/^GET \/api\/threads\/gone\/diff-stats$/, () => ok({ error: 'Thread not found' }, 404)],
     [/^GET \/api\/threads\/nodiff\/run-status$/, () => ok({ busy: false, state: 'done', activity: {} })],
     [/^GET \/api\/threads\/nodiff\/diff-stats$/, () => ok({ error: 'Thread not found' }, 404)]
   ])
   const activity = await entry.worker.request('alma.thread.activity', { threadId: 't1' }) as any
-  // Every request is a GET on its exact path, and only the five reads happen.
+  // Every request is a GET on its exact path, and only the seven reads happen.
   const paths = entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).map(call => `${call.method} ${call.path}`)
   assert.deepEqual(paths, [
     'GET /api/threads/t1/run-status',
     'GET /api/threads/t1/diff-stats',
     'GET /api/threads/t1/file-writes',
     'GET /api/threads/t1/subagents/live',
-    'GET /api/threads/t1/agent-crew'
+    'GET /api/threads/t1/agent-crew',
+    'GET /api/threads/t1/goal',
+    'GET /api/threads/t1/loop'
   ])
   assert.ok(entry.calls.every(call => call.method === 'GET'))
   // Run-status, activity counters and diff numbers map through.
@@ -4697,15 +4743,61 @@ test('alma.thread.activity reads five GETs, bounds each list, and never returns 
   assert.equal(activity.missions[0].id, 'm-5')
   assert.equal(activity.missions[0].latestAgent, 'Agent 5')
   assert.equal(activity.missions[0].latestStatus, 'running')
+  // Goal: text trimmed and bounded, state from Alma's own stamps, counters clamped, one-line reason.
+  assert.deepEqual(activity.goal, {
+    condition: 'ship the release',
+    active: true,
+    paused: false,
+    achieved: false,
+    setAt: Date.parse('2026-02-01T00:00:00.000Z'),
+    turnsEvaluated: 4,
+    tokensSpent: 1200,
+    lastReason: 'need the changelog',
+    achievedAt: null,
+    pausedAt: null
+  })
+  // Loop: prompt trimmed, interval labelled from its milliseconds, timestamps as milliseconds.
+  assert.deepEqual(activity.loop, {
+    prompt: 're-check the build',
+    active: true,
+    intervalMs: 1_800_000,
+    interval: '30m',
+    startedAt: Date.parse('2026-02-01T01:00:00.000Z'),
+    lastFiredAt: Date.parse('2026-02-01T02:00:00.000Z'),
+    iterations: 3,
+    stoppedAt: null,
+    stopReason: ''
+  })
   const old = (await entry.worker.request('alma.thread.activity', { threadId: 'gone' }).catch((error: Error) => error.message))
   assert.equal(old, '会话不存在或已被删除')
-  // An older Alma without the three extras still returns run status and diff.
+  // An older Alma without the extras still returns run status and diff, and has no goal or loop.
   const older = await entry.worker.request('alma.thread.activity', { threadId: 'old' }) as any
   assert.deepEqual(older.files, [])
   assert.deepEqual(older.subagents, [])
   assert.deepEqual(older.missions, [])
+  assert.equal(older.goal, null)
+  assert.equal(older.loop, null)
   assert.deepEqual(older.truncated, { files: false, subagents: false, missions: false })
   assert.equal(older.endedAt, '2026-01-01T00:00:00.000Z')
+  // A null goal/loop reply is the normal empty state, not a failure.
+  const empty = await entry.worker.request('alma.thread.activity', { threadId: 'empty' }) as any
+  assert.equal(empty.goal, null)
+  assert.equal(empty.loop, null)
+  // Interval labels: whole hours and whole days win over minutes.
+  const hours = await entry.worker.request('alma.thread.activity', { threadId: 'hours' }) as any
+  assert.equal(hours.loop.interval, '2h')
+  const days = await entry.worker.request('alma.thread.activity', { threadId: 'days' }) as any
+  assert.equal(days.loop.interval, '1d')
+  assert.equal(days.loop.active, false)
+  assert.equal(days.loop.stopReason, 'done')
+  assert.equal(days.loop.stoppedAt, Date.parse('2026-02-02T00:00:00.000Z'))
+  // A paused goal keeps Alma's active:true but maps paused from pausedAt; counters clamp.
+  const paused = await entry.worker.request('alma.thread.activity', { threadId: 'paused' }) as any
+  assert.equal(paused.goal.active, true)
+  assert.equal(paused.goal.paused, true)
+  assert.equal(paused.goal.achieved, false)
+  assert.equal(paused.goal.turnsEvaluated, 0)
+  assert.equal(paused.goal.tokensSpent, 0)
   // A missing diff-stats fails the whole read.
   assert.equal(await entry.worker.request('alma.thread.activity', { threadId: 'nodiff' }).catch((error: Error) => error.message), '会话不存在或已被删除')
   // An invalid id makes zero requests.
@@ -4713,6 +4805,79 @@ test('alma.thread.activity reads five GETs, bounds each list, and never returns 
   assert.equal(await entry.worker.request('alma.thread.activity', bad<{ threadId: string }>({ threadId: ' ' })).catch((error: Error) => error.message), '会话 ID 不能为空')
   assert.equal(await entry.worker.request('alma.thread.activity', bad<{ threadId: string }>({ threadId: 42 })).catch((error: Error) => error.message), '会话 ID 不能为空')
   assert.equal(entry.calls.length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.thread.goal.paused re-reads then PUTs the condition; clear and loop.stop DELETE', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/threads\/t1\/goal$/, () => ok({ active: true, goal: { condition: ' ship it ', pausedAt: null, achievedAt: null, turnsEvaluated: 2, tokensSpent: 10 } })],
+    [/^PUT \/api\/threads\/t1\/goal$/, body => {
+      assert.deepEqual(body, { condition: 'ship it', paused: true })
+      return ok({ goal: { condition: 'ship it', pausedAt: '2026-02-04T00:00:00.000Z', achievedAt: null, turnsEvaluated: 2, tokensSpent: 10, lastReason: ' paused by hand ' }, started: false })
+    }],
+    [/^GET \/api\/threads\/t1\/goal$/, () => ok({ active: true, goal: { condition: 'ship it', pausedAt: '2026-02-04T00:00:00.000Z', achievedAt: null, turnsEvaluated: 2, tokensSpent: 10, lastReason: ' paused by hand ' } })],
+    [/^DELETE \/api\/threads\/t1\/goal$/, () => ok({ cleared: ' ship it ' })],
+    [/^DELETE \/api\/threads\/t1\/loop$/, () => ok({ stopped: ' re-check ' })],
+    // A thread with no goal: the GET answers null and no PUT may follow.
+    [/^GET \/api\/threads\/nogoal\/goal$/, () => ok({ goal: null, active: false })],
+    [/^PUT \/api\/threads\/nogoal\/goal$/, () => { throw new Error('no PUT should reach a thread without a goal') }],
+    // An empty condition is treated the same as no goal.
+    [/^GET \/api\/threads\/blank\/goal$/, () => ok({ active: false, goal: { condition: '   ', pausedAt: null, achievedAt: null } })],
+    [/^PUT \/api\/threads\/blank\/goal$/, () => { throw new Error('no PUT should reach a goal with no condition') }],
+    // A cleared goal with nothing to clear, and a loop that was already stopped, both answer null.
+    [/^DELETE \/api\/threads\/none\/goal$/, () => ok({ cleared: null })],
+    [/^DELETE \/api\/threads\/none\/loop$/, () => ok({ stopped: null })],
+    [/^GET \/api\/threads\/gone\/goal$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^DELETE \/api\/threads\/gone\/goal$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^DELETE \/api\/threads\/gone\/loop$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^GET \/api\/threads\/bad\/goal$/, () => ok({ active: true, goal: { condition: 'x', pausedAt: null } })],
+    [/^PUT \/api\/threads\/bad\/goal$/, () => ok({ error: { code: 'bad_request', message: 'goal is achieved' } }, 400)]
+  ])
+  // Pause: the GET comes first, then the PUT carrying the server's own condition.
+  const paused = await entry.worker.request('alma.thread.goal.paused', { threadId: 't1', paused: true })
+  assert.deepEqual(paused, {
+    goal: {
+      condition: 'ship it', active: true, paused: true, achieved: false, setAt: null,
+      turnsEvaluated: 2, tokensSpent: 10, lastReason: 'paused by hand',
+      achievedAt: null, pausedAt: Date.parse('2026-02-04T00:00:00.000Z')
+    }
+  })
+  assert.deepEqual(
+    entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).map(call => `${call.method} ${call.path}`),
+    ['GET /api/threads/t1/goal', 'PUT /api/threads/t1/goal', 'GET /api/threads/t1/goal']
+  )
+  // Clear and stop: one DELETE each, and the string Alma answered is kept as the confirmation.
+  assert.deepEqual(await entry.worker.request('alma.thread.goal.clear', { threadId: 't1' }), { cleared: 'ship it' })
+  assert.deepEqual(await entry.worker.request('alma.thread.loop.stop', { threadId: 't1' }), { stopped: 're-check' })
+  assert.deepEqual(await entry.worker.request('alma.thread.goal.clear', { threadId: 'none' }), { cleared: null })
+  assert.deepEqual(await entry.worker.request('alma.thread.loop.stop', { threadId: 'none' }), { stopped: null })
+  assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).slice(-2).map(call => `${call.method} ${call.path}`), [
+    'DELETE /api/threads/t1/goal', 'DELETE /api/threads/t1/loop'
+  ])
+  // A thread with no goal is refused before anything is written.
+  const before = entry.calls.length
+  assert.equal(await entry.worker.request('alma.thread.goal.paused', { threadId: 'nogoal', paused: true }).catch((error: Error) => error.message), '还没有目标')
+  assert.equal(await entry.worker.request('alma.thread.goal.paused', { threadId: 'blank', paused: false }).catch((error: Error) => error.message), '还没有目标')
+  assert.deepEqual(entry.calls.slice(before).map(call => `${call.method} ${call.path}`), [
+    'GET /api/threads/nogoal/goal', 'GET /api/threads/blank/goal'
+  ])
+  // A 404 is the conversation being gone, for the read and for both deletes.
+  assert.equal(await entry.worker.request('alma.thread.goal.paused', { threadId: 'gone', paused: true }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.thread.goal.clear', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.thread.loop.stop', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  // A 400 keeps Alma's own reason after a Chinese lead-in.
+  assert.equal(
+    await entry.worker.request('alma.thread.goal.paused', { threadId: 'bad', paused: true }).catch((error: Error) => error.message),
+    'Alma 无法修改目标：goal is achieved'
+  )
+  // An invalid id makes zero requests for all three.
+  const none = entry.calls.length
+  for (const name of ['alma.thread.goal.paused', 'alma.thread.goal.clear', 'alma.thread.loop.stop'] as const) {
+    const input = name === 'alma.thread.goal.paused' ? bad<{ threadId: string; paused: boolean }>({ threadId: ' ', paused: true }) : bad<{ threadId: string }>({ threadId: 42 })
+    assert.equal(await entry.worker.request(name, input).catch((error: Error) => error.message), '会话 ID 不能为空')
+  }
+  assert.equal(entry.calls.length, none)
   assert.deepEqual(entry.worker.refusals, [])
 })
 

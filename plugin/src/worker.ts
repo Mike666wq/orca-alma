@@ -15,7 +15,7 @@ import type {
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
-  AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadMission, AlmaThreadSubagent,
+  AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -542,6 +542,57 @@ function activityMission(row: any): AlmaThreadMission | null {
   }
 }
 
+// A goal or loop is drawn whole in the popover, so its text keeps its newlines but is bounded; the
+// last reason and a stop reason are one-line labels.
+const activityBodyMax = 4000
+const activityReasonMax = 400
+
+function activityBody(value: unknown, max: number): string {
+  // Keep line breaks (the panel wraps the condition) but flatten every other control character.
+  return text(value).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ').trim().slice(0, max)
+}
+
+// A loop interval as one short label: whole days, then whole hours, else minutes.
+function activityInterval(ms: number): string {
+  if (ms > 0 && ms % 86400000 === 0) return `${ms / 86400000}d`
+  if (ms > 0 && ms % 3600000 === 0) return `${ms / 3600000}h`
+  return `${Math.floor(ms / 60000)}m`
+}
+
+function mapThreadGoal(value: any, active: unknown): AlmaThreadGoal | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return {
+    condition: activityBody(value.condition, activityBodyMax),
+    active: !!active,
+    paused: Boolean(value.pausedAt),
+    achieved: Boolean(value.achievedAt),
+    setAt: stamp(value.setAt),
+    turnsEvaluated: activityCount(value.turnsEvaluated),
+    tokensSpent: activityCount(value.tokensSpent),
+    lastReason: activityText(value.lastReason, activityReasonMax),
+    achievedAt: stamp(value.achievedAt),
+    pausedAt: stamp(value.pausedAt)
+  }
+}
+
+function mapThreadLoop(value: any, active: unknown): AlmaThreadLoop | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const prompt = activityBody(value.prompt, activityBodyMax)
+  if (!prompt) return null
+  const intervalMs = activityCount(value.intervalMs)
+  return {
+    prompt,
+    active: !!active,
+    intervalMs,
+    interval: activityInterval(intervalMs),
+    startedAt: stamp(value.startedAt),
+    lastFiredAt: stamp(value.lastFiredAt),
+    iterations: activityCount(value.iterations),
+    stoppedAt: stamp(value.stoppedAt),
+    stopReason: activityText(value.stoppedReason, activityReasonMax)
+  }
+}
+
 async function getThreadActivity(base: string, id: string): Promise<AlmaThreadActivity> {
   const path = threadPath(id)
   const [runStatus, diffStats] = await Promise.all([
@@ -552,10 +603,12 @@ async function getThreadActivity(base: string, id: string): Promise<AlmaThreadAc
       throw missing(error) ? new Error('会话不存在或已被删除') : error
     })
   ])
-  const [fileWrites, subagents, crew] = await Promise.all([
+  const [fileWrites, subagents, crew, goalReply, loopReply] = await Promise.all([
     api<any>(base, path + '/file-writes').catch(() => null),
     api<any>(base, path + '/subagents/live').catch(() => null),
-    api<any>(base, path + '/agent-crew').catch(() => null)
+    api<any>(base, path + '/agent-crew').catch(() => null),
+    api<any>(base, path + '/goal').catch(() => null),
+    api<any>(base, path + '/loop').catch(() => null)
   ])
   const activity = runStatus?.activity && typeof runStatus.activity === 'object' ? runStatus.activity : {}
 
@@ -601,12 +654,64 @@ async function getThreadActivity(base: string, id: string): Promise<AlmaThreadAc
     files: files.slice(0, activityLimits.files),
     subagents: mappedSubagents.slice(0, activityLimits.subagents),
     missions: missions.slice(0, activityLimits.missions),
+    goal: mapThreadGoal(goalReply?.goal, goalReply?.active),
+    loop: mapThreadLoop(loopReply?.loop, loopReply?.active),
     truncated: {
       files: files.length > activityLimits.files,
       subagents: mappedSubagents.length > activityLimits.subagents,
       missions: missions.length > activityLimits.missions
     }
   }
+}
+
+// The goal and loop routes answer in English. A 404 means the conversation is gone; a 400 carries
+// Alma's own reason, which is kept after a Chinese lead-in. Nothing else is rewritten.
+function goalWriteError(error: unknown): Error {
+  if (missing(error)) return new Error('会话不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 400) return new Error(`Alma 无法修改目标：${error.message}`)
+  return error instanceof Error ? error : new Error(errorText(error))
+}
+
+function loopWriteError(error: unknown): Error {
+  if (missing(error)) return new Error('会话不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 400) return new Error(`Alma 无法停止循环：${error.message}`)
+  return error instanceof Error ? error : new Error(errorText(error))
+}
+
+// Pause or resume the goal Alma already has. Alma's PUT requires the condition, so the goal is read
+// first; a thread without one is refused here rather than creating a goal by accident.
+async function setThreadGoalPaused(base: string, id: string, paused: boolean): Promise<{ goal: AlmaThreadGoal | null }> {
+  const path = threadPath(id) + '/goal'
+  const current = await api<any>(base, path).catch((error: unknown) => {
+    throw missing(error) ? new Error('会话不存在或已被删除') : error
+  })
+  const condition = text(current?.goal?.condition).trim()
+  if (!current?.goal || typeof current.goal !== 'object' || !condition) throw new Error('还没有目标')
+  const reply = await api<any>(base, path, 'PUT', { condition, paused }).catch((error: unknown) => {
+    throw goalWriteError(error)
+  })
+  // The PUT answers `{goal, started}` without the active flag; read it back so the panel draws the
+  // same shape the activity read does.
+  if (!reply?.goal || typeof reply.goal !== 'object') return { goal: null }
+  const fresh = await api<any>(base, path).catch(() => null)
+  const goal = mapThreadGoal(reply.goal, fresh?.active)
+  return { goal }
+}
+
+async function clearThreadGoal(base: string, id: string): Promise<{ cleared: string | null }> {
+  const reply = await api<any>(base, threadPath(id) + '/goal', 'DELETE').catch((error: unknown) => {
+    throw goalWriteError(error)
+  })
+  const cleared = text(reply?.cleared).trim()
+  return { cleared: cleared || null }
+}
+
+async function stopThreadLoop(base: string, id: string): Promise<{ stopped: string | null }> {
+  const reply = await api<any>(base, threadPath(id) + '/loop', 'DELETE').catch((error: unknown) => {
+    throw loopWriteError(error)
+  })
+  const stopped = text(reply?.stopped).trim()
+  return { stopped: stopped || null }
 }
 
 // Only `alma://kind/id` links are kept: a resume entry is something Alma's window can navigate to, and
@@ -4224,6 +4329,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ID ')
     return getThreadActivity(base, id)
+  })
+  // The three writes the popover offers on a goal or a loop. Each needs an existing goal or loop;
+  // nothing here creates one, and each returns what Alma answered so the panel can confirm it.
+  orca.panels.handle('alma.thread.goal.paused', async ({ threadId, paused }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return setThreadGoalPaused(base, id, !!paused)
+  })
+  orca.panels.handle('alma.thread.goal.clear', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return clearThreadGoal(base, id)
+  })
+  orca.panels.handle('alma.thread.loop.stop', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return stopThreadLoop(base, id)
   })
   // Compaction summarises with a model, so it takes far longer than a read; the frame allows 120 s and
   // this stops just short of it, so its own error reaches the panel instead of a bare bridge timeout.

@@ -115,6 +115,9 @@ const state = {
   // read has ever succeeded for this thread (the poll runs until it does).
   activity: null, activityKey: '', activityOpen: false, activityError: '', activityLoading: false,
   activityBusy: false, activitySeen: false, activityAgain: false,
+  // The two destructive panel actions are armed by a first click and confirmed by a second; one
+  // flag each, so a refresh or a thread switch can disarm them.
+  activityGoalClear: false, activityLoopStop: false, activityWriting: false,
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -5707,13 +5710,19 @@ const activityRunning = activity => !!activity && Boolean(
   activity.busy || activity.generating || activity.backgroundShells || activity.backgroundTasks
   || activity.queuedSteers || activity.pendingResumes || activity.goalRunning
 )
-// The chip only appears when there is something to supervise: work in progress, a diff, or a list.
+// The chip only appears when there is something to supervise: work in progress, a diff, a list, or
+// a goal or loop the person can act on.
 const activityVisible = activity => !!activity && (activityRunning(activity)
   || activity.diff?.filesChanged > 0
-  || activity.files?.length > 0 || activity.subagents?.length > 0 || activity.missions?.length > 0)
+  || activity.files?.length > 0 || activity.subagents?.length > 0 || activity.missions?.length > 0
+  || Boolean(activity.goal) || Boolean(activity.loop))
 
 function toggleActivityPanel(open = $('activity-panel').hidden) {
   state.activityOpen = Boolean(open)
+  if (!state.activityOpen) {
+    state.activityGoalClear = false
+    state.activityLoopStop = false
+  }
   if (state.activityOpen) renderActivityPanel()
   $('activity-panel').hidden = !state.activityOpen
   $('activity-usage').setAttribute('aria-expanded', String(state.activityOpen))
@@ -5740,6 +5749,75 @@ const activityRow = (...children) => {
   const row = make('div', '', 'activity-row')
   row.append(...children)
   return row
+}
+
+// A panel action: compact, disabled while another write is in flight, and visibly armed after the
+// first click of a two-click action.
+function activityAction(label, className, action, options = {}) {
+  const element = button(label, `activity-action${className ? ` ${className}` : ''}`, action)
+  if (options.disabled) element.disabled = true
+  if (options.armed) {
+    element.classList.add('armed')
+    element.dataset.confirm = 'true'
+  }
+  return element
+}
+
+// The goal's state line. Alma's own `active` stays true for a paused goal, so pause and achievement
+// are checked first.
+const activityGoalState = goal => goal.paused ? '已暂停' : goal.achieved ? '已达成' : goal.active ? '运行中' : '已停止'
+
+async function writeGoalPaused(paused) {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  state.activityWriting = true
+  renderActivityPanel()
+  try {
+    await call('alma.thread.goal.paused', { threadId: thread.id, paused })
+    showFeedback(paused ? '已暂停目标' : '已继续目标')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
+}
+
+async function writeGoalClear() {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  state.activityWriting = true
+  state.activityGoalClear = false
+  renderActivityPanel()
+  try {
+    await call('alma.thread.goal.clear', { threadId: thread.id })
+    showFeedback('已清除目标')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
+}
+
+async function writeLoopStop() {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  state.activityWriting = true
+  state.activityLoopStop = false
+  renderActivityPanel()
+  try {
+    await call('alma.thread.loop.stop', { threadId: thread.id })
+    showFeedback('已停止循环')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
 }
 
 function renderActivityPanel() {
@@ -5775,6 +5853,60 @@ function renderActivityPanel() {
   if (activity.goalRunning) status.push(activityRow(make('span', '目标循环 '), '运行中'))
   if (activity.endedAt) status.push(activityRow(make('span', '结束于 '), activity.endedAt))
   section('状态', null, status)
+  // 目标: the condition in full, its real state, and the actions that pause, resume or clear it.
+  const goal = activity.goal
+  if (!goal) state.activityGoalClear = false
+  if (goal) {
+    const rows = [
+      activityRow(goal.condition),
+      activityRow(make('span', '状态 '), activityGoalState(goal))
+    ]
+    if (goal.turnsEvaluated > 0 || goal.tokensSpent > 0) {
+      rows.push(activityRow(`第 ${goal.turnsEvaluated} 次评估 · ${goal.tokensSpent} tokens`))
+    }
+    if (goal.lastReason) rows.push(activityRow(make('small', goal.lastReason)))
+    const actions = []
+    if (goal.active && !goal.paused) {
+      actions.push(activityAction('暂停目标', '', () => void writeGoalPaused(true), { disabled: state.activityWriting }))
+    } else if (goal.paused) {
+      actions.push(activityAction('继续目标', '', () => void writeGoalPaused(false), { disabled: state.activityWriting }))
+    }
+    actions.push(activityAction(state.activityGoalClear ? '确认清除目标' : '清除目标', 'activity-danger', () => {
+      if (!state.activityGoalClear) {
+        state.activityGoalClear = true
+        renderActivityPanel()
+        return
+      }
+      void writeGoalClear()
+    }, { disabled: state.activityWriting, armed: state.activityGoalClear }))
+    const actionRow = make('div', '', 'activity-actions')
+    actionRow.append(...actions)
+    rows.push(activityRow(actionRow))
+    section('目标', null, rows)
+  }
+  // 循环: the prompt, its cadence and iterations, and a two-click stop while the timer runs.
+  const loop = activity.loop
+  if (!loop) state.activityLoopStop = false
+  if (loop) {
+    const rows = [
+      activityRow(loop.prompt),
+      activityRow(`每 ${loop.interval} · 已运行 ${loop.iterations} 次`)
+    ]
+    if (loop.stopReason) rows.push(activityRow(make('small', loop.stopReason)))
+    if (loop.active) {
+      const actionRow = make('div', '', 'activity-actions')
+      actionRow.append(activityAction(state.activityLoopStop ? '确认停止循环' : '停止循环', 'activity-danger', () => {
+        if (!state.activityLoopStop) {
+          state.activityLoopStop = true
+          renderActivityPanel()
+          return
+        }
+        void writeLoopStop()
+      }, { disabled: state.activityWriting, armed: state.activityLoopStop }))
+      rows.push(activityRow(actionRow))
+    }
+    section('循环', null, rows)
+  }
   if (activity.diff.filesChanged > 0) {
     section('文件改动', null, [activityRow(`+${activity.diff.additions} −${activity.diff.deletions}，${activity.diff.filesChanged} 个文件`)])
   }
@@ -5799,6 +5931,8 @@ async function refreshActivity() {
     state.activitySeen = false
     state.activityError = ''
     state.activityOpen = false
+    state.activityGoalClear = false
+    state.activityLoopStop = false
     renderActivity()
     return
   }
@@ -5810,6 +5944,8 @@ async function refreshActivity() {
     state.activitySeen = false
     state.activityError = ''
     state.activityOpen = false
+    state.activityGoalClear = false
+    state.activityLoopStop = false
     $('activity-panel').hidden = true
     $('activity-usage').setAttribute('aria-expanded', 'false')
   }
@@ -6524,6 +6660,9 @@ function switchContext(project, id = '', thread = null, listed = false) {
   state.activityError = ''
   state.activityOpen = false
   state.activityLoading = false
+  state.activityGoalClear = false
+  state.activityLoopStop = false
+  state.activityWriting = false
   $('activity-panel').hidden = true
   $('activity-usage').setAttribute('aria-expanded', 'false')
   queueSave()
