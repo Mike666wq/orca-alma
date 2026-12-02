@@ -44,6 +44,7 @@
             <button type="button" id="favorite">收藏</button>
             <button type="button" id="pin-favorite" hidden>置顶收藏</button>
             <button type="button" id="pin-sidebar">固定到侧栏</button>
+            <button type="button" id="compact-menu">压缩上下文</button>
             <button type="button" id="open-skills">技能库</button>
             <button type="button" id="open-project">项目卡片与设置</button>
             <button type="button" id="open-native">在 Alma 中打开 ↗</button>
@@ -93,7 +94,19 @@
               </div>
             </div>
           </div>
-          <div class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行 <span>·</span> 附件按本地路径读取</div>
+          <div class="composer-hint">
+            <span>Enter 发送 <span>·</span> Shift + Enter 换行 <span>·</span> 附件按本地路径读取</span>
+            <div class="context-control">
+              <button type="button" id="context-usage" class="context-usage" aria-label="上下文用量" aria-expanded="false" hidden>上下文 <span id="context-percent">–</span></button>
+              <div id="context-panel" class="popover context-panel" hidden>
+                <div class="context-row"><span>已用</span><b id="context-total">–</b></div>
+                <div class="context-row"><span>上下文窗口</span><b id="context-window">–</b></div>
+                <div class="context-row"><span>输出预留</span><b id="context-reserve">–</b></div>
+                <p class="context-note">压缩会总结较早的消息，原文归档到一条新会话。</p>
+                <button type="button" id="compact-thread" class="context-compact">压缩上下文</button>
+              </div>
+            </div>
+          </div>
         </form>
       </footer>
     </main>

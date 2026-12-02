@@ -38,11 +38,14 @@ const state = {
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
+  // The selected thread's context usage (null until read), the request it belongs to, and whether a
+  // compaction is in flight.
+  context: null, contextKey: '', contextOpen: false, compacting: false,
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
 // Every bridge call carries pure JSON: an `undefined` member would have the whole request refused.
-const call = (name, input = {}) => host.plugin.request(name, json(input))
+const call = (name, input = {}, options) => host.plugin.request(name, json(input), options)
 const errorText = error => error?.message || String(error)
 const make = (tag, text, className) => {
   const element = document.createElement(tag)
@@ -1037,6 +1040,95 @@ function renderComposer() {
   feedback.hidden = !state.feedback && !runError
   feedback.textContent = state.feedback || runError
   feedback.dataset.tone = state.feedbackError || (!state.feedback && runError) ? 'error' : 'info'
+  renderContext()
+}
+
+// Context usage: how full the thread is for the model it would run with. It lives in the composer
+// hint, opens a small panel with the numbers, and offers Alma's own manual compaction.
+const formatTokens = value => value >= 1e6
+  ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
+  : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
+
+function toggleContextPanel(open = $('context-panel').hidden) {
+  state.contextOpen = open && !!state.context
+  $('context-panel').hidden = !state.contextOpen
+  $('context-usage').setAttribute('aria-expanded', String(state.contextOpen))
+}
+
+function renderContext() {
+  const usage = state.context
+  const button = $('context-usage')
+  button.hidden = !usage
+  if (usage) {
+    const percent = usage.usagePercent >= 10 ? Math.round(usage.usagePercent) : Math.round(usage.usagePercent * 10) / 10
+    $('context-percent').textContent = `${percent}%`
+    button.title = `上下文已用 ${formatTokens(usage.totalTokens)} / ${formatTokens(usage.contextWindow)} tokens`
+    button.dataset.level = usage.usagePercent >= 90 ? 'high' : usage.usagePercent >= 70 ? 'warm' : ''
+    $('context-total').textContent = `${formatTokens(usage.totalTokens)} tokens`
+    $('context-window').textContent = `${formatTokens(usage.contextWindow)} tokens`
+    $('context-reserve').textContent = `${formatTokens(usage.outputReserve)} tokens`
+  } else {
+    toggleContextPanel(false)
+  }
+  $('compact-thread').disabled = state.compacting || busy()
+  $('compact-menu').disabled = state.compacting || busy()
+  $('compact-thread').textContent = state.compacting ? '正在压缩…' : '压缩上下文'
+}
+
+async function refreshContext() {
+  const thread = selectedThread()
+  if (!thread?.id) {
+    state.context = null
+    state.contextKey = ''
+    renderContext()
+    return
+  }
+  // The draft's choice wins, then the thread row the history just read, then the catalog's copy.
+  const model = activeDraft().model || (state.current?.id === thread.id ? state.current.model : '') || thread.model || ''
+  const key = `${thread.id}|${model}`
+  state.contextKey = key
+  try {
+    const usage = await call('alma.thread.context', { threadId: thread.id, ...(model && { model }) })
+    if (state.contextKey !== key) return
+    state.context = usage
+  } catch {
+    // An Alma without the endpoint, or a thread it no longer has: the meter simply stays hidden.
+    if (state.contextKey !== key) return
+    state.context = null
+  }
+  renderContext()
+}
+
+async function compactThread() {
+  const thread = selectedThread()
+  if (!thread || state.compacting) return
+  if (busy()) {
+    showFeedback('会话正在运行，结束后再压缩', true)
+    return
+  }
+  toggleContextPanel(false)
+  toggleThreadMenu(false)
+  state.compacting = true
+  renderContext()
+  showFeedback('正在压缩上下文…')
+  try {
+    const result = await call('alma.thread.compact', { threadId: thread.id }, { timeoutMs: 120000 })
+    if (result.success) {
+      showFeedback(`已压缩 ${result.compactedCount} 条消息，节省约 ${formatTokens(result.savedTokens)} tokens`)
+      await syncThread()
+      void refreshContext()
+    } else if (result.code === 'nothing_to_compact') {
+      // A normal outcome for a short thread, not a failure.
+      showFeedback('没有可压缩的内容')
+    } else {
+      showFeedback(result.error || '压缩没有完成', true)
+    }
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.compacting = false
+    renderContext()
+  }
 }
 
 // Approvals: Alma's own tool-approval channel, drawn above the composer. A request may belong to a
@@ -1539,8 +1631,13 @@ function switchContext(project, id = '', thread = null) {
   state.loadAgain = false
   state.olderLoading = false
   state.feedback = ''
+  state.context = null
+  state.contextKey = ''
+  state.compacting = false
+  state.contextOpen = false
   queueSave()
   showContext()
+  renderContext()
   if (id) void syncThread()
 }
 
@@ -1693,6 +1790,7 @@ function syncThread() {
     renderHeader()
     renderMessages(first ? 'bottom' : 'auto')
     renderComposer()
+    void refreshContext()
   })().finally(() => {
     if (version !== state.selectionVersion) return
     state.load = null
@@ -1895,6 +1993,9 @@ $('new-project').onclick = () => openEditor('project')
 $('project-info').onclick = () => openProjectDialog('card')
 $('open-project').onclick = () => openProjectDialog('card')
 $('open-skills').onclick = openSkillsDialog
+$('context-usage').onclick = () => toggleContextPanel()
+$('compact-thread').onclick = () => void compactThread()
+$('compact-menu').onclick = () => void compactThread()
 $('close-skills').onclick = closeSkillsDialog
 $('skills-refresh').onclick = () => void loadSkills(true)
 $('skill-search').oninput = event => {
@@ -1978,10 +2079,12 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.model-control')) togglePicker(false)
   if (!event.target.closest('.composer-left')) toggleAttach(false)
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
+  if (!event.target.closest('.context-control')) toggleContextPanel(false)
 })
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
+  else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }
   else if (workspace.classList.contains('nav-open')) setExplorer(false)

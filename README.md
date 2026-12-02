@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.11.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.12.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -41,6 +41,7 @@ contain Alma; it only talks to it.
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
 | Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, and **项目卡片与设置**. |
+| Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -361,6 +362,25 @@ and **Claude Code** (`~/.claude/skills`). The search box narrows the rows as you
   skill is not offered — that removes files from disk, and Alma's own screen is the place
   for it.
 
+### Context usage and compaction
+
+The composer hint shows **上下文 N%** for the selected thread — how much of the model's context
+window the conversation occupies, computed for the model the next turn would use (the draft's
+choice, else the thread's own). Clicking it opens a small panel with the exact numbers (used,
+window, output reserve) and a **压缩上下文** button; the thread menu carries the same action.
+
+- The read is `GET /api/threads/:id/context-usage?model=…`. Alma requires the model, so the
+  worker passes the draft's choice when there is one and otherwise reads the thread's own
+  model first.
+- Compaction posts `POST /api/threads/:id/compact`, which asks Alma to summarise the earlier
+  messages with its summary model; Alma archives the originals to a new thread and keeps the
+  recent ones. It is disabled while a turn runs, and the panel says what Alma reported
+  (`已压缩 N 条消息，节省约 …`, or `没有可压缩的内容` for a short thread). A compaction can
+  take a while, so the request gets the frame's full 120-second budget.
+- The meter refreshes with every thread sync — after a send, after a run ends, when the model
+  changes, and after a compaction — and hides itself when Alma cannot answer (an older Alma,
+  or a thread it no longer has), so it never blocks the composer.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -417,6 +437,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
+        │       GET  /api/threads/:id/context-usage   POST /api/threads/:id/compact
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -570,6 +591,26 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.12.0 — context usage and manual compaction
+
+- The composer hint now shows **上下文 N%** for the selected thread, computed for the model the
+  next turn would use, with a click-through panel for the exact token numbers and a
+  **压缩上下文** button (also in the thread menu).
+- Reads go through `GET /api/threads/:id/context-usage?model=…`; the worker uses the draft's
+  model when one is picked and otherwise reads the thread's own model first. Compaction posts
+  `POST /api/threads/:id/compact`, waits up to the frame's 120-second budget, and reports what
+  Alma said — including the normal `没有可压缩的内容` for a short thread. The meter refreshes on
+  every thread sync and hides itself when Alma cannot answer.
+- Verified 2026-12-02: 55 plugin tests passed (two new: a context read that uses the given
+  model, falls back to the thread's, clamps out-of-range numbers and names a thread without
+  one; and a compaction that maps both a real result and `nothing_to_compact`). TypeScript
+  reported zero errors; `orca plugin check` was clean; all fifteen startup checks passed (the
+  new one draws the meter, opens its numbers and posts one compaction); and the live browser
+  smoke run passed all 18 checks, including a new one that compares the meter and panel
+  numbers with Alma's own endpoint for the thread on screen and confirms a compaction of a
+  short thread answers `nothing_to_compact` without changing its messages
+  (`07a-context-panel.png`, `07b-context-compacted.png` in the ignored shots directory).
 
 ### 0.11.0 — skill library
 
@@ -925,7 +966,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0` and `v0.11.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0` and `v0.12.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

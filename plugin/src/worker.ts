@@ -6,8 +6,9 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
-  AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer, AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun,
-  AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaWorkspace
+  AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
+  AlmaWorkspace
 } from './protocol'
 
 const defaultBase = 'http://127.0.0.1:23001'
@@ -63,12 +64,12 @@ class AlmaError extends Error {
   }
 }
 
-async function api<T>(base: string, path: string, method = 'GET', body?: object): Promise<T> {
+async function api<T>(base: string, path: string, method = 'GET', body?: object, timeout = 8500): Promise<T> {
   let response: Response
   try {
     response = await fetch(base + path, {
       method,
-      signal: AbortSignal.timeout(8500),
+      signal: AbortSignal.timeout(timeout),
       ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(json(body)) })
     })
   } catch (error) {
@@ -1373,6 +1374,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     const result = await api<{ skills?: unknown }>(base, '/api/skills/refresh', 'POST', json({ workspacePath: optional(workspacePath, '项目路径') }))
     return mapSkills(result?.skills)
+  })
+  // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
+  // which is what a normal turn would use.
+  orca.panels.handle('alma.thread.context', async ({ threadId, model }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    let chosen = optional(model, '模型') || ''
+    if (!chosen) {
+      const thread = await api<any>(base, threadPath(id)).catch((error: unknown) => {
+        throw missing(error) ? new Error('会话不存在或已被删除') : error
+      })
+      chosen = text(thread?.model).trim()
+    }
+    if (!chosen) throw new Error('这个会话还没有模型')
+    const usage = await api<any>(base, `${threadPath(id)}/context-usage?model=${encodeURIComponent(chosen)}`).catch((error: unknown) => {
+      throw missing(error) ? new Error('会话不存在或已被删除') : error
+    })
+    const number = (value: unknown) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0
+    return {
+      usagePercent: Math.min(100, number(usage?.usagePercent)),
+      totalTokens: Math.trunc(number(usage?.totalTokens)),
+      contextWindow: Math.trunc(number(usage?.contextWindow)),
+      outputReserve: Math.trunc(number(usage?.outputReserve))
+    } satisfies AlmaContextUsage
+  })
+  // Compaction summarises with a model, so it takes far longer than a read; the frame allows 120 s and
+  // this stops just short of it, so its own error reaches the panel instead of a bare bridge timeout.
+  orca.panels.handle('alma.thread.compact', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    const result = await api<any>(base, `${threadPath(id)}/compact`, 'POST', {}, 110000).catch((error: unknown) => {
+      throw missing(error) ? new Error('会话不存在或已被删除') : error
+    })
+    const count = (value: unknown) => Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0
+    return {
+      success: result?.success === true,
+      compactedCount: count(result?.compactedCount),
+      savedTokens: count(result?.savedTokens),
+      code: typeof result?.code === 'string' ? result.code : null,
+      error: typeof result?.error === 'string' ? result.error : null
+    } satisfies AlmaCompactResult
   })
 
   orca.panels.handle('alma.approvals', async () => {

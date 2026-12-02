@@ -148,6 +148,17 @@ const shim = mode => `(() => {
           running: 1, completed: 257, failed: 29
         }
         ` : ''}
+        ${mode === 'context' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.history') return {
+          thread: { id: 't-ctx', title: 'Context thread', workspaceId: 'w1', busy: false, updatedAt: 3, model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null },
+          before: null,
+          messages: [{ id: 't-ctx--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'hello' }] }]
+        }
+        if (name === 'alma.thread.context') return { usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
+        if (name === 'alma.thread.compact') return { success: true, compactedCount: 6, savedTokens: 3000, code: null, error: null }
+        ` : ''}
         ${mode === 'skills' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -201,7 +212,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'attachments', 'project', 'skills', 'context'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode)}</script>\n</head>`)
@@ -231,7 +242,8 @@ const labels = {
   messages: 'per-message actions with a history-bearing worker shim',
   attachments: 'attachments with a history-bearing worker shim',
   project: 'project card, run configuration and agent list with a worker shim',
-  skills: 'skill library with a worker shim'
+  skills: 'skill library with a worker shim',
+  context: 'context usage meter and manual compaction with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -859,6 +871,60 @@ async function checkSkills() {
   }
 }
 
+// The context meter: usage for the thread's model, the panel's numbers, and a compaction that reaches
+// the worker once and reports what Alma said.
+async function checkContext() {
+  const label = 'context meter'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=context`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [{ id: 't-ctx', title: 'Context thread', workspaceId: 'w1', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    await page.click('.project-row')
+    await page.locator('.nav-item', { hasText: 'Context thread' }).click()
+    const meter = await page.waitForFunction(() => {
+      const button = document.querySelector('#context-usage')
+      return button && !button.hidden && button.textContent.includes('12%')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!meter) return fail('the context meter did not draw its percentage')
+    // The request carries the thread's own model, which is what the next turn would use.
+    const usage = (await asked('alma.thread.context')).at(-1)?.[1]
+    if (usage?.threadId !== 't-ctx' || usage?.model !== 'p:m1') return fail(`alma.thread.context asked for ${JSON.stringify(usage)}`)
+    await page.click('#context-usage')
+    const panel = await page.waitForFunction(() => {
+      const text = document.querySelector('#context-panel')?.textContent || ''
+      return !document.querySelector('#context-panel')?.hidden && text.includes('129K') && text.includes('1.0M') && text.includes('32K')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!panel) return fail('the context panel did not show the token numbers')
+    // Compaction reaches the worker once and the feedback names what it saved.
+    await page.click('#compact-thread')
+    const compacted = await page.waitForFunction(() => {
+      const feedback = document.querySelector('#feedback')
+      return feedback && !feedback.hidden && feedback.textContent.includes('已压缩 6 条消息')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!compacted) return fail('the compaction did not report its result')
+    const calls = await asked('alma.thread.compact')
+    if (calls.length !== 1 || calls[0][1]?.threadId !== 't-ctx') return fail(`compaction calls ${JSON.stringify(calls)}`)
+    // The thread menu offers the same action.
+    await page.click('#thread-actions')
+    if (await page.locator('#compact-menu').count() !== 1) return fail('the thread menu has no compaction entry')
+    console.log(`ok    ${label}: usage, panel numbers and one compaction reach the worker`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -871,6 +937,7 @@ try {
   await checkAttachments()
   await checkProject()
   await checkSkills()
+  await checkContext()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

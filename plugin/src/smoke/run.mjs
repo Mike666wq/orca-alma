@@ -383,6 +383,42 @@ try {
     }
   })
 
+  await step('context meter matches Alma, and compaction answers nothing to compact', async () => {
+    // The attachment step leaves its own thread selected, so the meter must describe whichever thread
+    // is on screen — the same one the next send would use.
+    const ctxMark = await mark()
+    await page.click('#refresh')
+    const ctx = await settled('alma.thread.context', ctxMark)
+    assert(ctx?.ok, `alma.thread.context failed: ${ctx?.error}`)
+    const threadId = ctx.input.threadId
+    const thread = await (await fetch(`${baseUrl}/api/threads/${threadId}`)).json()
+    assert(thread.workspaceId === report.projectId, `context thread ${threadId} is in ${thread.workspaceId}`)
+    const usage = await (await fetch(`${baseUrl}/api/threads/${threadId}/context-usage?model=${encodeURIComponent(ctx.input.model)}`)).json()
+    assert(ctx.result.totalTokens === usage.totalTokens && ctx.result.contextWindow === usage.contextWindow, `worker ${JSON.stringify(ctx.result)} vs Alma ${JSON.stringify(usage)}`)
+    const percent = ctx.result.usagePercent >= 10 ? Math.round(ctx.result.usagePercent) : Math.round(ctx.result.usagePercent * 10) / 10
+    const shown = `${percent}%`
+    await page.waitForFunction(expected => document.querySelector('#context-percent')?.textContent === expected, shown, { timeout: 10000 })
+    const fmt = value => value >= 1e6
+      ? `${(value / 1e6).toFixed(value >= 10e6 ? 0 : 1)}M`
+      : value >= 1000 ? `${Math.round(value / 1000)}K` : String(value)
+    await page.click('#context-usage')
+    await page.waitForFunction(() => !document.querySelector('#context-panel')?.hidden, null, { timeout: 5000 })
+    const total = (await page.textContent('#context-total')).trim()
+    assert(total === `${fmt(usage.totalTokens)} tokens`, `panel total ${total} vs ${usage.totalTokens}`)
+    await shot('07a-context-panel')
+    // A two-message thread has nothing to compact: Alma answers so, and nothing changes.
+    const compactMark = await mark()
+    await page.click('#compact-thread')
+    const compacted = await settled('alma.thread.compact', compactMark)
+    assert(compacted?.ok, `alma.thread.compact failed: ${compacted?.error}`)
+    assert(compacted.result.code === 'nothing_to_compact' && compacted.result.compactedCount === 0, `compact ${JSON.stringify(compacted.result)}`)
+    await page.waitForFunction(() => (document.querySelector('#feedback')?.textContent || '').includes('没有可压缩的内容'), null, { timeout: 5000 })
+    const after = await (await fetch(`${baseUrl}/api/threads/${threadId}`)).json()
+    assert(after.messages.length === thread.messages.length, `Alma now has ${after.messages.length} messages`)
+    await shot('07b-context-compacted')
+    return { percent: shown, tokens: usage.totalTokens, compact: compacted.result.code }
+  })
+
   let retryId
   await step('rejected first send keeps the draft and the thread; retry lands in that thread', async () => {
     await page.click('#new-chat')

@@ -1214,3 +1214,52 @@ test('alma.skill.toggle PUTs the one field Alma writes, and refresh re-scans the
   assert.deepEqual(rescanned.map(skill => skill.id), ['r1'])
   assert.deepEqual(entry.worker.refusals, [])
 })
+
+test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
+  const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/threads\/t1$/, () => ok({ ...threads[0], model: 'p:m1' })],
+    [/^GET \/api\/threads\/t1\/context-usage$/, (body, url) => {
+      assert.equal(url.searchParams.get('model'), 'p:m1')
+      return ok(usage)
+    }],
+    [/^GET \/api\/threads\/t2\/context-usage$/, (body, url) => {
+      assert.equal(url.searchParams.get('model'), 'q:m2')
+      return ok({ ...usage, usagePercent: 150, totalTokens: -3, contextWindow: 0, outputReserve: null })
+    }],
+    [/^GET \/api\/threads\/bare\/context-usage$/, () => ok(usage)],
+    [/^GET \/api\/threads\/bare$/, () => ok({ id: 'bare', model: null })],
+    [/^GET \/api\/threads\/gone\/context-usage$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^GET \/api\/threads\/gone$/, () => ok({ error: 'Thread not found' }, 404)]
+  ])
+  // An explicit model is used as given; the thread's own model is only read when none is passed.
+  const first = await entry.worker.request('alma.thread.context', { threadId: 't1' })
+  assert.deepEqual(first, { usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 })
+  const explicit = await entry.worker.request('alma.thread.context', { threadId: 't2', model: 'q:m2' })
+  assert.deepEqual(explicit, { usagePercent: 100, totalTokens: 0, contextWindow: 0, outputReserve: 0 })
+  assert.equal(await entry.worker.request('alma.thread.context', { threadId: 'bare' }).catch((error: Error) => error.message), '这个会话还没有模型')
+  assert.equal(await entry.worker.request('alma.thread.context', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  assert.equal(await entry.worker.request('alma.thread.context', bad<{ threadId: string }>({ threadId: ' ' })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.thread.compact posts once and maps both a compaction and nothing to compact', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/compact$/, body => {
+      assert.deepEqual(body, {})
+      return ok({ success: true, compactedCount: 12, savedTokens: 8400 })
+    }],
+    [/^POST \/api\/threads\/t2\/compact$/, () => ok({ success: false, compactedCount: 0, savedTokens: 0, code: 'nothing_to_compact', error: 'Nothing to compact' })],
+    [/^POST \/api\/threads\/gone\/compact$/, () => ok({ error: 'Thread not found' }, 404)]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.thread.compact', { threadId: 't1' }), {
+    success: true, compactedCount: 12, savedTokens: 8400, code: null, error: null
+  })
+  assert.deepEqual(await entry.worker.request('alma.thread.compact', { threadId: 't2' }), {
+    success: false, compactedCount: 0, savedTokens: 0, code: 'nothing_to_compact', error: 'Nothing to compact'
+  })
+  assert.equal(await entry.worker.request('alma.thread.compact', { threadId: 'gone' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  assert.deepEqual(entry.worker.refusals, [])
+})

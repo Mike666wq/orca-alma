@@ -124,6 +124,23 @@ export type AlmaSkill = {
 // The same skill plus its markdown body, which only the detail endpoint returns.
 export type AlmaSkillDetail = AlmaSkill & { body: string }
 export type AlmaSkills = { skills: AlmaSkill[]; personalPath: string | null }
+// How full the thread's context is for the model it would run with. `contextWindow` is the model's
+// window, `outputReserve` the part Alma keeps for the reply.
+export type AlmaContextUsage = {
+  usagePercent: number
+  totalTokens: number
+  contextWindow: number
+  outputReserve: number
+}
+// Alma's answer to a manual compaction: `success:false` with `code:"nothing_to_compact"` is a normal
+// outcome, not an error.
+export type AlmaCompactResult = {
+  success: boolean
+  compactedCount: number
+  savedTokens: number
+  code: string | null
+  error: string | null
+}
 
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
@@ -261,6 +278,10 @@ export type AlmaRequests = {
   'alma.skill.toggle': { input: { id: string; enabled: boolean }; output: AlmaSkill }
   // Re-scan the skill folders, as Alma's own refresh does after files change on disk.
   'alma.skills.refresh': { input: { workspacePath?: string }; output: AlmaSkill[] }
+  // The thread's context usage for the model it would run with (the draft's choice, else its own).
+  'alma.thread.context': { input: { threadId: string; model?: string }; output: AlmaContextUsage }
+  // Summarise the earlier messages in place; Alma archives the originals to a new thread.
+  'alma.thread.compact': { input: { threadId: string }; output: AlmaCompactResult }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }
