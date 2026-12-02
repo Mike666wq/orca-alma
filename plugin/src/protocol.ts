@@ -563,6 +563,19 @@ export type AlmaThreadLoop = {
   stoppedAt: number | null
   stopReason: string
 }
+// One running loop from Alma's own list across every thread: the conversation it belongs to, its
+// prompt, how often it fires and when it fires next. Alma lists only loops whose timer is running.
+export type AlmaLoop = {
+  threadId: string
+  title: string
+  prompt: string
+  intervalMs: number
+  interval: string
+  iterations: number
+  startedAt: number | null
+  lastFiredAt: number | null
+  nextAt: number | null
+}
 // One row of Alma's own TodoWrite list for a thread. The list belongs to the tool and is rewritten
 // during a turn; the panel only reads it. An unrecognised status is mapped to `other`.
 export type AlmaThreadTodo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'other' }
@@ -979,6 +992,9 @@ export type AlmaRequests = {
   // Read-only: what Alma is doing inside the thread right now (run state, diff, file writes,
   // subagents, missions, its goal and its loop). Run status and diff are required; the rest degrade.
   'alma.thread.activity': { input: { threadId: string }; output: AlmaThreadActivity }
+  // Read-only: every loop timer Alma is running, across all threads, newest state first as Alma
+  // lists them. The worker bounds the list and maps each row; an empty list is not an error.
+  'alma.loops': { input: Record<string, never>; output: { loops: AlmaLoop[] } }
   // Pause or resume the thread's existing goal. Alma requires the condition on every write, so the
   // worker re-reads the goal first; there is no creation here.
   'alma.thread.goal.paused': { input: { threadId: string; paused: boolean }; output: { goal: AlmaThreadGoal | null } }

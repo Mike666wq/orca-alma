@@ -967,6 +967,34 @@ const shim = (mode, config = {}) => `(() => {
           return { threadId: input?.threadId }
         }
         ` : ''}
+        ${mode === 'loops' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        window.__smoke.loops ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          items: [
+            { threadId: 't-loop-1', title: '发布检查', prompt: '检查构建并汇报', intervalMs: 1800000, startedAt: 1700000000000, iterations: 3, lastFiredAt: 1700001800000, nextAt: 1700003600000 },
+            { threadId: 't-loop-2', title: '每日总结', prompt: '汇总今天的消息', intervalMs: 86400000, startedAt: 1700000000000, iterations: 1, lastFiredAt: null, nextAt: 1700086400000 }
+          ],
+          listReads: 0, listFails: false, stopFails: false, empty: false, stops: []
+        }
+        const loops = window.__smoke.loops
+        if (name === 'alma.catalog') return { threads: loops.catalogThreads, workspaces: loops.catalogWorkspaces }
+        if (name === 'alma.loops') {
+          loops.listReads += 1
+          if (loops.listFails) throw new Error('烟雾测试：循环读取失败')
+          // The worker maps intervalMs to its label; the shim does the same so the rows draw it.
+          const label = ms => ms > 0 && ms % 86400000 === 0 ? \`\${ms / 86400000}d\` : ms > 0 && ms % 3600000 === 0 ? \`\${ms / 3600000}h\` : \`\${Math.floor(ms / 60000)}m\`
+          return { loops: (loops.empty ? [] : loops.items).map(item => ({ ...item, interval: label(item.intervalMs) })) }
+        }
+        if (name === 'alma.thread.loop.stop') {
+          loops.stops.push(input)
+          if (loops.stopFails) throw new Error('烟雾测试：停止循环失败')
+          loops.items = loops.items.filter(item => item.threadId !== input?.threadId)
+          return { stopped: '检查构建并汇报' }
+        }
+        ` : ''}
         ${mode === 'orchestration' || mode === 'routines' ? `
         if (name === 'alma.models') return [{ key: 'p:m1', name: '模型一', provider: 'p' }]
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1076,7 +1104,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -4488,6 +4516,77 @@ async function checkTrash() {
   }
 }
 
+async function checkLoops() {
+  const label = 'loops'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=loops`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    await page.click('#open-loops')
+    const opened = await page.waitForFunction(() => document.querySelector('#loops-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#loops-list .loops-row').length === 2, null, { timeout: 5000 })
+    if ((await page.textContent('#loops-summary')) !== '2 个循环正在运行') return fail(`the summary reads ${await page.textContent('#loops-summary')}`)
+    const first = page.locator('#loops-list .loops-row', { hasText: '发布检查' })
+    const firstText = await first.innerText()
+    const nextOne = await page.evaluate(() => new Date(1700003600000).toLocaleString())
+    if (!firstText.includes('每 30m') || !firstText.includes('已运行 3 次') || !firstText.includes(`下次 ${nextOne}`)) return fail(`the first row reads ${JSON.stringify(firstText)}`)
+    if (!firstText.includes('检查构建并汇报')) return fail('the first row does not show its prompt')
+    const second = page.locator('#loops-list .loops-row', { hasText: '每日总结' })
+    const secondText = await second.innerText()
+    if (!secondText.includes('每 1d') || !secondText.includes('已运行 1 次')) return fail(`the second row reads ${JSON.stringify(secondText)}`)
+    // The first click only arms the stop; nothing is sent.
+    await first.locator('.loops-stop').click()
+    if ((await first.locator('.loops-stop').textContent()) !== '确认停止') return fail('the first stop click did not arm the button')
+    if ((await page.evaluate(() => window.__smoke.loops.stops.length)) !== 0) return fail('one click already stopped the loop')
+    // The second click sends exactly one stop for that thread, and the list re-reads.
+    await first.locator('.loops-stop').click()
+    const stopped = await page.waitForFunction(() => (window.__smoke.loops?.stops || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!stopped) return fail('the second click did not stop the loop')
+    const stopCall = await page.evaluate(() => window.__smoke.loops.stops[0])
+    if (stopCall?.threadId !== 't-loop-1') return fail(`stop sent ${JSON.stringify(stopCall)}`)
+    await page.waitForFunction(() => document.querySelectorAll('#loops-list .loops-row').length === 1, null, { timeout: 5000 })
+    if (!((await page.textContent('#loops-notice')) || '').includes('已停止「发布检查」的循环')) return fail('the stop receipt is missing')
+    if ((await page.evaluate(() => window.__smoke.loops.listReads)) !== 2) return fail('the list was not re-read after the stop')
+    // An empty read explains itself in the list and the summary.
+    await page.evaluate(() => { window.__smoke.loops.empty = true })
+    await page.click('#loops-refresh')
+    const emptied = await page.waitForFunction(() => (document.querySelector('#loops-list')?.textContent || '').includes('没有正在运行的循环'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptied) return fail('the empty state did not draw')
+    if ((await page.textContent('#loops-summary')) !== '没有正在运行的循环') return fail(`the empty summary reads ${await page.textContent('#loops-summary')}`)
+    // A failed read explains itself and offers 重试; the retry loads the rows again.
+    await page.evaluate(() => { window.__smoke.loops.empty = false; window.__smoke.loops.listFails = true })
+    await page.click('#loops-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#loops-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取循环失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed loop read was not explained')
+    if (!(await page.locator('.loops-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.loops.listFails = false })
+    await page.click('.loops-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#loops-list .loops-row').length === 1 && document.querySelector('#loops-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the rows')
+    // Closing returns focus to the footer button.
+    await page.click('#close-loops')
+    await page.waitForFunction(() => !document.querySelector('#loops-dialog')?.open, null, { timeout: 5000 })
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.thread.loop.stop').length !== 1) return fail('the stop was not sent exactly once')
+    const reads = requests.filter(name => name === 'alma.loops').length
+    if (reads !== 5) return fail(`the list was read ${reads} times, not on open, stop, refresh, a failed refresh and retry`)
+    console.log(`ok    ${label}: the footer opens the dialog, both rows map, the two-click stop sends once and re-reads, the empty state draws and a failed read retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 try {
   await check('panel')
   await check('editor')
@@ -4519,6 +4618,7 @@ try {
   await checkMemories()
   await checkHerdr()
   await checkTrash()
+  await checkLoops()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))

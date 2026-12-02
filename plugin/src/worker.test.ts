@@ -5041,6 +5041,71 @@ test('alma.thread.loop.start clamps to whole minutes; todos are bounded and coun
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.loops maps Alma\'s running loops, drops unusable rows, caps at 50 and lets a 500 through', async () => {
+  const rows = [
+    {
+      threadId: '  t-loop-1  ', title: '  发布检查  ', prompt: '  检查构建\n并汇报  ',
+      intervalMs: 1_800_000, startedAt: 1_700_000_000_000, iterations: 3,
+      lastFiredAt: 1_700_001_800_000, nextAt: 1_700_003_600_000,
+      stoppedAt: null, stoppedReason: null, internal: 'SECRET-LOOP'
+    },
+    // No thread id and no prompt: both rows are unusable and dropped before the cap counts them.
+    { threadId: '   ', title: 'no id', prompt: 'still here', intervalMs: 60_000, iterations: 1 },
+    { threadId: 't-empty', title: 'empty prompt', prompt: ' \n\t ', intervalMs: 60_000, iterations: 1 },
+    // Negative counters clamp to zero, a numeric title is flattened, and absent stamps stay null.
+    {
+      threadId: 't-loop-2', title: `  ${'x'.repeat(300)}\tsecond  `, prompt: 'second prompt',
+      intervalMs: -60_000, iterations: -4, startedAt: null, lastFiredAt: null, nextAt: null
+    },
+    ...Array.from({ length: 60 }, (_, index) => ({
+      threadId: `t-${index}`, title: `Loop ${index}`, prompt: `prompt ${index}`,
+      intervalMs: 3_600_000, iterations: index
+    }))
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/loops$/, () => ok({ loops: rows })]
+  ])
+  const { loops } = await entry.worker.request('alma.loops', {}) as { loops: any[] }
+  // Exactly one GET on Alma's own route, with no query string.
+  assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/loops')).map(call => `${call.method} ${call.path}`), ['GET /api/loops'])
+  // The two unusable rows are gone, and the 62 usable rows are capped at 50 in Alma's order.
+  assert.equal(loops.length, 50)
+  assert.equal(loops[0].threadId, 't-loop-1')
+  assert.equal(loops[1].threadId, 't-loop-2')
+  assert.equal(loops.at(-1).threadId, 't-47')
+  // The full row: trimmed title and prompt with its newline kept, interval label, counters and stamps.
+  assert.deepEqual(loops[0], {
+    threadId: 't-loop-1',
+    title: '发布检查',
+    prompt: '检查构建\n并汇报',
+    intervalMs: 1_800_000,
+    interval: '30m',
+    iterations: 3,
+    startedAt: 1_700_000_000_000,
+    lastFiredAt: 1_700_001_800_000,
+    nextAt: 1_700_003_600_000
+  })
+  // A negative interval clamps to zero, a negative count to zero, a tab in the title flattens, and
+  // a 300-character title is capped at 200.
+  assert.equal(loops[1].intervalMs, 0)
+  assert.equal(loops[1].interval, '0m')
+  assert.equal(loops[1].iterations, 0)
+  assert.equal(loops[1].title.length, 200)
+  assert.ok(!loops[1].title.includes('\t'))
+  assert.deepEqual([loops[1].startedAt, loops[1].lastFiredAt, loops[1].nextAt], [null, null, null])
+  // No field Alma sent beyond the mapped ones reaches the panel.
+  assert.ok(!JSON.stringify(loops).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/loops$/, () => ok({ loops: [] })]])
+  assert.deepEqual(await empty.worker.request('alma.loops', {}), { loops: [] })
+
+  // A 500 keeps Alma's own message: the route is not rewritten into Chinese.
+  const down = await mount([...catalogRoutes(), [/^GET \/api\/loops$/, () => ({ status: 500, body: { error: 'loop store is unavailable' } })]])
+  assert.equal(await down.worker.request('alma.loops', {}).catch((error: Error) => error.message), 'loop store is unavailable')
+})
+
 test('alma.thread.compact posts once and maps both a compaction and nothing to compact', async () => {
   const entry = await mount([
     ...catalogRoutes(),

@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.47.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.48.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -647,6 +647,19 @@ is `alma.thread.loop.stop` (`DELETE …/loop`), **设定目标**/**修改条件*
 (`PUT …/goal`, with `edit: true` for an edit), and **启动循环** is `alma.thread.loop.start`
 (`PUT …/loop`). A successful write shows a short confirmation; a failed one shows Alma's error and
 leaves the panel as it was.
+
+### 循环总览
+
+**循环** in the rail's footer opens a small dialog listing every loop Alma's timer is running,
+across all threads. It is one read-only request per open (`alma.loops`, `GET /api/loops`), plus one
+more after each stop; nothing is cached between opens. Each row shows the thread's title, the loop's
+prompt, and `每 <interval> · 已运行 N 次 · 下次 <time>`, where the interval is Alma's milliseconds
+as whole days, whole hours, else minutes (`1d`, `2h`, `30m`) and the next run is the local time
+Alma reports (or `—` when it reports none). **停止循环** needs two clicks: the first arms it and
+relabels it 确认停止, the second sends `alma.thread.loop.stop` for that thread, shows
+`已停止「…」的循环` and re-reads the list. While a stop is in flight every stop button is disabled.
+The summary reads `N 个循环正在运行`, or `没有正在运行的循环` when none run; a failed read shows
+Alma's error with a **重试** button. Alma stops a loop by itself after seven days or 200 iterations.
 
 ### Usage statistics
 
@@ -1402,6 +1415,22 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.48.0 — every running loop in one place
+
+- **循环** in the rail footer opens a dialog listing every loop timer Alma is running, across all
+  threads (see [循环总览](#循环总览)). Each row shows the thread title, the prompt, `每 <interval> ·
+  已运行 N 次 · 下次 <time>` and a two-click **停止循环** that calls `alma.thread.loop.stop` and
+  re-reads the list; a stop in flight disables every stop button. The summary reads
+  `N 个循环正在运行`, an empty list says so, and a failed read shows Alma's error with 重试.
+- One new read-only request, `alma.loops` (`GET /api/loops`). The worker keeps at most 50 rows,
+  drops any row without a thread id or a prompt, and maps through the same bounded helpers as the
+  activity read; Alma's own epoch-millisecond stamps are accepted alongside ISO strings. An empty
+  list is not an error, and a 500 is passed through with Alma's own message rather than rewritten.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **178 tests**, `orca plugin
+  check plugin` valid for 0.48.0, `tsc` clean, the startup harness **35 checks** (the new `loops`
+  mode covers both rows, the two-click stop, the empty state and the retry) and the live browser
+  harness **30 checks**.
 
 ### 0.47.0 — set goals, start loops, read the todo list
 
@@ -3031,7 +3060,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0` and `v0.46.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0` and `v0.47.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

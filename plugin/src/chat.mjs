@@ -14,6 +14,7 @@ const usageDialog = $('usage-dialog')
 const promptsDialog = $('prompts-dialog')
 const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
+const loopsDialog = $('loops-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const orchestrationDialog = $('orchestration-dialog')
 const compact = matchMedia('(max-width: 630px)')
@@ -66,6 +67,10 @@ const state = {
   // cached. `purgeId` is the row whose permanent delete is armed by a first click, and `busyId` the
   // row a restore or purge is writing, so a second click cannot send a duplicate request.
   trashDialog: { items: [], loading: false, error: '', notice: '', purgeId: '', busyId: '' },
+  // Alma's running loop timers, across every thread. Read on every open and after a stop, never
+  // cached. `stopId` is the row whose stop is armed by a first click, and `busyId` the row a stop is
+  // writing, so a second click cannot send a duplicate request.
+  loopsDialog: { loops: [], loading: false, error: '', notice: '', busyId: '', stopId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
   herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '', keyConfirm: '', keyBusy: false, keyError: '', runConfirm: false, running: false, runError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
@@ -2104,6 +2109,135 @@ async function purgeTrashThread(item) {
   }
   dialogState.busyId = ''
   renderTrash()
+}
+
+// Alma's running loop timers, listed across every thread. Each row can be stopped with the same
+// two-click arming the recycle bin uses; stopping re-reads the list so the row leaves it for real.
+const loopsTime = time => typeof time === 'number' && Number.isFinite(time) ? new Date(time).toLocaleString() : '—'
+let loopsStopTimer
+
+function loopRow(loop) {
+  const dialogState = state.loopsDialog
+  const title = loop.title || '未命名会话'
+  const row = make('article', '', 'loops-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.threadId = loop.threadId
+  const heading = make('b', title, 'loops-title')
+  heading.title = title
+  const prompt = make('p', loop.prompt, 'loops-prompt')
+  const meta = make('div', `每 ${loop.interval} · 已运行 ${loop.iterations} 次 · 下次 ${loopsTime(loop.nextAt)}`, 'loops-meta')
+  const armed = dialogState.stopId === loop.threadId
+  const stopping = dialogState.busyId === loop.threadId
+  const stop = button(stopping ? '停止中…' : armed ? '确认停止' : '停止循环', armed ? 'loops-stop danger' : 'loops-stop', () => void stopLoop(loop))
+  stop.disabled = !!dialogState.busyId
+  stop.setAttribute('aria-label', armed ? `再点一次停止 ${title} 的循环` : `停止 ${title} 的循环`)
+  const actions = make('div', '', 'loops-actions')
+  actions.append(stop)
+  row.append(heading, prompt, meta, actions)
+  return row
+}
+
+function renderLoops() {
+  const dialogState = state.loopsDialog
+  const count = dialogState.loops.length
+  $('loops-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !count ? '读取失败' : count ? `${count} 个循环正在运行` : '没有正在运行的循环'
+  const error = $('loops-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'loops-retry', () => void refreshLoops()))
+  }
+  const notice = $('loops-notice')
+  notice.hidden = !dialogState.notice
+  notice.textContent = dialogState.notice
+  const list = $('loops-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取循环…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    list.replaceChildren(make('div', '没有正在运行的循环', 'nav-empty'))
+    return
+  }
+  list.replaceChildren(...dialogState.loops.map(loopRow))
+}
+
+async function refreshLoops() {
+  const dialogState = state.loopsDialog
+  dialogState.loading = true
+  dialogState.error = ''
+  dialogState.stopId = ''
+  clearTimeout(loopsStopTimer)
+  renderLoops()
+  try {
+    const result = await call('alma.loops')
+    if (!Array.isArray(result?.loops)) throw new Error('Alma 返回的循环列表无法读取')
+    dialogState.loops = result.loops
+  } catch (error) {
+    dialogState.loops = []
+    dialogState.error = `读取循环失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  renderLoops()
+}
+
+async function stopLoop(loop) {
+  const dialogState = state.loopsDialog
+  if (dialogState.busyId) return
+  if (dialogState.stopId !== loop.threadId) {
+    dialogState.stopId = loop.threadId
+    dialogState.error = ''
+    dialogState.notice = ''
+    clearTimeout(loopsStopTimer)
+    loopsStopTimer = setTimeout(() => {
+      if (dialogState.stopId === loop.threadId) {
+        dialogState.stopId = ''
+        renderLoops()
+      }
+    }, 4000)
+    renderLoops()
+    return
+  }
+  clearTimeout(loopsStopTimer)
+  dialogState.stopId = ''
+  dialogState.busyId = loop.threadId
+  dialogState.error = ''
+  dialogState.notice = ''
+  renderLoops()
+  try {
+    await call('alma.thread.loop.stop', { threadId: loop.threadId })
+    dialogState.notice = `已停止「${loop.title || '未命名会话'}」的循环`
+    await refreshLoops()
+  } catch (error) {
+    dialogState.error = errorText(error)
+  }
+  dialogState.busyId = ''
+  renderLoops()
+}
+
+function openLoopsDialog() {
+  toggleThreadMenu(false)
+  const dialogState = state.loopsDialog
+  dialogState.loops = []
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.notice = ''
+  dialogState.busyId = ''
+  dialogState.stopId = ''
+  clearTimeout(loopsStopTimer)
+  renderLoops()
+  if (!loopsDialog.open) loopsDialog.showModal()
+  $('close-loops').focus()
+  void refreshLoops()
+}
+
+function closeLoopsDialog() {
+  clearTimeout(loopsStopTimer)
+  state.loopsDialog.stopId = ''
+  loopsDialog.close()
+  $('open-loops').focus()
 }
 
 // The usage dialog: Alma's own totals, as its usage screen shows them. The panel only reads, so every
@@ -7349,6 +7483,14 @@ trashDialog.addEventListener('cancel', () => {
   state.trashDialog.purgeId = ''
 })
 trashDialog.addEventListener('close', () => $('open-trash').focus())
+$('open-loops').onclick = openLoopsDialog
+$('close-loops').onclick = closeLoopsDialog
+$('loops-refresh').onclick = () => void refreshLoops()
+loopsDialog.addEventListener('cancel', () => {
+  clearTimeout(loopsStopTimer)
+  state.loopsDialog.stopId = ''
+})
+loopsDialog.addEventListener('close', () => $('open-loops').focus())
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -7641,7 +7783,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

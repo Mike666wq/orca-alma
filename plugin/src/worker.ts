@@ -16,6 +16,7 @@ import type {
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
+  AlmaLoop,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -714,6 +715,39 @@ async function stopThreadLoop(base: string, id: string): Promise<{ stopped: stri
   return { stopped: stopped || null }
 }
 
+const loopListLimit = 50
+const loopTitleMax = 200
+
+// Alma's own list of running loop timers, across every thread. It answers 200 with an empty list
+// when none run, so an empty answer is not an error; a down Alma or a 500 is passed through raw,
+// with no Chinese rewrite invented for it.
+async function getLoops(base: string): Promise<{ loops: AlmaLoop[] }> {
+  const reply = await api<any>(base, '/api/loops')
+  const rows: any[] = Array.isArray(reply?.loops) ? reply.loops : []
+  const loops: AlmaLoop[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const threadId = text(row.threadId).trim()
+    if (!threadId) continue
+    const prompt = activityBody(row.prompt, activityBodyMax)
+    if (!prompt) continue
+    const intervalMs = activityCount(row.intervalMs)
+    loops.push({
+      threadId,
+      title: activityText(row.title, loopTitleMax),
+      prompt,
+      intervalMs,
+      interval: activityInterval(intervalMs),
+      iterations: activityCount(row.iterations),
+      startedAt: stamp(row.startedAt),
+      lastFiredAt: stamp(row.lastFiredAt),
+      nextAt: stamp(row.nextAt)
+    })
+    if (loops.length === loopListLimit) break
+  }
+  return { loops }
+}
+
 // The creation routes answer with the same English errors as the other goal and loop writes. Only
 // the lead-in differs: setting a goal, then starting a loop.
 function goalSetError(error: unknown): Error {
@@ -807,7 +841,11 @@ async function getThreadTodos(base: string, id: string): Promise<{ todos: AlmaTh
 const resumeUri = /^alma:\/\/[a-z]+[/][A-Za-z0-9._-]{1,160}$/
 const stringList = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && !!item.trim()).map(item => item.trim()) : []
-const stamp = (value: unknown): number | null => Date.parse(text(value)) || null
+// Most Alma stamps are ISO strings; its loops list reports epoch milliseconds instead.
+const stamp = (value: unknown): number | null =>
+  typeof value === 'number'
+    ? (Number.isFinite(value) && value > 0 ? Math.trunc(value) : null)
+    : Date.parse(text(value)) || null
 
 function mapProjectCard(card: any): AlmaProjectCard | null {
   if (!card || typeof card !== 'object' || Array.isArray(card)) return null
@@ -4435,6 +4473,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const id = required(threadId, '会话 ID ')
     return stopThreadLoop(base, id)
   })
+  // Every loop Alma's timer is running, across threads. One read; nothing is written here.
+  orca.panels.handle('alma.loops', async () => getLoops(await baseUrl(orca)))
   // Creating a goal and starting a loop. Both refuse empty text before any request; the loop's
   // interval is clamped the way Alma clamps it. Todos stay read-only.
   orca.panels.handle('alma.thread.goal.set', async ({ threadId, condition, edit }) => {

@@ -29,6 +29,7 @@
         <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排</button>
         <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
         <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
+        <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -343,6 +344,20 @@
     <div id="trash-notice" class="trash-notice" role="status" hidden></div>
     <div id="trash-list" class="trash-list" role="list" aria-live="polite"></div>
     <p class="project-hint">删除的会话在 Alma 的回收站保留 30 天。恢复后回到原来的项目；永久删除后无法恢复。</p>
+  </dialog>
+  <dialog id="loops-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>循环</h2>
+        <span id="loops-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="loops-refresh" class="icon" aria-label="刷新循环" title="刷新循环">↻</button>
+      <button type="button" id="close-loops" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="loops-error" class="dialog-error" role="alert" hidden></div>
+    <div id="loops-notice" class="loops-notice" role="status" hidden></div>
+    <div id="loops-list" class="loops-list" role="list" aria-live="polite"></div>
+    <p class="project-hint">循环在 Alma 后台按间隔运行；Alma 在 7 天或 200 次后自动停止。</p>
   </dialog>
   <dialog id="usage-dialog">
     <header class="project-dialog-head">
