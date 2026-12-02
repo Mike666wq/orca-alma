@@ -5219,6 +5219,132 @@ test('alma.loops maps Alma\'s running loops, drops unusable rows, caps at 50 and
   assert.equal(await down.worker.request('alma.loops', {}).catch((error: Error) => error.message), 'loop store is unavailable')
 })
 
+test('alma.mcp.servers reads three paths, maps stdio and http servers, joins status and never carries config', async () => {
+  const servers = [
+    {
+      id: 'computer-use', name: 'computer-use', description: 'screen tools',
+      config: { command: 'SECRET-COMMAND', args: ['SECRET-ARG'], env: { TOKEN: 'SECRET-ENV' } },
+      enabled: true, status: 'connected', lastError: null, updatedAt: '2026-01-02T00:00:00.000Z', internal: 'SECRET-ROW'
+    },
+    {
+      id: 'remote', name: 'remote', description: 'remote tools',
+      config: { url: 'https://SECRET-HOST.example/mcp?token=SECRET-URL-TOKEN', headers: { Authorization: 'SECRET-HEADER' } },
+      enabled: true, status: 'disconnected', lastError: null, updatedAt: 1_700_000_000_000
+    },
+    // Neither id nor name: unusable and dropped.
+    { config: { command: 'whatever' }, status: 'connected' },
+    // Only a name: it becomes the id, and the row keeps its name.
+    { name: 'by-name', config: {}, status: 'connecting', lastError: '  row\nboom  ', updatedAt: 'not a date' },
+    // Only an id: it becomes the name.
+    { id: 'by-id', config: { url: 'https://SECRET-HOST-2.example' }, status: '' }
+  ]
+  const tools = [
+    { id: 'SECRET-TOOL-ID', serverName: 'computer-use', name: 'screenshot', description: '  Capture\nthe screen  ', inputSchema: { secret: 'SECRET-SCHEMA' } },
+    { serverName: 'computer-use', name: '', description: 'no name' },
+    { serverName: '   ', name: 'orphan', description: 'no server' },
+    { serverName: 'remote', name: 'search', description: 'search things' }
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/mcp-servers$/, () => ok(servers)],
+    [/^GET \/api\/mcp-client\/status$/, () => ok({
+      servers: [
+        { name: 'computer-use', initialized: true, toolCount: 23, resourceCount: 3, lastError: '' },
+        { name: 'remote', initialized: 'true', toolCount: -5, resourceCount: '7', lastError: 'runtime boom' },
+        { name: 'by-name', initialized: true, toolCount: '4', resourceCount: null }
+      ]
+    })],
+    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })]
+  ])
+  const result = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[] }
+  // Exactly three reads, in the order the worker makes them.
+  assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/mcp')).map(call => `${call.method} ${call.path}`), [
+    'GET /api/mcp-servers', 'GET /api/mcp-client/status', 'GET /api/mcp-client/tools'
+  ])
+  // Alma's order, the transport word only, the status row joined by name, and the counters mapped:
+  // a negative count clamps to zero and a numeric string counts.
+  assert.deepEqual(result.servers, [
+    { id: 'computer-use', name: 'computer-use', transport: 'stdio', connected: true, status: 'connected', tools: 23, resources: 3, error: '', updatedAt: Date.parse('2026-01-02T00:00:00.000Z') },
+    { id: 'remote', name: 'remote', transport: 'http', connected: false, status: 'disconnected', tools: 0, resources: 7, error: 'runtime boom', updatedAt: 1_700_000_000_000 },
+    { id: 'by-name', name: 'by-name', transport: '', connected: true, status: 'connecting', tools: 4, resources: 0, error: 'row boom', updatedAt: null },
+    { id: 'by-id', name: 'by-id', transport: 'http', connected: false, status: '', tools: 0, resources: 0, error: '', updatedAt: null }
+  ])
+  // The two named tools, flattened; the orphan and unnamed rows are dropped.
+  assert.deepEqual(result.tools, [
+    { server: 'computer-use', name: 'screenshot', description: 'Capture the screen' },
+    { server: 'remote', name: 'search', description: 'search things' }
+  ])
+  // Nothing from command, args, env, url, headers, inputSchema or an unknown row field reaches the panel.
+  const serialized = JSON.stringify(result)
+  assert.ok(!serialized.includes('SECRET'), `a config field reached the panel: ${serialized}`)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.mcp.servers bounds every field and keeps at most 50 servers and 300 tools', async () => {
+  const servers = [
+    {
+      id: `  ${'i'.repeat(120)}\t`, name: `  ${'n'.repeat(300)}\n`, config: { command: 'cmd' },
+      status: ` ${'s'.repeat(60)}\t`, lastError: ` ${'e'.repeat(500)}\n`, updatedAt: null
+    },
+    ...Array.from({ length: 60 }, (_, index) => ({ id: `s-${index}`, name: `S ${index}`, config: {}, status: 'connected' }))
+  ]
+  const tools = [
+    { serverName: ` ${'n'.repeat(120)}\t`, name: ` ${'t'.repeat(120)}\n`, description: ` ${'d'.repeat(300)}\t` },
+    ...Array.from({ length: 320 }, (_, index) => ({ serverName: 's', name: `tool-${index}`, description: 'd' }))
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/mcp-servers$/, () => ok(servers)],
+    [/^GET \/api\/mcp-client\/status$/, () => ok({ servers: [] })],
+    [/^GET \/api\/mcp-client\/tools$/, () => ok({ tools })]
+  ])
+  const { servers: mapped, tools: mappedTools } = await entry.worker.request('alma.mcp.servers', {}) as { servers: any[]; tools: any[] }
+  // 61 usable rows cap at 50; the first keeps its id and name caps, status cap and error cap.
+  assert.equal(mapped.length, 50)
+  assert.equal(mapped[0].id.length, 80)
+  assert.equal(mapped[0].name.length, 120)
+  assert.equal(mapped[0].status.length, 40)
+  assert.equal(mapped[0].error.length, 400)
+  assert.equal(mapped[0].transport, 'stdio')
+  assert.equal(mapped[0].connected, false)
+  assert.equal(mapped[0].tools, 0)
+  assert.equal(mapped.at(-1).id, 's-48')
+  // 321 usable tools cap at 300, with 80/80/160 bounds.
+  assert.equal(mappedTools.length, 300)
+  assert.equal(mappedTools[0].server.length, 80)
+  assert.equal(mappedTools[0].name.length, 80)
+  assert.equal(mappedTools[0].description.length, 160)
+  assert.equal(mappedTools.at(-1).name, 'tool-298')
+})
+
+test('alma.mcp.servers degrades a failed status or tools read and keeps Alma\'s message for the server list', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/mcp-servers$/, () => ok([
+      { id: 'one', name: 'one', config: { command: 'SECRET-COMMAND' }, status: 'connected', lastError: 'row boom' }
+    ])],
+    [/^GET \/api\/mcp-client\/status$/, () => ({ status: 500, body: { error: 'status store is down' } })],
+    [/^GET \/api\/mcp-client\/tools$/, () => ({ status: 500, body: { error: 'tool store is down' } })]
+  ])
+  // Neither extra read fails the request: the server draws disconnected with zero counters and no tools.
+  assert.deepEqual(await entry.worker.request('alma.mcp.servers', {}), {
+    servers: [{ id: 'one', name: 'one', transport: 'stdio', connected: false, status: 'connected', tools: 0, resources: 0, error: 'row boom', updatedAt: null }],
+    tools: []
+  })
+
+  // The configured list is required: a 500 keeps Alma's own message and a non-array 200 is an error.
+  const down = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/mcp-servers$/, () => ({ status: 500, body: { error: 'mcp store is unavailable' } })]
+  ])
+  assert.equal(await down.worker.request('alma.mcp.servers', {}).catch((error: Error) => error.message), 'mcp store is unavailable')
+  const malformed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/mcp-servers$/, () => ok({ servers: [] })]
+  ])
+  assert.equal(await malformed.worker.request('alma.mcp.servers', {}).catch((error: Error) => error.message), 'Alma 返回的 MCP 服务器列表无法读取')
+})
+
 test('alma.thread.traces reads Alma\'s own turns newest first, bounds every field and keeps the newest 50', async () => {
   const rows = [
     {

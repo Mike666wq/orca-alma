@@ -1040,6 +1040,31 @@ const shim = (mode, config = {}) => `(() => {
           return { stopped: '检查构建并汇报' }
         }
         ` : ''}
+        ${mode === 'mcp' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: only names, the transport word and live counters.
+        window.__smoke.mcp ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          servers: [
+            { id: 'computer-use', name: 'computer-use', transport: 'stdio', connected: true, status: 'connected', tools: 2, resources: 3, error: '', updatedAt: 1700000000000 },
+            { id: 'remote-search', name: 'remote-search', transport: 'http', connected: false, status: 'disconnected', tools: 0, resources: 0, error: '连接被拒绝', updatedAt: null }
+          ],
+          tools: [
+            { server: 'computer-use', name: 'screenshot', description: '截取当前屏幕' },
+            { server: 'computer-use', name: 'click', description: '' }
+          ],
+          reads: 0, fails: false
+        }
+        const mcp = window.__smoke.mcp
+        if (name === 'alma.catalog') return { threads: mcp.catalogThreads, workspaces: mcp.catalogWorkspaces }
+        if (name === 'alma.mcp.servers') {
+          mcp.reads += 1
+          if (mcp.fails) throw new Error('烟雾测试：MCP 读取失败')
+          return { servers: mcp.servers.map(item => ({ ...item })), tools: mcp.tools.map(item => ({ ...item })) }
+        }
+        ` : ''}
         ${mode === 'traces' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1185,7 +1210,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1241,6 +1266,7 @@ const labels = {
   boards: 'boards, per-column cards, a card screen, move, two-click run, 加卡片, 发送 and a two-click delete with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim',
+  mcp: 'MCP servers: two rows with badges, transport and counters, a cached 工具 expansion, and a failed read with retry',
   traces: 'per-turn traces: both turns, step expansion, a failed read with retry and a failed step read with retry'
 }
 async function check(mode) {
@@ -4764,6 +4790,69 @@ async function checkLoops() {
   }
 }
 
+async function checkMcp() {
+  const label = 'mcp'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=mcp`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    await page.click('#open-mcp')
+    const opened = await page.waitForFunction(() => document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-row').length === 2, null, { timeout: 5000 })
+    if ((await page.textContent('#mcp-summary')) !== '2 个服务器 · 2 个工具') return fail(`the summary reads ${await page.textContent('#mcp-summary')}`)
+    // The first row carries its badge, transport and counters; the second is disconnected with an error.
+    const first = page.locator('#mcp-list .mcp-row', { hasText: 'computer-use' })
+    const firstText = await first.innerText()
+    if (!firstText.includes('已连接') || !firstText.includes('stdio · 2 个工具 · 3 个资源')) return fail(`the first row reads ${JSON.stringify(firstText)}`)
+    const second = page.locator('#mcp-list .mcp-row', { hasText: 'remote-search' })
+    const secondText = await second.innerText()
+    if (!secondText.includes('未连接') || !secondText.includes('http · 0 个工具 · 0 个资源')) return fail(`the second row reads ${JSON.stringify(secondText)}`)
+    if (!secondText.includes('连接被拒绝')) return fail('the second row does not show Alma\'s error')
+    // 工具 expands the first row's cached tools; a second click collapses it without another read.
+    await first.locator('.mcp-toggle').click()
+    const expanded = await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-row:nth-child(1) .mcp-tool').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!expanded) return fail('工具 did not expand the row\'s tools')
+    const toolsText = await first.locator('.mcp-tools').innerText()
+    if (!toolsText.includes('screenshot') || !toolsText.includes('截取当前屏幕') || !toolsText.includes('click')) return fail(`the tools read ${JSON.stringify(toolsText)}`)
+    // The empty description stays empty: only the one tool with a description draws that line.
+    if ((await first.locator('.mcp-tool').count()) !== 2 || (await first.locator('.mcp-tool-description').count()) !== 1) return fail('the tool rows or their descriptions are wrong')
+    if ((await page.evaluate(() => window.__smoke.mcp.reads)) !== 1) return fail('expanding sent another read')
+    await first.locator('.mcp-toggle').click()
+    const collapsed = await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-tools').length === 0, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!collapsed) return fail('a second click did not collapse the tools')
+    // A failed read explains itself and offers 重试; the retry reads both lists again.
+    await page.evaluate(() => { window.__smoke.mcp.fails = true })
+    await page.click('#mcp-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#mcp-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取 MCP 服务器失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed MCP read was not explained')
+    if (!(await page.locator('.mcp-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.mcp.fails = false })
+    await page.click('.mcp-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#mcp-list .mcp-row').length === 2 && document.querySelector('#mcp-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the rows')
+    await page.click('#close-mcp')
+    await page.waitForFunction(() => !document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 })
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.mcp.servers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
+    const writes = requests.filter(name => !/^alma\.(mcp\.servers|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the footer opens the dialog, both rows carry badges, transport and counters, 工具 expands and collapses with no second read, and a failed read retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkTraces() {
   const label = 'traces'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -4888,6 +4977,7 @@ try {
   await checkHerdr()
   await checkTrash()
   await checkLoops()
+  await checkMcp()
   await checkTraces()
 } finally {
   await browser.close()

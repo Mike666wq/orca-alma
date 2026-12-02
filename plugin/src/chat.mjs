@@ -15,6 +15,7 @@ const promptsDialog = $('prompts-dialog')
 const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
+const mcpDialog = $('mcp-dialog')
 const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const agentTaskDialog = $('agent-task-dialog')
@@ -73,6 +74,10 @@ const state = {
   // cached. `stopId` is the row whose stop is armed by a first click, and `busyId` the row a stop is
   // writing, so a second click cannot send a duplicate request.
   loopsDialog: { loops: [], loading: false, error: '', notice: '', busyId: '', stopId: '' },
+  // Alma's configured MCP servers and the tools they expose, read on every open and on every
+  // refresh, never cached between opens. `open` maps a server id to whether its cached tools are
+  // expanded; the tools arrived with the same read, so expanding never asks Alma again.
+  mcp: { servers: [], tools: [], loading: false, error: '', open: {} },
   // Alma's own per-turn traces for the selected chat, newest first. Read on every open and on every
   // refresh, never cached across threads. `steps` keeps the fetched steps of one turn by trace id so a
   // second 步骤 click only toggles what is already there; `open` says whether they are drawn.
@@ -2279,6 +2284,116 @@ function closeLoopsDialog() {
   state.loopsDialog.stopId = ''
   loopsDialog.close()
   $('open-loops').focus()
+}
+
+// Alma's configured MCP servers, read-only. The worker drops each server's command, args, url,
+// headers and env, so a row can only show its name, transport word, live counters and error. The
+// tools came with the same read and stay cached: expanding a row never asks Alma again.
+const mcpBadge = server => server.connected
+  ? '已连接'
+  : server.status === 'connecting' ? '连接中' : server.status && server.status !== 'disconnected' ? server.status : '未连接'
+
+const mcpToolsFor = server => state.mcp.tools.filter(tool => tool.server === server.id || tool.server === server.name)
+
+function mcpRow(server) {
+  const row = make('article', '', 'mcp-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.serverId = server.id
+  const head = make('div', '', 'mcp-head')
+  head.append(make('b', server.name), make('span', mcpBadge(server), server.connected ? 'mcp-badge connected' : 'mcp-badge'))
+  const meta = [server.transport, `${server.tools} 个工具`, `${server.resources} 个资源`].filter(Boolean).join(' · ')
+  row.append(head, make('div', meta, 'mcp-meta'))
+  if (server.error) row.append(make('p', server.error, 'mcp-error'))
+  const tools = mcpToolsFor(server)
+  if (!tools.length) return row
+  const open = !!state.mcp.open[server.id]
+  const toggle = button('工具', 'mcp-toggle', () => {
+    state.mcp.open[server.id] = !state.mcp.open[server.id]
+    renderMcp()
+  })
+  toggle.setAttribute('aria-expanded', String(open))
+  toggle.setAttribute('aria-label', `${open ? '收起' : '查看'} ${server.name} 的工具`)
+  row.append(toggle)
+  if (!open) return row
+  const box = make('div', '', 'mcp-tools')
+  for (const tool of tools) {
+    const item = make('div', '', 'mcp-tool')
+    item.append(make('div', tool.name, 'mcp-tool-name'))
+    if (tool.description) item.append(make('p', tool.description, 'mcp-tool-description'))
+    box.append(item)
+  }
+  row.append(box)
+  return row
+}
+
+function renderMcp() {
+  const dialogState = state.mcp
+  const count = dialogState.servers.length
+  $('mcp-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !count ? '读取失败'
+    : count ? `${count} 个服务器 · ${dialogState.tools.length} 个工具` : 'Alma 还没有配置 MCP 服务器'
+  const error = $('mcp-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'mcp-retry', () => void refreshMcpDialog()))
+  }
+  const list = $('mcp-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取 MCP 服务器…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', 'Alma 还没有配置 MCP 服务器', 'nav-empty')]))
+    return
+  }
+  list.replaceChildren(...dialogState.servers.map(mcpRow))
+}
+
+async function refreshMcpDialog() {
+  const dialogState = state.mcp
+  dialogState.loading = true
+  dialogState.error = ''
+  // A refresh re-reads both lists, so every expansion collapses with the old tools.
+  dialogState.open = {}
+  renderMcp()
+  try {
+    const result = await call('alma.mcp.servers')
+    if (!Array.isArray(result?.servers) || !Array.isArray(result?.tools)) throw new Error('Alma 返回的 MCP 服务器列表无法读取')
+    dialogState.servers = result.servers
+    dialogState.tools = result.tools
+  } catch (error) {
+    dialogState.servers = []
+    dialogState.tools = []
+    dialogState.error = `读取 MCP 服务器失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  if (!mcpDialog.open) return
+  renderMcp()
+}
+
+function openMcpDialog() {
+  const dialogState = state.mcp
+  dialogState.servers = []
+  dialogState.tools = []
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.open = {}
+  renderMcp()
+  if (!mcpDialog.open) mcpDialog.showModal()
+  $('close-mcp').focus()
+  void refreshMcpDialog()
+}
+
+function closeMcpDialog() {
+  state.mcp.servers = []
+  state.mcp.tools = []
+  state.mcp.loading = false
+  state.mcp.error = ''
+  state.mcp.open = {}
+  mcpDialog.close()
+  $('open-mcp').focus()
 }
 
 // Alma's own per-turn traces of one chat: one row per turn of its model loop, newest first, with the
@@ -7872,6 +7987,11 @@ loopsDialog.addEventListener('cancel', () => {
   state.loopsDialog.stopId = ''
 })
 loopsDialog.addEventListener('close', () => $('open-loops').focus())
+$('open-mcp').onclick = openMcpDialog
+$('close-mcp').onclick = closeMcpDialog
+$('mcp-refresh').onclick = () => void refreshMcpDialog()
+mcpDialog.addEventListener('cancel', () => { state.mcp.open = {} })
+mcpDialog.addEventListener('close', () => $('open-mcp').focus())
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -8187,7 +8307,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

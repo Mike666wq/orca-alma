@@ -599,6 +599,13 @@ export type AlmaLoop = {
   lastFiredAt: number | null
   nextAt: number | null
 }
+// One MCP server Alma has configured: its transport word and live counters, never its config.
+export type AlmaMcpServer = {
+  id: string; name: string; transport: string; connected: boolean; status: string
+  tools: number; resources: number; error: string; updatedAt: number | null
+}
+// One tool an MCP server exposes: its name and one-line description only.
+export type AlmaMcpTool = { server: string; name: string; description: string }
 // One row of Alma's own TodoWrite list for a thread. The list belongs to the tool and is rewritten
 // during a turn; the panel only reads it. An unrecognised status is mapped to `other`.
 export type AlmaThreadTodo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'other' }
@@ -1043,6 +1050,10 @@ export type AlmaRequests = {
   // Read-only: every loop timer Alma is running, across all threads, newest state first as Alma
   // lists them. The worker bounds the list and maps each row; an empty list is not an error.
   'alma.loops': { input: Record<string, never>; output: { loops: AlmaLoop[] } }
+  // Read-only: Alma's configured MCP servers and the tools they expose, with their live runtime
+  // counters. The worker never carries a server's config (command, args, url, headers, env) or a
+  // tool's input schema: those can hold a token.
+  'alma.mcp.servers': { input: Record<string, never>; output: { servers: AlmaMcpServer[]; tools: AlmaMcpTool[] } }
   // Pause or resume the thread's existing goal. Alma requires the condition on every write, so the
   // worker re-reads the goal first; there is no creation here.
   'alma.thread.goal.paused': { input: { threadId: string; paused: boolean }; output: { goal: AlmaThreadGoal | null } }

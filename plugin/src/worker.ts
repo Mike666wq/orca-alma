@@ -18,6 +18,7 @@ import type {
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
   AlmaThreadTrace, AlmaTraceStep,
   AlmaLoop,
+  AlmaMcpServer, AlmaMcpTool,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -849,6 +850,69 @@ async function getLoops(base: string): Promise<{ loops: AlmaLoop[] }> {
     if (loops.length === loopListLimit) break
   }
   return { loops }
+}
+
+// Alma's configured MCP servers, read with their runtime status and tools. The configured list is
+// the spine: without it there is nothing to draw, so its failure and a non-array reply both fail the
+// request with Alma's own message. Status and tools are extras an older Alma may not have, so each
+// degrades to nothing rather than failing the read. The config never crosses: command, args, url,
+// headers and env can carry a token, and a tool's input schema is never needed.
+const mcpLimits = { servers: 50, tools: 300 }
+const mcpIdMax = 80
+const mcpNameMax = 120
+const mcpStatusMax = 40
+const mcpErrorMax = 400
+const mcpToolServerMax = 80
+const mcpToolNameMax = 80
+const mcpToolDescriptionMax = 160
+
+async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; tools: AlmaMcpTool[] }> {
+  const rows = await api<any>(base, '/api/mcp-servers')
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的 MCP 服务器列表无法读取')
+  const [statusReply, toolsReply] = await Promise.all([
+    api<any>(base, '/api/mcp-client/status').catch(() => null),
+    api<any>(base, '/api/mcp-client/tools').catch(() => null)
+  ])
+  const statusRows: any[] = Array.isArray(statusReply?.servers) ? statusReply.servers : []
+  const servers: AlmaMcpServer[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const rawId = activityText(row.id, mcpIdMax)
+    const rawName = activityText(row.name, mcpNameMax)
+    if (!rawId && !rawName) continue
+    // Either half may be missing; the other names the server, with that field's own bound.
+    const id = rawId || rawName.slice(0, mcpIdMax)
+    const name = rawName || rawId
+    const status = statusRows.find((entry: any) => entry && typeof entry === 'object' && !Array.isArray(entry) && activityText(entry.name, mcpNameMax) === id)
+    const config = row.config && typeof row.config === 'object' && !Array.isArray(row.config) ? row.config : {}
+    // The transport word only: the command, args, url and headers stay in the worker.
+    const transport = activityText(config.command, mcpNameMax) ? 'stdio' : activityText(config.url, mcpErrorMax) ? 'http' : ''
+    const error = activityText(row.lastError, mcpErrorMax) || activityText(status?.lastError, mcpErrorMax)
+    servers.push({
+      id,
+      name,
+      transport,
+      connected: status?.initialized === true,
+      status: activityText(row.status, mcpStatusMax),
+      tools: activityCount(status?.toolCount),
+      resources: activityCount(status?.resourceCount),
+      error,
+      updatedAt: stamp(row.updatedAt)
+    })
+    if (servers.length === mcpLimits.servers) break
+  }
+  const toolRows: any[] = Array.isArray(toolsReply?.tools) ? toolsReply.tools : []
+  const tools: AlmaMcpTool[] = []
+  for (const row of toolRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const server = activityText(row.serverName, mcpToolServerMax)
+    const name = activityText(row.name, mcpToolNameMax)
+    if (!server || !name) continue
+    // The description may be empty; the schema and the id never leave the worker.
+    tools.push({ server, name, description: activityText(row.description, mcpToolDescriptionMax) })
+    if (tools.length === mcpLimits.tools) break
+  }
+  return { servers, tools }
 }
 
 // The creation routes answer with the same English errors as the other goal and loop writes. Only
@@ -4711,6 +4775,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   // Every loop Alma's timer is running, across threads. One read; nothing is written here.
   orca.panels.handle('alma.loops', async () => getLoops(await baseUrl(orca)))
+  // Every MCP server Alma has configured, with its live counters and tools. Read-only; the config
+  // and tool schemas are dropped in the worker and never reach the panel.
+  orca.panels.handle('alma.mcp.servers', async () => getMcpServers(await baseUrl(orca)))
   // Creating a goal and starting a loop. Both refuse empty text before any request; the loop's
   // interval is clamped the way Alma clamps it. Todos stay read-only.
   orca.panels.handle('alma.thread.goal.set', async ({ threadId, condition, edit }) => {

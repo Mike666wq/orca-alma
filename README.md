@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.51.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.52.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -678,6 +678,28 @@ relabels it 确认停止, the second sends `alma.thread.loop.stop` for that thre
 `已停止「…」的循环` and re-reads the list. While a stop is in flight every stop button is disabled.
 The summary reads `N 个循环正在运行`, or `没有正在运行的循环` when none run; a failed read shows
 Alma's error with a **重试** button. Alma stops a loop by itself after seven days or 200 iterations.
+
+### MCP 服务器
+
+**MCP** in the rail's footer opens a read-only dialog listing the MCP servers Alma has configured.
+It is one request per open and per refresh (`alma.mcp.servers`), plus a re-read from **重试** after a
+failure. Behind it the worker reads three Alma endpoints: `GET /api/mcp-servers` for the configured
+servers (required — a failure or a non-array reply is the request's error, with Alma's own message),
+and the best-effort `GET /api/mcp-client/status` and `GET /api/mcp-client/tools` for each server's
+runtime state and tools. A failed status read leaves every server drawn as 未连接 with zero counters;
+a failed tools read leaves no expandable rows. Neither fails the dialog.
+
+- The summary reads `N 个服务器 · M 个工具` (M counts the tools the read returned), or
+  `Alma 还没有配置 MCP 服务器` when Alma has none.
+- Each row, in Alma's order, shows the server's name, a badge (已连接, 未连接, 连接中, else Alma's own
+  status word), and a muted line with its transport word (`stdio` or `http`, only when Alma gave one)
+  and `N 个工具 · M 个资源`. Alma's last error, when it has one, is drawn under the row in red.
+- **工具** on a row that has tools expands that server's tools — each tool's name and its one-line
+  description — and a second click collapses it. The tools came with the same read, so expanding
+  never asks Alma again; **↻** re-reads both lists and collapses every expansion.
+
+The worker keeps at most 50 servers and 300 tools, and bounds every string. It never carries a
+server's command, args, url, headers or env, or a tool's input schema: any of those can hold a token.
 
 ### 逐轮追踪
 
@@ -1455,6 +1477,25 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.52.0 — MCP servers in the panel
+
+- **MCP** in the rail's footer opens a read-only dialog of Alma's configured MCP servers: each
+  row shows the name, a 已连接/未连接/连接中 badge, the transport word (`stdio`/`http`) and
+  `N 个工具 · M 个资源`, with Alma's last error when it has one. **工具** expands one server's
+  tools — name and one-line description — from the same read, so a second click collapses
+  without asking Alma again; **↻** re-reads and collapses every expansion.
+- New request: `alma.mcp.servers` fans out to `GET /api/mcp-servers` (required; a failure or a
+  non-array reply keeps Alma's message), `GET /api/mcp-client/status` and
+  `GET /api/mcp-client/tools` (each best-effort — a failed status read draws 未连接 with zero
+  counters, a failed tools read leaves nothing expandable). At most 50 servers and 300 tools,
+  every string bounded, counters coerced.
+- The worker never carries a server's command, args, url, headers or env, nor a tool's input
+  schema: any of those can hold a token.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **184 tests**, `orca plugin
+  check plugin` valid for 0.52.0, `tsc` clean, the startup harness **37 checks** (the new `mcp`
+  mode covers both rows, the cached 工具 expansion and a failed read with 重试) and the live
+  browser harness **30 checks**.
 
 ### 0.51.0 — per-turn traces for a chat
 
@@ -3163,7 +3204,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0` and `v0.50.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0` and `v0.51.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
