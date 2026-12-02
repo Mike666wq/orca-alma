@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.27.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.28.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -607,16 +607,22 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   stray key; a refused number comes back with its own reason.
   After an answer the input clears, the screen and the roster reload, and any next choice Alma
   reports is shown under the form. The option numbers and wording are the screen's own.
-- **Nothing else writes**: there is no follow, run, keys, close or workspace button, and the
-  worker builds no other mutating herdr route. Reading a screen is read-only; following a chat
-  and closing it still belong to Alma's own herdr panel.
+- **关闭会话**: every chat screen ends with **关闭会话**, armed by a first click and carried out
+  by a second one within five seconds. It posts `POST /api/herdr/close` with `{pane}`
+  (`alma.herdr.close`). This is the dialog's one destructive action: it ends whatever the chat is
+  doing, and when Alma opened the workspace for that chat and no other chat is left, the
+  workspace closes with it — the confirmation says which happened. Either way the chat leaves the
+  roster behind the dialog.
+- **Nothing else writes**: there is no follow, run, keys or workspace button, and the worker
+  builds no other mutating herdr route. Reading a screen is read-only; following a chat still
+  belongs to Alma's own herdr panel.
 - A workspace without an id is dropped and one without a label names itself after its folder; a
   chat without a pane id is dropped, its name falls back to what the agent calls itself and then
   to the pane id, and a missing status reads `unknown`. A list that is not an array is
   `Alma 返回的终端工作区无法读取`; a 502 on launch reads `Herdr 离线，无法启动终端会话`, a 502
   on a screen read reads `Herdr 离线，无法读取终端屏幕`, a 502 on continuing a chat reads
   `Herdr 离线，无法把任务交给这个会话`, and a 502 on answering reads
-  `Herdr 离线，无法回答这个会话`.
+  `Herdr 离线，无法回答这个会话`; a 502 on closing reads `Herdr 离线，无法关闭这个会话`.
 
 ### Memories (记忆)
 
@@ -719,6 +725,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       POST /api/herdr/rpc  (pane.read)                               (a chat's visible screen)
         │       POST /api/herdr/task  (pane)                                   (continues an open chat)
         │       POST /api/herdr/answer                                        (answers a choice on screen)
+        │       POST /api/herdr/close                                         (ends a chat, and its solo workspace)
         │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
         │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
@@ -882,6 +889,29 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.28.0 — closing a chat from its screen
+
+- Every chat screen, with or without an agent, now ends with **关闭会话**. The first click arms it
+  for five seconds (the button reads **确认关闭**), the second ends the chat. It posts
+  `POST /api/herdr/close` with `{pane}` through the new `alma.herdr.close` request. Closing ends
+  whatever that chat is doing; when Alma opened the workspace for it and no other chat is left,
+  the workspace closes too, and the confirmation says which of the two happened. Either way the
+  dialog closes and the roster reloads without the chat. The button is disabled while the screen
+  is sending, answering or already closing, and an armed click goes away after five seconds.
+- The worker trims and requires the pane (`终端会话 ID 不能为空`), maps Alma's
+  `{pane_id, closed_workspace, workspace, kept}` back into
+  `{paneId, closedWorkspace, workspace, kept}`, and reads a 502 as
+  `Herdr 离线，无法关闭这个会话`. Alma's own refusal message is shown when it sends one, and
+  `Alma 无法关闭这个会话` otherwise.
+- Verified 2026-12-02 from this tree: 96 plugin tests passed (two new: the trimmed pane and both
+  a closed and a kept workspace; and the missing pane, offline 502, Alma's refusal and a refusal
+  with no message). TypeScript reported zero errors. `orca plugin check` was valid with no errors
+  or warnings. All twenty-four startup checks passed; the herdr check now closes the bare-shell
+  chat with two clicks, proves the first click sends nothing and the second closes `hc:t3`, and
+  that the chat leaves both the roster and the shim. The live browser smoke run passed all 26
+  checks without closing anything: it checks that the close button is offered in both an agent
+  chat and a bare shell and asserts no close route was sent.
 
 ### 0.27.0 — adding a card to a board
 
@@ -1631,7 +1661,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0` and `v0.27.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0` and `v0.28.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

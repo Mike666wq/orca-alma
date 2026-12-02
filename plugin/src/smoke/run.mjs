@@ -768,6 +768,8 @@ try {
           assert(await page.locator('#herdr-send-form').isHidden(), 'the composer is shown for a bare shell')
           assert(await page.locator('#herdr-answer-form').isHidden(), 'the answer form is shown for a bare shell')
         }
+        // The close button exists in both cases but this run never clicks it.
+        assert(await page.locator('#herdr-close-chat').isVisible(), 'the close button is missing')
         await page.click('#herdr-screen-close')
         await page.waitForFunction(() => !document.querySelector('#herdr-screen-dialog')?.open, null, { timeout: 5000 })
       }

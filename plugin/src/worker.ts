@@ -8,7 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
-  AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt,
+  AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1260,6 +1260,25 @@ async function answerHerdrPrompt(base: string, input: { paneId?: unknown; option
   return { chosen: text(result?.chosen).trim() || null, next: mapHerdrPrompt(result?.next) }
 }
 
+// Closing a chat ends whatever it is running. Alma also closes the workspace when it opened that
+// workspace for this chat and no other chat is left there; `kept` says why it stayed otherwise.
+async function closeHerdrChat(base: string, paneId: unknown): Promise<AlmaHerdrClose> {
+  const pane = required(paneId, '终端会话 ID ').trim()
+  const result = await api<any>(base, '/api/herdr/close', 'POST', json({ pane })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法关闭这个会话')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || 'Alma 无法关闭这个会话')
+  }
+  return {
+    paneId: pane,
+    closedWorkspace: result?.closed_workspace === true,
+    workspace: text(result?.workspace).trim() || null,
+    kept: text(result?.kept).trim() || null
+  }
+}
+
 // A pane's visible screen comes from herdr's own RPC. Reading it never types into the terminal.
 async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrScreen> {
   const pane = required(paneId, '终端会话 ID ').trim()
@@ -2349,6 +2368,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.answer', async input => {
     const base = await baseUrl(orca)
     return answerHerdrPrompt(base, input)
+  })
+  orca.panels.handle('alma.herdr.close', async ({ paneId }) => {
+    const base = await baseUrl(orca)
+    return closeHerdrChat(base, paneId)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

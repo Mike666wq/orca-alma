@@ -531,6 +531,10 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .herdr-answer-form #herdr-answer { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .herdr-answer-form #herdr-answer:disabled, .herdr-answer-form #herdr-answer-submit:disabled { opacity: .55; }
 .herdr-answer-next { color: var(--muted); font-size: 10.5px; overflow-wrap: anywhere; }
+.herdr-screen-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+.herdr-screen-actions button { padding: 3px 10px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); font-size: 11px; }
+.herdr-screen-actions button.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.herdr-screen-actions button:disabled { opacity: .55; }
 .herdr-workspaces { display: grid; gap: 3px; }
 .herdr-workspace { border: 1px solid transparent; border-radius: 8px; }
 .herdr-workspace:hover { border-color: var(--line); background: var(--hover); }

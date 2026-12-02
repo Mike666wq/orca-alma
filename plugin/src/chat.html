@@ -437,6 +437,11 @@
       <div id="herdr-answer-next" class="herdr-answer-next" hidden></div>
       <p class="project-hint">回答屏幕上正在等待的选择；「提交」等于按回车。选项以屏幕上的为准，没有选择在等待时 Alma 会说明。</p>
     </form>
+    <div class="herdr-screen-actions">
+      <button type="button" id="herdr-close-chat">关闭会话</button>
+    </div>
+    <div id="herdr-close-error" class="dialog-error" role="alert" hidden></div>
+    <p class="project-hint">关闭会结束这个会话里正在做的事；如果这个工作区是 Alma 为它打开的且没有别的会话，工作区也会一起关闭。</p>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

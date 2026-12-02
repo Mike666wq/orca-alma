@@ -2250,6 +2250,40 @@ test('alma.herdr.answer names a missing pane or answer, a bad option number, an 
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.herdr.close closes the pane and reports whether its workspace went with it', async () => {
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/close$/, body => {
+      seen = body
+      return ok({ closed_workspace: true, workspace: 'Alma-work' })
+    }]
+  ])
+  const closed = await entry.worker.request('alma.herdr.close', { paneId: '  hc:t9 ' })
+  assert.deepEqual(seen, { pane: 'hc:t9' })
+  assert.deepEqual(closed, { paneId: 'hc:t9', closedWorkspace: true, workspace: 'Alma-work', kept: null })
+
+  // A workspace with other chats, or one Alma did not open for this chat, stays open.
+  const kept = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/close$/, () => ok({ workspace: 'Alma-work', kept: 'other_chats' })]])
+  assert.deepEqual(await kept.worker.request('alma.herdr.close', { paneId: 'hc:t9' }), { paneId: 'hc:t9', closedWorkspace: false, workspace: 'Alma-work', kept: 'other_chats' })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.close names a missing pane, an offline herdr and Alma\'s refusal', async () => {
+  const entry = await mount([...catalogRoutes()])
+  assert.equal(await entry.worker.request('alma.herdr.close', { paneId: '  ' }).catch((error: Error) => error.message), '终端会话 ID 不能为空')
+
+  const offline = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/close$/, () => ({ status: 502, body: { error: { code: 'herdr_unavailable', message: 'herdr is not running' } } })]])
+  assert.equal(await offline.worker.request('alma.herdr.close', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'Herdr 离线，无法关闭这个会话')
+
+  const gone = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/close$/, () => ok({ error: { code: 'pane_not_found', message: 'no such pane' } })]])
+  assert.equal(await gone.worker.request('alma.herdr.close', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'no such pane')
+
+  const silent = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/close$/, () => ok({ error: { code: 'pane_not_found' } })]])
+  assert.equal(await silent.worker.request('alma.herdr.close', { paneId: 'hc:t9' }).catch((error: Error) => error.message), 'Alma 无法关闭这个会话')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.context asks for the chosen model, falls back to the thread model, and clamps', async () => {
   const usage = { threadId: 't1', usagePercent: 12.34, totalTokens: 129000, contextWindow: 1048576, outputReserve: 32000 }
   const entry = await mount([

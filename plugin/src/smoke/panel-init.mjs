@@ -370,6 +370,14 @@ const shim = mode => `(() => {
           pane.status = 'working'
           return { chosen: '2. No', next: { question: '还要继续吗？', options: [{ number: 1, label: '是', checked: null }, { number: 2, label: '否', checked: null }] } }
         }
+        window.__smoke.herdrCloses ||= []
+        if (name === 'alma.herdr.close') {
+          window.__smoke.herdrCloses.push(input)
+          const workspace = window.__smoke.workspaces.find(item => item.chats.some(chat => chat.paneId === input?.paneId))
+          if (!workspace) throw new Error('终端会话不存在')
+          workspace.chats = workspace.chats.filter(chat => chat.paneId !== input.paneId)
+          return { paneId: input.paneId, closedWorkspace: false, workspace: workspace.label, kept: 'other_chats' }
+        }
         ` : ''}
         ${mode === 'memories' ? `
         if (name === 'alma.models') return []
@@ -547,7 +555,7 @@ const labels = {
   swarms: 'herdr status and the swarm roster with a worker shim',
   boards: 'boards, per-column cards, a card screen, move, two-click run and 加卡片 with a worker shim',
   memories: 'read-only memory list, paging and semantic search with a worker shim',
-  herdr: 'herdr workspaces, chats, a pane screen, its composer and answer form with a worker shim'
+  herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form and two-click close with a worker shim'
 }
 async function check(mode) {
   const label = labels[mode]
@@ -2023,8 +2031,22 @@ async function checkHerdr() {
     await page.locator('#herdr-workspaces .herdr-chat-view').nth(2).click()
     await page.waitForFunction(() => document.querySelector('#herdr-screen-dialog')?.open === true, null, { timeout: 5000 })
     if (await page.locator('#herdr-send-form').isVisible()) return fail('the composer is shown for a bare shell')
-    await page.click('#herdr-screen-close')
-    if (await page.locator('#herdr-screen-dialog[open]').count()) return fail('the read-only screen dialog did not close')
+    // Closing a chat takes two clicks, then the chat leaves the roster.
+    await page.click('#herdr-close-chat')
+    if ((await page.textContent('#herdr-close-chat')) !== '确认关闭') return fail('the first click did not arm the close')
+    if ((await page.evaluate(() => (window.__smoke.herdrCloses || []).length)) !== 0) return fail('the first click closed the chat')
+    await page.click('#herdr-close-chat')
+    const closeSeen = await page.waitForFunction(() => (window.__smoke.herdrCloses || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!closeSeen) return fail('the second click did not close the chat')
+    if ((await page.evaluate(() => window.__smoke.herdrCloses[0]?.paneId)) !== 'hc:t3') return fail('the wrong pane was closed')
+    await page.waitForFunction(() => !document.querySelector('#herdr-screen-dialog')?.open, null, { timeout: 5000 })
+    const gone = await page.waitForFunction(() => {
+      const item = [...document.querySelectorAll('#herdr-workspaces .herdr-workspace')]
+        .find(node => node.querySelector('.herdr-workspace-name')?.textContent === 'Alma-work')
+      return item?.querySelectorAll('.herdr-chat').length === 3 && !item.textContent.includes('hc:t3')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!gone) return fail('the closed chat did not leave the roster')
+    if ((await page.evaluate(() => window.__smoke.workspaces[0].chats.length)) !== 3) return fail('the shim still holds the closed chat')
     // An empty herdr explains itself too.
     await page.evaluate(() => { window.__smoke.workspaces.length = 0 })
     await page.click('#orchestration-refresh')
@@ -2033,15 +2055,16 @@ async function checkHerdr() {
     // Only the workspace read and the one launch were sent; nothing else touched herdr.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.read').length !== 6) return fail('the screens were not read at each step')
     if (herdrRoutes.filter(name => name === 'alma.herdr.send').length !== 1) return fail('the task was not sent exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.answer').length !== 2) return fail('the choice was not answered twice')
+    if (herdrRoutes.filter(name => name === 'alma.herdr.close').length !== 1) return fail('the chat was not closed exactly once')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, two answers and the empty states`)
+    console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, two answers, a two-click close and the empty states`)
   } finally {
     if (errors.length) {
       failed = true

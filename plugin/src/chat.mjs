@@ -52,7 +52,7 @@ const state = {
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
-  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null },
+  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, closing: false, closeConfirm: false, closeError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -1547,6 +1547,7 @@ let orchestrationRevision = 0
 let orchestrationQueued = false
 let confirmStopTimer = 0
 let boardConfirmTimer = 0
+let herdrCloseTimer = 0
 
 const formatMoment = value => {
   if (!value) return ''
@@ -2416,6 +2417,11 @@ function renderHerdrScreen() {
     : ''
   $('herdr-answer-next').textContent = nextText
   $('herdr-answer-next').hidden = !nextText
+  $('herdr-close-chat').textContent = screen.closing ? '关闭中…' : screen.closeConfirm ? '确认关闭' : '关闭会话'
+  $('herdr-close-chat').disabled = screen.closing || screen.sending || screen.answering
+  $('herdr-close-chat').classList.toggle('confirm', screen.closeConfirm)
+  $('herdr-close-error').textContent = screen.closeError
+  $('herdr-close-error').hidden = !screen.closeError
 }
 
 async function loadHerdrScreen() {
@@ -2500,8 +2506,44 @@ async function answerHerdrChoice(submit) {
   }
 }
 
+async function requestCloseHerdrChat() {
+  const screen = state.herdrScreen
+  if (screen.closing || screen.sending || screen.answering) return
+  // Two clicks: the first arms the button for five seconds, the second ends the chat.
+  if (!screen.closeConfirm) {
+    screen.closeConfirm = true
+    screen.closeError = ''
+    renderHerdrScreen()
+    clearTimeout(herdrCloseTimer)
+    herdrCloseTimer = setTimeout(() => {
+      if (!state.herdrScreen.closeConfirm) return
+      state.herdrScreen.closeConfirm = false
+      renderHerdrScreen()
+    }, 5000)
+    return
+  }
+  clearTimeout(herdrCloseTimer)
+  screen.closeConfirm = false
+  screen.closing = true
+  screen.closeError = ''
+  renderHerdrScreen()
+  const title = screen.title
+  try {
+    const result = await call('alma.herdr.close', { paneId: screen.paneId })
+    showFeedback(result.closedWorkspace ? `已关闭「${title}」和它的工作区` : `已关闭「${title}」`)
+    herdrScreenDialog.close()
+    await loadHerdr()
+  } catch (error) {
+    screen.closeError = errorText(error)
+  } finally {
+    screen.closing = false
+    renderHerdrScreen()
+  }
+}
+
 function openHerdrScreen(chat) {
   const screen = state.herdrScreen
+  clearTimeout(herdrCloseTimer)
   screen.paneId = chat.paneId
   screen.title = chat.tab
   screen.agent = chat.agent || null
@@ -2513,6 +2555,9 @@ function openHerdrScreen(chat) {
   screen.answering = false
   screen.answerError = ''
   screen.next = null
+  screen.closing = false
+  screen.closeConfirm = false
+  screen.closeError = ''
   $('herdr-send-text').value = ''
   $('herdr-answer-option').value = ''
   $('herdr-answer-text').value = ''
@@ -2522,7 +2567,8 @@ function openHerdrScreen(chat) {
 }
 
 function closeHerdrScreen() {
-  if (state.herdrScreen.sending || state.herdrScreen.answering) return
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.closing) return
+  clearTimeout(herdrCloseTimer)
   herdrScreenDialog.close()
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
@@ -4184,16 +4230,20 @@ $('herdr-screen-close').onclick = closeHerdrScreen
 $('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
 $('herdr-answer-form').onsubmit = event => { event.preventDefault(); void answerHerdrChoice(false) }
 $('herdr-answer-submit').onclick = () => void answerHerdrChoice(true)
+$('herdr-close-chat').onclick = () => void requestCloseHerdrChat()
 herdrScreenDialog.addEventListener('cancel', event => {
-  if (state.herdrScreen.sending || state.herdrScreen.answering) event.preventDefault()
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.closing) event.preventDefault()
 })
 herdrScreenDialog.addEventListener('close', () => {
+  clearTimeout(herdrCloseTimer)
   state.herdrScreen.paneId = ''
   state.herdrScreen.text = ''
   state.herdrScreen.error = ''
   state.herdrScreen.sendError = ''
   state.herdrScreen.answerError = ''
   state.herdrScreen.next = null
+  state.herdrScreen.closeConfirm = false
+  state.herdrScreen.closeError = ''
 })
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
