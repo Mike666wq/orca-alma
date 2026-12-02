@@ -516,6 +516,34 @@ test('alma.thread.update sends only what changed', async () => {
   assert.equal(await worker.request('alma.thread.update', { threadId: 't1' }).catch((error: Error) => error.message), '没有要保存的更改')
 })
 
+test('alma.thread.retitle asks Alma for a new title, trims and bounds it, and maps its refusals', async () => {
+  const { worker, calls } = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ok({ title: '  A better title  ' })]])
+  assert.deepEqual(await worker.request('alma.thread.retitle', { threadId: 't1' }), { title: 'A better title' })
+  assert.equal(calls.at(-1)!.method, 'POST')
+  assert.equal(calls.at(-1)!.path, '/api/threads/t1/regenerate-title')
+  assert.equal(calls.at(-1)!.body, undefined)
+  // An empty id is refused before any request is sent.
+  const before = calls.length
+  assert.equal(await worker.request('alma.thread.retitle', { threadId: '  ' }).catch((error: Error) => error.message), '会话 不能为空')
+  assert.equal(calls.length, before)
+
+  const long = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ok({ title: 'x'.repeat(240) })]])
+  assert.equal(((await long.worker.request('alma.thread.retitle', { threadId: 't1' })) as { title: string }).title.length, 200)
+
+  const missingTitle = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ok({})]])
+  assert.equal(await missingTitle.worker.request('alma.thread.retitle', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 没有返回标题')
+
+  const notFound = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ({ status: 404, body: { error: 'Thread not found' } })]])
+  assert.equal(await notFound.worker.request('alma.thread.retitle', { threadId: 't1' }).catch((error: Error) => error.message), '会话不存在或已被删除')
+  const conflict = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ({ status: 409, body: { error: 'A title is already being generated' } })]])
+  assert.equal(await conflict.worker.request('alma.thread.retitle', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 正在为这个会话生成标题，请稍后再试')
+  const empty = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ({ status: 400, body: { error: 'The thread has no messages yet' } })]])
+  assert.equal(await empty.worker.request('alma.thread.retitle', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 无法生成标题：The thread has no messages yet')
+  const noModel = await mount([...catalogRoutes(), [/^POST \/api\/threads\/t1\/regenerate-title$/, () => ({ status: 502, body: { error: 'No title came back; check the tool model in Settings' } })]])
+  assert.equal(await noModel.worker.request('alma.thread.retitle', { threadId: 't1' }).catch((error: Error) => error.message), 'Alma 没有返回标题；请检查设置里的工具模型')
+  assert.deepEqual(worker.refusals, [])
+})
+
 test('thread flags: favorite, favorite pin and sidebar pin write the fields Alma uses', async () => {
   const listed = { id: 't1', title: 'First', workspaceId: 'w1', updatedAt: '2026-02-02T00:00:00.000Z', model: 'p:m1' }
   const mapped = { id: 't1', title: 'First', workspaceId: 'w1', busy: false, updatedAt: Date.parse('2026-02-02T00:00:00.000Z'), model: 'p:m1', favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }

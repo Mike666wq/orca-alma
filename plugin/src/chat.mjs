@@ -8211,6 +8211,36 @@ async function sendMessage() {
   }
 }
 
+// Ask Alma to title the selected thread from its own messages. Alma writes the title itself and
+// answers it, so the panel only merges that title into the row it already has; a second click while
+// one is in flight is ignored.
+let retitling = false
+async function generateThreadTitle() {
+  const thread = selectedThread()
+  if (!thread || retitling) return
+  toggleThreadMenu(false)
+  retitling = true
+  showFeedback('正在让 Alma 生成标题…')
+  try {
+    const result = await call('alma.thread.retitle', { threadId: thread.id })
+    const title = typeof result?.title === 'string' ? result.title.trim() : ''
+    if (!title) throw new Error('Alma 没有返回标题')
+    const updated = { ...thread, title }
+    addThread(updated)
+    if (state.selected === updated.id) {
+      state.current = updated
+      queueSave()
+      renderNavigation()
+      renderHeader()
+    }
+    showFeedback(`标题已更新：${title}`)
+  } catch (error) {
+    showFeedback(`生成标题失败：${errorText(error)}`, true)
+  } finally {
+    retitling = false
+  }
+}
+
 function openEditor(kind) {
   const thread = selectedThread()
   if (kind !== 'project' && !thread) return
@@ -8677,6 +8707,7 @@ $('project-form').onsubmit = event => { event.preventDefault(); void saveProject
 projectDialog.addEventListener('cancel', event => { if (state.projectDialog.saving) event.preventDefault() })
 projectDialog.addEventListener('close', () => clearPlanConfirm())
 $('rename').onclick = () => openEditor('rename')
+$('ai-title').onclick = () => void generateThreadTitle()
 $('move').onclick = () => openEditor('move')
 $('favorite').onclick = () => void toggleFavorite()
 $('pin-favorite').onclick = () => void toggleFavoritePin()

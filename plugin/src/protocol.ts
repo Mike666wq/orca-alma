@@ -910,6 +910,9 @@ export type AlmaRequests = {
   'alma.attachment.image': { input: { image: string }; output: { dataUrl: string | null } }
   'alma.stop': { input: { threadId: string }; output: { accepted: boolean } }
   'alma.thread.update': { input: { threadId: string; title?: string; workspaceId?: string }; output: AlmaThread }
+  // Ask Alma to title the thread from its own messages with its tool model. Alma changes the title
+  // itself and answers it; the panel merges it into the row it already has.
+  'alma.thread.retitle': { input: { threadId: string }; output: { title: string } }
   'alma.thread.favorite': { input: { threadId: string; favorite: boolean }; output: AlmaThread }
   'alma.thread.favoritePin': { input: { threadId: string; pinned: boolean; order: number | null }; output: AlmaThread }
   'alma.thread.sidebarPin': { input: { threadId: string; slot: number | null }; output: AlmaThread }

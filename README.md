@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.56.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.57.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -40,7 +40,7 @@ contain Alma; it only talks to it.
 | Questions | Above the composer | Draws Alma's `AskUserQuestion` prompts with their options and a custom-answer box, and posts the answer back. |
 | Message actions | On each transcript message (hover or focus) | Version arrows (`‹ n/m ›`), **重新生成** / **重试**, and **分支** — see [Branches, versions and regeneration](#branches-versions-and-regeneration). |
 | Attachments | Composer **＋ 附件** | Sends local files and images by path: images upload to Alma's image endpoint and draw back as thumbnails, other files attach as saved paths. See [Attachments and images](#attachments-and-images). |
-| Thread menu | Chat header `···` | Rename, move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, **删除会话** (two clicks, moves the conversation to Alma's recycle bin), and **项目卡片与设置**. |
+| Thread menu | Chat header `···` | Rename, **AI 标题** (asks Alma to retitle the conversation from its messages with its tool model), move, favorite (and pin the favorite), pin to one of Alma's three sidebar slots, open in Alma, **删除会话** (two clicks, moves the conversation to Alma's recycle bin), and **项目卡片与设置**. |
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Model providers | Rail footer **模型** | Alma's configured providers, read-only: each one's name, type, enabled state, whether a key is present, its enabled/total model count, and a cached expansion of every model with its context window and vision/tool/reasoning capabilities. See [模型供应商](#模型供应商). |
@@ -182,7 +182,10 @@ the model for the next message (*Alma 默认模型* leaves the choice to Alma). 
 generates, the reply is drawn into the transcript as text chunks arrive over the WebSocket,
 and replaced by Alma's stored message when the turn ends; an Alma that sends no chunks falls
 back to the event-driven and 5-second refresh. The `···` menu
-renames a thread, moves it to another project, favorites it (and pins that favorite to the top
+renames a thread, asks Alma to retitle it from its own messages (**AI 标题**:
+`POST /api/threads/:id/regenerate-title` through `alma.thread.retitle`; Alma writes the title
+itself and answers only `{title}`, which the header and the sidebar take), moves it to another
+project, favorites it (and pins that favorite to the top
 of the favorites list), pins it to one of Alma's three sidebar slots, or opens it in the Alma app
 (**在 Alma 中打开**: the worker runs `/usr/bin/open alma://thread/<id>` on that click, with
 the id as the single argument; only macOS registers the scheme, so elsewhere the item fails
@@ -1553,6 +1556,22 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.57.0 — AI titles for a conversation
+
+- The thread menu gains **AI 标题**: Alma regenerates the conversation's title from its own
+  messages with its tool model and answers the new title, which the header, the catalog and the
+  sidebar take at once. It is a new request, `alma.thread.retitle` →
+  `POST /api/threads/:id/regenerate-title`; Alma writes the title itself, so this only asks.
+- Alma's English refusals get a Chinese lead-in: a 404 reads 会话不存在或已被删除, a 409 正在生成,
+  a 400 keeps Alma's own reason after `Alma 无法生成标题：`, and a 502 points at the tool model in
+  Settings. An empty reply is `Alma 没有返回标题`. A second click while one is in flight is ignored.
+- The title is trimmed and capped at 200 characters. A failure leaves the old title in place and
+  explains itself in the composer's feedback line.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **194 tests**, `orca plugin
+  check plugin` valid for 0.57.0, `tsc` clean, the startup harness **39 checks** (message actions
+  now also clicks AI 标题, checks the posted thread id, the new header title, the feedback line and
+  that the menu closed) and the live browser harness **30 checks**.
 
 ### 0.56.0 — model providers
 
@@ -3358,7 +3377,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0` and `v0.55.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0` and `v0.56.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

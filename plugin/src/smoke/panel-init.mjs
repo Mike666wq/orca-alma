@@ -181,6 +181,7 @@ const shim = (mode, config = {}) => `(() => {
         if (name === 'alma.message.version') return { changed: true }
         if (name === 'alma.message.regenerate') return { model: null, steered: false }
         if (name === 'alma.message.branch') return { id: 't-branch', title: 'Branch of Message actions', workspaceId: null, busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: 't-msg' }
+        if (name === 'alma.thread.retitle') return { title: 'AI 生成的标题' }
         ` : ''}
         ${mode === 'catalog' ? `
         if (name === 'alma.models') return []
@@ -2079,7 +2080,32 @@ async function checkMessages() {
       console.error(`FAIL  ${label}: regenerate was posted ${extra} times`)
       return
     }
-    console.log(`ok    ${label}: version arrows switch, branch marks the new thread, regenerate targets its message once`)
+    // AI 标题 asks Alma to retitle the open thread; the header and the feedback take the new title.
+    await page.click('#thread-actions')
+    await page.click('#ai-title')
+    const retitled = await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'AI 生成的标题', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retitled) {
+      failed = true
+      console.error(`FAIL  ${label}: AI 标题 did not take Alma's title`)
+      return
+    }
+    const retitles = await asked('alma.thread.retitle')
+    if (retitles.length !== 1 || retitles[0][1]?.threadId !== 't-branch') {
+      failed = true
+      console.error(`FAIL  ${label}: AI 标题 posted ${JSON.stringify(retitles)}`)
+      return
+    }
+    if ((await page.textContent('#feedback')) !== '标题已更新：AI 生成的标题') {
+      failed = true
+      console.error(`FAIL  ${label}: the feedback reads ${JSON.stringify(await page.textContent('#feedback'))}`)
+      return
+    }
+    if (await page.locator('#thread-menu').isVisible()) {
+      failed = true
+      console.error(`FAIL  ${label}: the thread menu stayed open after AI 标题`)
+      return
+    }
+    console.log(`ok    ${label}: version arrows switch, branch marks the new thread, regenerate targets its message once, and AI 标题 takes Alma's title`)
   } finally {
     if (errors.length) {
       failed = true

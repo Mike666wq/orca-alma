@@ -784,6 +784,28 @@ function loopWriteError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorText(error))
 }
 
+// Alma regenerates a thread's title from its own messages with the tool model. It answers the new
+// title only, so the panel merges it into the row it already has. Its refusals are English, so each
+// status gets a Chinese lead-in that keeps Alma's own reason.
+const retitleMax = 200
+
+function retitleError(error: unknown): Error {
+  if (missing(error)) return new Error('会话不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 409) return new Error('Alma 正在为这个会话生成标题，请稍后再试')
+  if (error instanceof AlmaError && error.status === 400) return new Error(`Alma 无法生成标题：${error.message}`)
+  if (error instanceof AlmaError && error.status === 502) return new Error('Alma 没有返回标题；请检查设置里的工具模型')
+  return error instanceof Error ? error : new Error(errorText(error))
+}
+
+async function retitleThread(base: string, id: string): Promise<{ title: string }> {
+  const reply = await api<any>(base, threadPath(id) + '/regenerate-title', 'POST').catch((error: unknown) => {
+    throw retitleError(error)
+  })
+  const title = text(reply?.title).trim()
+  if (!title) throw new Error('Alma 没有返回标题')
+  return { title: title.slice(0, retitleMax) }
+}
+
 // Pause or resume the goal Alma already has. Alma's PUT requires the condition, so the goal is read
 // first; a thread without one is refused here rather than creating a goal by accident.
 async function setThreadGoalPaused(base: string, id: string, paused: boolean): Promise<{ goal: AlmaThreadGoal | null }> {
@@ -4423,6 +4445,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const data = mapThread(await api(base, threadPath(id), 'PUT', { ...(name && { title: name }), ...(scope && { workspaceId: scope }) }))
     scheduleRefresh()
     return data
+  })
+  // Alma titles the thread from its own messages with its tool model and answers the new title.
+  orca.panels.handle('alma.thread.retitle', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ')
+    return retitleThread(base, id)
   })
   // Flags on the thread, the same writes Alma's own sidebar makes. `skipUpdatedAt` keeps a favorite
   // or a pin from jumping to the top of a recency list; unfavoriting also drops its favorite pin.
