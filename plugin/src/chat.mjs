@@ -118,6 +118,13 @@ const state = {
   // The two destructive panel actions are armed by a first click and confirmed by a second; one
   // flag each, so a refresh or a thread switch can disarm them.
   activityGoalClear: false, activityLoopStop: false, activityWriting: false,
+  // The goal and loop forms keep what was typed across a refresh or a failed write. The goal edit
+  // flag is dropped when the popover closes, the thread changes, or the goal is gone.
+  activityGoalDraft: '', activityGoalEditing: false,
+  activityLoopDraft: '', activityLoopMinutes: 10, activityLoopUnit: 'minute',
+  // Alma's own todo list for the thread, read by a second request after the activity read. A
+  // failure here empties only the 待办 section.
+  activityTodos: null, activityTodosError: '', activityTodosLoading: false,
   search: { query: '', results: [], loading: false, error: '', seq: 0 }
 }
 
@@ -5722,6 +5729,7 @@ function toggleActivityPanel(open = $('activity-panel').hidden) {
   if (!state.activityOpen) {
     state.activityGoalClear = false
     state.activityLoopStop = false
+    state.activityGoalEditing = false
   }
   if (state.activityOpen) renderActivityPanel()
   $('activity-panel').hidden = !state.activityOpen
@@ -5820,6 +5828,172 @@ async function writeLoopStop() {
   }
 }
 
+// Set a first goal. Alma starts a turn as soon as it creates one, so the panel says so and keeps the
+// typed text until the write succeeds.
+async function writeGoalSet() {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  state.activityWriting = true
+  renderActivityPanel()
+  try {
+    await call('alma.thread.goal.set', { threadId: thread.id, condition: state.activityGoalDraft.trim() })
+    state.activityGoalDraft = ''
+    showFeedback('已设定目标')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
+}
+
+// Replace the condition of the goal that already exists; Alma starts no turn for an edit.
+async function writeGoalEdit() {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  state.activityWriting = true
+  renderActivityPanel()
+  try {
+    await call('alma.thread.goal.set', { threadId: thread.id, condition: state.activityGoalDraft.trim(), edit: true })
+    state.activityGoalEditing = false
+    state.activityGoalDraft = ''
+    showFeedback('已修改目标')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
+}
+
+// Start a loop. The interval is rejected here, before any request, unless it is a whole number
+// inside Alma's own range of one minute to one day.
+async function writeLoopStart() {
+  const thread = selectedThread()
+  if (!thread?.id || state.activityWriting) return
+  const value = Number(state.activityLoopMinutes)
+  const intervalMs = value * (state.activityLoopUnit === 'hour' ? 3600000 : 60000)
+  if (!Number.isInteger(value) || intervalMs < 60000 || intervalMs > 86400000) {
+    showFeedback('间隔需在 1 分钟到 24 小时之间', true)
+    return
+  }
+  state.activityWriting = true
+  renderActivityPanel()
+  try {
+    await call('alma.thread.loop.start', {
+      threadId: thread.id,
+      prompt: state.activityLoopDraft.trim(),
+      intervalMs
+    })
+    state.activityLoopDraft = ''
+    showFeedback('已启动循环')
+    await refreshActivity()
+  } catch (error) {
+    showFeedback(errorText(error), true)
+  } finally {
+    state.activityWriting = false
+    if (state.activityOpen) renderActivityPanel()
+  }
+}
+
+// The three small forms share one look. Each keeps its text in state while the person types, so a
+// refresh does not steal the focus or the draft.
+function activityForm() {
+  return make('div', '', 'activity-form')
+}
+
+function activityTextarea(placeholder, value, size) {
+  const area = make('textarea')
+  area.placeholder = placeholder
+  area.value = value
+  area.rows = size
+  return area
+}
+
+// 目标 with no goal: a condition and one button. Submitting starts Alma's turn immediately.
+function goalCreateForm() {
+  const form = activityForm()
+  const area = activityTextarea('描述目标达成的条件', state.activityGoalDraft, 3)
+  area.addEventListener('input', () => { state.activityGoalDraft = area.value })
+  const row = make('div', '', 'activity-form-row')
+  row.append(activityAction('设定目标', '', () => void writeGoalSet(), { disabled: state.activityWriting }))
+  form.append(area, make('div', '设定后 Alma 会立即开始工作', 'activity-hint'), row)
+  return form
+}
+
+// 目标 editing: the same textarea, prefilled with the condition, and save/cancel.
+function goalEditForm() {
+  const form = activityForm()
+  const area = activityTextarea('描述目标达成的条件', state.activityGoalDraft, 3)
+  area.addEventListener('input', () => { state.activityGoalDraft = area.value })
+  const row = make('div', '', 'activity-form-row')
+  row.append(
+    activityAction('保存', '', () => void writeGoalEdit(), { disabled: state.activityWriting }),
+    activityAction('取消', '', () => {
+      state.activityGoalEditing = false
+      state.activityGoalDraft = ''
+      renderActivityPanel()
+    }, { disabled: state.activityWriting })
+  )
+  form.append(area, row)
+  return form
+}
+
+// 循环 with no running loop: a prompt, an interval in whole minutes or hours, and one button.
+function loopCreateForm() {
+  const form = activityForm()
+  const area = activityTextarea('循环要做什么', state.activityLoopDraft, 3)
+  area.addEventListener('input', () => { state.activityLoopDraft = area.value })
+  const row = make('div', '', 'activity-form-row')
+  const amount = make('input')
+  amount.type = 'number'
+  amount.min = '1'
+  amount.max = '1440'
+  amount.step = '1'
+  amount.value = String(state.activityLoopMinutes)
+  amount.setAttribute('aria-label', '间隔')
+  amount.addEventListener('input', () => { state.activityLoopMinutes = amount.value })
+  const unit = make('select')
+  for (const [value, label] of [['minute', '分钟'], ['hour', '小时']]) {
+    const option = make('option', label)
+    option.value = value
+    unit.append(option)
+  }
+  unit.value = state.activityLoopUnit
+  unit.setAttribute('aria-label', '间隔单位')
+  unit.addEventListener('change', () => { state.activityLoopUnit = unit.value })
+  row.append(amount, unit, activityAction('启动循环', '', () => void writeLoopStart(), { disabled: state.activityWriting }))
+  form.append(area, row, make('div', '首次运行在一个间隔之后', 'activity-hint'))
+  return form
+}
+
+// The popover re-renders on every poll. Keep the caret in a form field and the scroll position, so
+// typing a goal or a loop is not interrupted every four seconds.
+function activityFocus() {
+  const panel = $('activity-panel')
+  const active = document.activeElement
+  if (!active || !panel.contains(active) || !['TEXTAREA', 'INPUT', 'SELECT'].includes(active.tagName)) return null
+  return {
+    tag: active.tagName,
+    label: active.getAttribute('aria-label') || active.getAttribute('placeholder') || '',
+    start: active.selectionStart,
+    end: active.selectionEnd,
+    scrollTop: panel.scrollTop
+  }
+}
+
+function restoreActivityFocus(panel, saved) {
+  if (!saved) return
+  const next = [...panel.querySelectorAll('textarea, input, select')].find(node =>
+    node.tagName === saved.tag && (node.getAttribute('aria-label') || node.getAttribute('placeholder') || '') === saved.label)
+  panel.scrollTop = saved.scrollTop
+  if (!next) return
+  next.focus()
+  try { next.setSelectionRange(saved.start, saved.end) } catch { /* number and select fields have no selection */ }
+}
+
 function renderActivityPanel() {
   const panel = $('activity-panel')
   if (state.activityError) {
@@ -5853,12 +6027,16 @@ function renderActivityPanel() {
   if (activity.goalRunning) status.push(activityRow(make('span', '目标循环 '), '运行中'))
   if (activity.endedAt) status.push(activityRow(make('span', '结束于 '), activity.endedAt))
   section('状态', null, status)
-  // 目标: the condition in full, its real state, and the actions that pause, resume or clear it.
+  // 目标: a goal's condition and actions, or a form that creates one. The edit flag is dropped once
+  // the goal is gone, so a stale editor never writes to a thread the panel no longer shows.
   const goal = activity.goal
-  if (!goal) state.activityGoalClear = false
+  if (!goal) {
+    state.activityGoalClear = false
+    state.activityGoalEditing = false
+  }
   if (goal) {
     const rows = [
-      activityRow(goal.condition),
+      state.activityGoalEditing ? goalEditForm() : activityRow(goal.condition),
       activityRow(make('span', '状态 '), activityGoalState(goal))
     ]
     if (goal.turnsEvaluated > 0 || goal.tokensSpent > 0) {
@@ -5870,6 +6048,13 @@ function renderActivityPanel() {
       actions.push(activityAction('暂停目标', '', () => void writeGoalPaused(true), { disabled: state.activityWriting }))
     } else if (goal.paused) {
       actions.push(activityAction('继续目标', '', () => void writeGoalPaused(false), { disabled: state.activityWriting }))
+    }
+    if (!state.activityGoalEditing) {
+      actions.push(activityAction('修改条件', '', () => {
+        state.activityGoalEditing = true
+        state.activityGoalDraft = goal.condition
+        renderActivityPanel()
+      }, { disabled: state.activityWriting }))
     }
     actions.push(activityAction(state.activityGoalClear ? '确认清除目标' : '清除目标', 'activity-danger', () => {
       if (!state.activityGoalClear) {
@@ -5883,29 +6068,32 @@ function renderActivityPanel() {
     actionRow.append(...actions)
     rows.push(activityRow(actionRow))
     section('目标', null, rows)
+  } else {
+    section('目标', null, [goalCreateForm()])
   }
-  // 循环: the prompt, its cadence and iterations, and a two-click stop while the timer runs.
+  // 循环: a running timer's prompt, cadence and iterations with a two-click stop, or a form that
+  // starts one. A stopped loop reads as no loop and offers the form again.
   const loop = activity.loop
-  if (!loop) state.activityLoopStop = false
-  if (loop) {
+  if (!loop || !loop.active) state.activityLoopStop = false
+  if (loop?.active) {
     const rows = [
       activityRow(loop.prompt),
       activityRow(`每 ${loop.interval} · 已运行 ${loop.iterations} 次`)
     ]
     if (loop.stopReason) rows.push(activityRow(make('small', loop.stopReason)))
-    if (loop.active) {
-      const actionRow = make('div', '', 'activity-actions')
-      actionRow.append(activityAction(state.activityLoopStop ? '确认停止循环' : '停止循环', 'activity-danger', () => {
-        if (!state.activityLoopStop) {
-          state.activityLoopStop = true
-          renderActivityPanel()
-          return
-        }
-        void writeLoopStop()
-      }, { disabled: state.activityWriting, armed: state.activityLoopStop }))
-      rows.push(activityRow(actionRow))
-    }
+    const actionRow = make('div', '', 'activity-actions')
+    actionRow.append(activityAction(state.activityLoopStop ? '确认停止循环' : '停止循环', 'activity-danger', () => {
+      if (!state.activityLoopStop) {
+        state.activityLoopStop = true
+        renderActivityPanel()
+        return
+      }
+      void writeLoopStop()
+    }, { disabled: state.activityWriting, armed: state.activityLoopStop }))
+    rows.push(activityRow(actionRow))
     section('循环', null, rows)
+  } else {
+    section('循环', null, [loopCreateForm()])
   }
   if (activity.diff.filesChanged > 0) {
     section('文件改动', null, [activityRow(`+${activity.diff.additions} −${activity.diff.deletions}，${activity.diff.filesChanged} 个文件`)])
@@ -5920,7 +6108,36 @@ function renderActivityPanel() {
     `${mission.title} · ${mission.status} · 运行 ${mission.totalRuns}（完成 ${mission.completedRuns} / 失败 ${mission.failedRuns} / 活跃 ${mission.activeRuns}）`
     + (mission.latestAgent ? ` · ${mission.latestAgent}` : '')
   )))
+  // 待办: Alma's own TodoWrite list, drawn last and read-only. A failed read empties only this
+  // section, with a retry that re-reads just the todos.
+  if (state.activityTodosError) {
+    const retry = activityAction('重试', '', () => void refreshTodos(), { disabled: state.activityTodosLoading })
+    const wrap = make('div', '', 'activity-section')
+    wrap.append(make('div', '待办', 'activity-heading'), activityRow(make('span', '待办读取失败 '), retry))
+    nodes.push(wrap)
+  } else if (state.activityTodos?.total > 0) {
+    const todos = state.activityTodos
+    const wrap = make('div', '', 'activity-section')
+    wrap.append(make('div', `待办 ${todos.total} · 已完成 ${todos.completed}`, 'activity-heading'))
+    for (const todo of todos.todos) {
+      const mark = todo.status === 'completed' ? '✓' : todo.status === 'in_progress' ? '▶' : '·'
+      wrap.append(activityRow(make('span', `${mark} `), todo.content))
+    }
+    nodes.push(wrap)
+  }
+  const savedFocus = activityFocus()
   panel.replaceChildren(...(nodes.length ? nodes : [make('div', '暂无运行信息', 'activity-empty')]))
+  restoreActivityFocus(panel, savedFocus)
+}
+
+// A draft belongs to the thread it was typed in; leaving that thread discards it, so a goal typed
+// in one thread can never be submitted from another one's popover.
+function clearActivityDrafts() {
+  state.activityGoalEditing = false
+  state.activityGoalDraft = ''
+  state.activityLoopDraft = ''
+  state.activityLoopMinutes = 10
+  state.activityLoopUnit = 'minute'
 }
 
 async function refreshActivity() {
@@ -5933,6 +6150,10 @@ async function refreshActivity() {
     state.activityOpen = false
     state.activityGoalClear = false
     state.activityLoopStop = false
+    clearActivityDrafts()
+    state.activityTodos = null
+    state.activityTodosError = ''
+    state.activityTodosLoading = false
     renderActivity()
     return
   }
@@ -5946,6 +6167,10 @@ async function refreshActivity() {
     state.activityOpen = false
     state.activityGoalClear = false
     state.activityLoopStop = false
+    clearActivityDrafts()
+    state.activityTodos = null
+    state.activityTodosError = ''
+    state.activityTodosLoading = false
     $('activity-panel').hidden = true
     $('activity-usage').setAttribute('aria-expanded', 'false')
   }
@@ -5963,6 +6188,8 @@ async function refreshActivity() {
     state.activity = activity
     state.activitySeen = true
     state.activityError = ''
+    // Todos are their own request: a failure there never fails the panel, only that section.
+    void refreshTodos(key)
   } catch (error) {
     if (state.activityKey !== key || state.selected !== key) return
     state.activityError = errorText(error)
@@ -5975,6 +6202,28 @@ async function refreshActivity() {
       state.activityAgain = false
       if (state.selected && state.activityKey !== key) void refreshActivity()
     }
+  }
+}
+
+// The thread's TodoWrite list. Read-only and separate from the activity request, so its failure
+// leaves every other section as it was and offers a retry that asks for nothing else.
+async function refreshTodos(key = state.activityKey) {
+  if (!key || state.selected !== key) return
+  state.activityTodosLoading = true
+  // Keep any error row visible but disabled while the retry is in flight.
+  if (state.activityOpen) renderActivityPanel()
+  try {
+    const todos = await call('alma.thread.todos', { threadId: key })
+    if (state.activityKey !== key || state.selected !== key) return
+    state.activityTodos = todos
+    state.activityTodosError = ''
+  } catch (error) {
+    if (state.activityKey !== key || state.selected !== key) return
+    state.activityTodos = null
+    state.activityTodosError = errorText(error)
+  } finally {
+    state.activityTodosLoading = false
+    if (state.activityKey === key && state.selected === key && state.activityOpen) renderActivityPanel()
   }
 }
 
@@ -6663,6 +6912,10 @@ function switchContext(project, id = '', thread = null, listed = false) {
   state.activityGoalClear = false
   state.activityLoopStop = false
   state.activityWriting = false
+  clearActivityDrafts()
+  state.activityTodos = null
+  state.activityTodosError = ''
+  state.activityTodosLoading = false
   $('activity-panel').hidden = true
   $('activity-usage').setAttribute('aria-expanded', 'false')
   queueSave()

@@ -15,7 +15,7 @@ import type {
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
-  AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent,
+  AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -712,6 +712,94 @@ async function stopThreadLoop(base: string, id: string): Promise<{ stopped: stri
   })
   const stopped = text(reply?.stopped).trim()
   return { stopped: stopped || null }
+}
+
+// The creation routes answer with the same English errors as the other goal and loop writes. Only
+// the lead-in differs: setting a goal, then starting a loop.
+function goalSetError(error: unknown): Error {
+  if (missing(error)) return new Error('会话不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 400) return new Error(`Alma 无法设定目标：${error.message}`)
+  return error instanceof Error ? error : new Error(errorText(error))
+}
+
+function loopStartError(error: unknown): Error {
+  if (missing(error)) return new Error('会话不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 400) return new Error(`Alma 无法启动循环：${error.message}`)
+  return error instanceof Error ? error : new Error(errorText(error))
+}
+
+// A new goal, or a new condition for the existing one. Alma starts a turn only when it has to create
+// the goal; `edit` replaces the condition instead. Its PUT answer carries no `active`, so the goal is
+// read back for that flag — the same shape the activity read returns.
+async function setThreadGoal(base: string, id: string, condition: string, edit: boolean): Promise<{ goal: AlmaThreadGoal | null; started: boolean }> {
+  const path = threadPath(id) + '/goal'
+  const body = edit ? { condition, edit: true } : { condition }
+  const reply = await api<any>(base, path, 'PUT', body).catch((error: unknown) => {
+    throw goalSetError(error)
+  })
+  const started = reply?.started === true
+  if (!reply?.goal || typeof reply.goal !== 'object' || Array.isArray(reply.goal)) return { goal: null, started }
+  const active = typeof reply.active === 'boolean' ? reply.active : (await api<any>(base, path).catch(() => null))?.active
+  return { goal: mapThreadGoal(reply.goal, active), started }
+}
+
+// Alma's own bounds for a loop interval: one whole minute to one day, rounded to the nearest minute.
+const loopIntervalMin = 60000
+const loopIntervalMax = 86400000
+const loopIntervalDefault = 600000
+
+function loopInterval(value: unknown): number {
+  const ms = Number(value)
+  if (!Number.isFinite(ms)) return loopIntervalDefault
+  const rounded = Math.round(ms / 60000) * 60000
+  return Math.min(loopIntervalMax, Math.max(loopIntervalMin, rounded))
+}
+
+// Start or overwrite the thread's loop. A fresh loop is active, so it is mapped as running; Alma's
+// own interval label wins when it sends one, else the clamped value is drawn.
+async function startThreadLoop(base: string, id: string, prompt: string, intervalMs: unknown): Promise<{ loop: AlmaThreadLoop | null; interval: string }> {
+  const clamped = loopInterval(intervalMs)
+  const reply = await api<any>(base, threadPath(id) + '/loop', 'PUT', { prompt, intervalMs: clamped }).catch((error: unknown) => {
+    throw loopStartError(error)
+  })
+  const label = typeof reply?.interval === 'string' ? reply.interval.trim() : ''
+  return {
+    loop: mapThreadLoop(reply?.loop, true),
+    interval: label || activityInterval(clamped)
+  }
+}
+
+const todoLimit = 100
+const todoContentMax = 400
+
+function mapThreadTodo(value: any): AlmaThreadTodo | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const status = value.status === 'pending' || value.status === 'in_progress' || value.status === 'completed'
+    ? value.status
+    : 'other'
+  // One line, however Alma wrapped it, and capped well below the goal body's bound.
+  const content = activityBody(value.content, activityBodyMax).replace(/\s+/g, ' ').trim().slice(0, todoContentMax)
+  return { content, status }
+}
+
+// Alma's TodoWrite list for one thread. It is never written here. A 404, or a reply without a
+// `todos` array (what Alma answers for a thread it does not know), is an empty list, not an error.
+async function getThreadTodos(base: string, id: string): Promise<{ todos: AlmaThreadTodo[]; total: number; completed: number; active: number }> {
+  const reply = await api<any>(base, `/api/todos?threadId=${encodeURIComponent(id)}`).catch((error: unknown) => {
+    if (missing(error)) return null
+    throw error
+  })
+  const rows: any[] = Array.isArray(reply?.todos) ? reply.todos : []
+  const todos = rows
+    .map((row: any) => mapThreadTodo(row))
+    .filter((row: AlmaThreadTodo | null): row is AlmaThreadTodo => row !== null)
+    .slice(0, todoLimit)
+  return {
+    todos,
+    total: todos.length,
+    completed: todos.filter(todo => todo.status === 'completed').length,
+    active: todos.filter(todo => todo.status === 'in_progress').length
+  }
 }
 
 // Only `alma://kind/id` links are kept: a resume entry is something Alma's window can navigate to, and
@@ -4346,6 +4434,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ID ')
     return stopThreadLoop(base, id)
+  })
+  // Creating a goal and starting a loop. Both refuse empty text before any request; the loop's
+  // interval is clamped the way Alma clamps it. Todos stay read-only.
+  orca.panels.handle('alma.thread.goal.set', async ({ threadId, condition, edit }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    const value = text(condition).trim()
+    if (!value) throw new Error('目标条件不能为空')
+    return setThreadGoal(base, id, value, edit === true)
+  })
+  orca.panels.handle('alma.thread.loop.start', async ({ threadId, prompt, intervalMs }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    const value = text(prompt).trim()
+    if (!value) throw new Error('循环提示词不能为空')
+    return startThreadLoop(base, id, value, intervalMs)
+  })
+  orca.panels.handle('alma.thread.todos', async ({ threadId }) => {
+    const base = await baseUrl(orca)
+    const id = required(threadId, '会话 ID ')
+    return getThreadTodos(base, id)
   })
   // Compaction summarises with a model, so it takes far longer than a read; the frame allows 120 s and
   // this stops just short of it, so its own error reaches the panel instead of a bare bridge timeout.

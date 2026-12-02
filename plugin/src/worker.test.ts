@@ -4881,6 +4881,166 @@ test('alma.thread.goal.paused re-reads then PUTs the condition; clear and loop.s
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.thread.goal.set PUTs the condition, reads active back, and keeps Alma errors', async () => {
+  let puts = 0
+  const goal = {
+    condition: 'ship it', setAt: '2026-02-01T00:00:00.000Z', turnsEvaluated: 0, tokensSpent: 0,
+    lastReason: ' started by hand ', achievedAt: null, pausedAt: null
+  }
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^PUT \/api\/threads\/t1\/goal$/, body => {
+      puts += 1
+      assert.deepEqual(body, puts === 1 ? { condition: 'ship it' } : { condition: 'ship it twice', edit: true })
+      return ok({ goal: puts === 1 ? goal : { ...goal, condition: 'ship it twice' }, started: puts === 1 })
+    }],
+    [/^GET \/api\/threads\/t1\/goal$/, () => ok({ active: true, goal })],
+    [/^PUT \/api\/threads\/gone\/goal$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^PUT \/api\/threads\/bad\/goal$/, () => ok({ error: { code: 'bad_request', message: 'goal is achieved' } }, 400)],
+    // An empty condition and an invalid id must not reach Alma at all.
+    [/^PUT \/api\/threads\/empty\/goal$/, () => { throw new Error('no PUT should reach an empty condition') }],
+    [/^PUT \/api\/threads\/\s\/goal$/, () => { throw new Error('no PUT should reach a blank thread id') }]
+  ])
+  // A creation PUT carries only the trimmed condition; the PUT answer has no `active`, so a GET
+  // follows for that flag, and Alma's own `started` passes through.
+  const created = await entry.worker.request('alma.thread.goal.set', { threadId: 't1', condition: '  ship it  ' }) as any
+  assert.deepEqual(created, {
+    goal: {
+      condition: 'ship it', active: true, paused: false, achieved: false,
+      setAt: Date.parse('2026-02-01T00:00:00.000Z'), turnsEvaluated: 0, tokensSpent: 0,
+      lastReason: 'started by hand', achievedAt: null, pausedAt: null
+    },
+    started: true
+  })
+  assert.deepEqual(
+    entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).map(call => `${call.method} ${call.path}`),
+    ['PUT /api/threads/t1/goal', 'GET /api/threads/t1/goal']
+  )
+  // Editing sends the flag and starts no turn.
+  const edited = await entry.worker.request('alma.thread.goal.set', { threadId: 't1', condition: ' ship it twice ', edit: true }) as any
+  assert.equal(edited.goal.condition, 'ship it twice')
+  assert.equal(edited.goal.active, true)
+  assert.equal(edited.started, false)
+  assert.deepEqual(
+    entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).slice(-2).map(call => `${call.method} ${call.path}`),
+    ['PUT /api/threads/t1/goal', 'GET /api/threads/t1/goal']
+  )
+  // An empty condition is refused before any request; so is a blank id.
+  const before = entry.calls.length
+  assert.equal(
+    await entry.worker.request('alma.thread.goal.set', { threadId: 'empty', condition: '   ' }).catch((error: Error) => error.message),
+    '目标条件不能为空'
+  )
+  assert.equal(
+    await entry.worker.request('alma.thread.goal.set', bad<{ threadId: string; condition: string }>({ threadId: ' ', condition: 'x' })).catch((error: Error) => error.message),
+    '会话 ID 不能为空'
+  )
+  assert.equal(entry.calls.length, before)
+  // A 404 is the conversation being gone; a 400 keeps Alma's own reason.
+  assert.equal(
+    await entry.worker.request('alma.thread.goal.set', { threadId: 'gone', condition: 'x' }).catch((error: Error) => error.message),
+    '会话不存在或已被删除'
+  )
+  assert.equal(
+    await entry.worker.request('alma.thread.goal.set', { threadId: 'bad', condition: 'x' }).catch((error: Error) => error.message),
+    'Alma 无法设定目标：goal is achieved'
+  )
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.thread.loop.start clamps to whole minutes; todos are bounded and counted', async () => {
+  const loopReply = (prompt: string, intervalMs: number) => ({
+    prompt, intervalMs, startedAt: '2026-02-01T01:00:00.000Z', lastFiredAt: null,
+    iterations: 0, stoppedAt: null, stoppedReason: null
+  })
+  const todoRows = [
+    { content: '  first\nline  ', status: 'completed' },
+    { content: 'second', status: 'in_progress' },
+    { content: 'third', status: 'weird' },
+    { content: 'x'.repeat(500), status: 'pending' },
+    ...Array.from({ length: 101 }, (_, index) => ({ content: `row ${index}`, status: 'pending' }))
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    // 90 s rounds to two minutes; 100 000 000 ms clamps to one day; NaN falls back to ten minutes.
+    [/^PUT \/api\/threads\/t1\/loop$/, body => {
+      assert.deepEqual(body, { prompt: 'check the build', intervalMs: 120000 })
+      return ok({ loop: loopReply('check the build', 120000), interval: '2m' })
+    }],
+    [/^PUT \/api\/threads\/t2\/loop$/, body => {
+      assert.deepEqual(body, { prompt: 'check the build', intervalMs: 86400000 })
+      return ok({ loop: loopReply('check the build', 86400000), interval: '1d' })
+    }],
+    [/^PUT \/api\/threads\/t3\/loop$/, body => {
+      assert.deepEqual(body, { prompt: 'check the build', intervalMs: 600000 })
+      // Alma sending no label makes the worker draw the clamped value itself.
+      return ok({ loop: loopReply('check the build', 600000), interval: '' })
+    }],
+    [/^PUT \/api\/threads\/none\/loop$/, body => {
+      assert.deepEqual(body, { prompt: 'nothing', intervalMs: 900000 })
+      return ok({ loop: loopReply('nothing', 900000) })
+    }],
+    [/^PUT \/api\/threads\/gone\/loop$/, () => ok({ error: 'Thread not found' }, 404)],
+    [/^PUT \/api\/threads\/bad\/loop$/, () => ok({ error: { code: 'bad_request', message: 'interval is invalid' } }, 400)],
+    [/^GET \/api\/todos$/, (_body, url) => {
+      const id = url.searchParams.get('threadId')
+      if (id === 'gone') return ok({ error: 'Thread not found' }, 404)
+      if (id === 'missing') return ok({})
+      return ok({ todos: todoRows })
+    }]
+  ])
+  const started = await entry.worker.request('alma.thread.loop.start', { threadId: 't1', prompt: '  check the build  ', intervalMs: 90000 }) as any
+  assert.equal(started.loop.active, true)
+  assert.equal(started.loop.prompt, 'check the build')
+  assert.equal(started.loop.intervalMs, 120000)
+  assert.equal(started.interval, '2m')
+  assert.deepEqual(
+    entry.calls.filter(call => call.path.startsWith('/api/threads/t1/')).map(call => `${call.method} ${call.path}`),
+    ['PUT /api/threads/t1/loop']
+  )
+  assert.equal((await entry.worker.request('alma.thread.loop.start', { threadId: 't2', prompt: 'check the build', intervalMs: 100_000_000 }) as any).loop.intervalMs, 86400000)
+  // No label from Alma: the clamped value is drawn (`600000` is ten whole minutes).
+  const fallback = await entry.worker.request('alma.thread.loop.start', { threadId: 't3', prompt: 'check the build', intervalMs: NaN }) as any
+  assert.equal(fallback.interval, '10m')
+  assert.equal(fallback.loop.intervalMs, 600000)
+  assert.equal((await entry.worker.request('alma.thread.loop.start', { threadId: 'none', prompt: 'nothing', intervalMs: 900000 }) as any).interval, '15m')
+  // The todos GET is encoded, capped at 100 rows, flattened, and counted by status.
+  const todos = await entry.worker.request('alma.thread.todos', { threadId: 't 1' }) as any
+  assert.equal(entry.calls.filter(call => call.path.startsWith('/api/todos')).at(-1)?.path, '/api/todos?threadId=t%201')
+  assert.equal(todos.todos.length, 100)
+  assert.equal(todos.total, 100)
+  assert.equal(todos.completed, 1)
+  assert.equal(todos.active, 1)
+  assert.equal(todos.todos[0].content, 'first line')
+  assert.equal(todos.todos[2].status, 'other')
+  assert.equal(todos.todos[3].content.length, 400)
+  // A 404 and a reply without a `todos` array are both an empty list, not an error.
+  assert.deepEqual(await entry.worker.request('alma.thread.todos', { threadId: 'gone' }), { todos: [], total: 0, completed: 0, active: 0 })
+  assert.deepEqual(await entry.worker.request('alma.thread.todos', { threadId: 'missing' }), { todos: [], total: 0, completed: 0, active: 0 })
+  // An empty prompt and Alma's own errors map like the other writes.
+  const before = entry.calls.length
+  assert.equal(
+    await entry.worker.request('alma.thread.loop.start', { threadId: 't1', prompt: '  ', intervalMs: 90000 }).catch((error: Error) => error.message),
+    '循环提示词不能为空'
+  )
+  assert.equal(entry.calls.length, before)
+  assert.equal(
+    await entry.worker.request('alma.thread.loop.start', { threadId: 'gone', prompt: 'x', intervalMs: 90000 }).catch((error: Error) => error.message),
+    '会话不存在或已被删除'
+  )
+  assert.equal(
+    await entry.worker.request('alma.thread.loop.start', { threadId: 'bad', prompt: 'x', intervalMs: 90000 }).catch((error: Error) => error.message),
+    'Alma 无法启动循环：interval is invalid'
+  )
+  // An invalid id makes zero requests for all three new requests.
+  const none = entry.calls.length
+  assert.equal(await entry.worker.request('alma.thread.goal.set', bad<{ threadId: string; condition: string }>({ threadId: 42, condition: 'x' })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.thread.loop.start', bad<{ threadId: string; prompt: string; intervalMs: number }>({ threadId: ' ', prompt: 'x', intervalMs: 60000 })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.equal(await entry.worker.request('alma.thread.todos', bad<{ threadId: string }>({ threadId: null })).catch((error: Error) => error.message), '会话 ID 不能为空')
+  assert.equal(entry.calls.length, none)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.thread.compact posts once and maps both a compaction and nothing to compact', async () => {
   const entry = await mount([
     ...catalogRoutes(),

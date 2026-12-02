@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.46.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.47.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -599,8 +599,8 @@ window, output reserve) and a **压缩上下文** button; the thread menu carrie
 Next to the context meter the composer hint shows a **运行** chip whenever the selected
 thread has something to watch: a run in progress, a diff, recent file writes, live subagents or
 missions, or a goal or loop. It reads **运行中 · 改动 N** while the thread is working and
-**运行 · 改动 N** once it is idle. Clicking it opens a small panel with up to seven sections,
-each dropped when empty:
+**运行 · 改动 N** once it is idle. Clicking it opens a small panel with up to eight sections,
+each dropped when empty except 目标 and 循环, which draw a creation form when there is neither:
 
 - **状态** — Alma's run state, plus a line for each non-zero counter (后台命令, 后台任务, 排队消息,
   待恢复, 目标循环) and `结束于 …` when the thread has ended.
@@ -610,30 +610,43 @@ each dropped when empty:
   line `第 N 次评估 · M tokens` follows, then the last evaluation's reason.
   **暂停目标** pauses a running goal and **继续目标** resumes a paused one, each in one click;
   **清除目标** needs two clicks — the first arms it and relabels it 确认清除目标, the second
-  clears it.
-- **循环** — the loop's prompt, `每 <interval> · 已运行 N 次` (the interval is Alma's
+  clears it. **修改条件** opens the condition in place as a textarea with **保存** / **取消**;
+  saving replaces the condition and starts no turn. A thread with no goal draws the same section
+  as a small form instead: a condition, the hint 设定后 Alma 会立即开始工作, and **设定目标** —
+  Alma creates the goal and starts working at once.
+- **循环** — a running loop's prompt, `每 <interval> · 已运行 N 次` (the interval is Alma's
   milliseconds as whole days, whole hours, else minutes: `1d`, `2h`, `30m`) and the stop reason
-  when there is one. **停止循环** needs two clicks, the first arming it as 确认停止循环. A loop
-  that is no longer running shows its interval and iterations read-only, with no stop button.
+  when there is one. **停止循环** needs two clicks, the first arming it as 确认停止循环. When no
+  loop is running the section draws a form instead: a prompt, a whole-number interval with a
+  分钟/小时 unit, and **启动循环**. Alma clamps the interval to whole minutes between one minute
+  and one day, the first run comes one interval later, and Alma stops the loop by itself after
+  seven days or 200 iterations. A value outside that range is refused before any request, with
+  间隔需在 1 分钟到 24 小时之间.
 - **文件改动** — the diff totals: `+additions −deletions，N 个文件`.
 - **最近写入** — the most recent file writes and edits, newest first (up to 20).
 - **正在运行的子代理** — live subagents with their task id and latest message (up to 10).
 - **任务编队** — missions with status, run counts and the latest agent (up to 5).
+- **待办** — Alma's own TodoWrite list, read-only and drawn last: `待办 N · 已完成 M`, one line per
+  todo with `✓` completed, `▶` in progress and `·` anything else. The plugin never writes it. A
+  failed read shows 待办读取失败 with a **重试** that asks only for the list again.
 
 The read is `alma.thread.activity`, one request that fans out to Alma's
 `GET /api/threads/:id/run-status` and `diff-stats` (both required) plus `file-writes`,
 `subagents/live`, `agent-crew`, `goal` and `loop` (best-effort — a failure there only empties that
-section). File content, edit strings and tool-call ids are never mapped into the reply. The panel
-polls every four seconds, and only while the thread is working, the popover is open, or the first
-read for the thread has not landed yet; an idle thread with a closed popover makes no requests. A
-failed read leaves the chip visible with the error and a **重试** button.
+section). File content, edit strings and tool-call ids are never mapped into the reply. A second
+request, `alma.thread.todos` (`GET /api/todos?threadId=…`), runs after it and draws 待办; its
+failure empties only that section, never the panel. The panel polls every four seconds, and only
+while the thread is working, the popover is open, or the first read for the thread has not landed
+yet; an idle thread with a closed popover makes no requests. A failed activity read leaves the
+chip visible with the error and a **重试** button.
 
-The three actions are the only writes here, and each re-reads the thread afterwards: pause and
-resume are one `alma.thread.goal.paused` request (`GET …/goal` first, because Alma requires the
-condition on the `PUT`; a thread with no goal is refused with 还没有目标), clearing is
-`alma.thread.goal.clear` (`DELETE …/goal`), and stopping is `alma.thread.loop.stop`
-(`DELETE …/loop`). None of them creates a goal or a loop. A successful write shows a short
-confirmation; a failed one shows Alma's error and leaves the panel as it was.
+The writes here re-read the thread afterwards: pause and resume are one `alma.thread.goal.paused`
+request (`GET …/goal` first, because Alma requires the condition on the `PUT`; a thread with no
+goal is refused with 还没有目标), clearing is `alma.thread.goal.clear` (`DELETE …/goal`), stopping
+is `alma.thread.loop.stop` (`DELETE …/loop`), **设定目标**/**修改条件** are `alma.thread.goal.set`
+(`PUT …/goal`, with `edit: true` for an edit), and **启动循环** is `alma.thread.loop.start`
+(`PUT …/loop`). A successful write shows a short confirmation; a failed one shows Alma's error and
+leaves the panel as it was.
 
 ### Usage statistics
 
@@ -1389,6 +1402,29 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.47.0 — set goals, start loops, read the todo list
+
+- The 运行 popover can now create what the previous version could only inspect. With no goal, 目标
+  carries an inline form (condition + 设定目标, hinting that Alma starts working immediately,
+  because `PUT …/goal` begins a turn). With a goal, **修改条件** opens the same textarea prefilled;
+  saving sends `{condition, edit: true}`, which replaces the condition and starts no turn.
+- With no running loop, 循环 carries a prompt, an interval number and a 分钟/小时 unit, and
+  **启动循环**; the interval is checked locally (1 minute–24 hours) and sent as milliseconds. Alma
+  rounds it to whole minutes, clamps it to that same range, fires the first time one interval
+  later, and stops the loop itself after 7 days or 200 iterations.
+- A new read-only **待办** section draws Alma's own TodoWrite list (`GET /api/todos?threadId=…`)
+  with ✓ / ▶ / · marks and `待办 N · 已完成 M`. It is a separate request from
+  `alma.thread.activity`, so a failure only empties that section, with its own 重试. The panel
+  never writes todos.
+- New requests: `alma.thread.goal.set`, `alma.thread.loop.start`, `alma.thread.todos`. The two
+  writes map 404 to 会话不存在或已被删除, keep Alma's message after a Chinese lead-in for a 400,
+  and refuse empty text before any request.
+- Drafts belong to the thread they were typed in: switching threads clears them, and the popover's
+  four-second re-render keeps the caret and scroll position while a form is being typed.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **177 tests**, `orca plugin
+  check plugin` valid for 0.47.0, `tsc` clean, the startup harness **34 checks** (goal create and
+  edit, loop start, todo rows and retry) and the live browser harness **30 checks**.
 
 ### 0.46.0 — goals and loops, visible and controllable
 
@@ -2995,7 +3031,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0` and `v0.45.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0` and `v0.46.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

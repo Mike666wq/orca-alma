@@ -563,6 +563,9 @@ export type AlmaThreadLoop = {
   stoppedAt: number | null
   stopReason: string
 }
+// One row of Alma's own TodoWrite list for a thread. The list belongs to the tool and is rewritten
+// during a turn; the panel only reads it. An unrecognised status is mapped to `other`.
+export type AlmaThreadTodo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'other' }
 export type AlmaThreadActivity = {
   threadId: string
   busy: boolean
@@ -983,6 +986,23 @@ export type AlmaRequests = {
   'alma.thread.goal.clear': { input: { threadId: string }; output: { cleared: string | null } }
   // Stop the thread's loop timer. Alma answers with the prompt it stopped, or null when none ran.
   'alma.thread.loop.stop': { input: { threadId: string }; output: { stopped: string | null } }
+  // Set a goal condition. With no active goal Alma creates the goal and starts a turn immediately;
+  // `edit` replaces the condition of an existing goal and starts no turn.
+  'alma.thread.goal.set': {
+    input: { threadId: string; condition: string; edit?: boolean }
+    output: { goal: AlmaThreadGoal | null; started: boolean }
+  }
+  // Start or overwrite the thread's loop. Alma clamps the interval to whole minutes between one
+  // minute and one day, and fires the first time one interval later.
+  'alma.thread.loop.start': {
+    input: { threadId: string; prompt: string; intervalMs: number }
+    output: { loop: AlmaThreadLoop | null; interval: string }
+  }
+  // Read-only: the rows of Alma's TodoWrite list for a thread, bounded and counted by the worker.
+  'alma.thread.todos': {
+    input: { threadId: string }
+    output: { todos: AlmaThreadTodo[]; total: number; completed: number; active: number }
+  }
   // What Alma's own usage screen totals for a period, narrowed to the numbers the panel draws.
   'alma.usage': { input: { period: AlmaUsagePeriod }; output: AlmaUsage }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }

@@ -253,6 +253,14 @@ textarea::placeholder, input::placeholder { color: var(--muted); }
 .activity-action:hover:not(:disabled) { background: var(--hover); }
 .activity-action:disabled { opacity: .55; }
 .activity-action.armed, .activity-action.activity-danger.armed { color: var(--danger); border-color: currentColor; }
+/* The goal and loop forms: one compact textarea, a row of controls, and a hint. */
+.activity-form { display: grid; gap: 4px; padding: 2px 4px 4px; }
+.activity-form textarea { width: 100%; box-sizing: border-box; min-height: 46px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font: inherit; font-size: 11px; line-height: 1.45; resize: vertical; }
+.activity-form textarea:focus, .activity-form input:focus, .activity-form select:focus { outline: none; border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); }
+.activity-form-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.activity-form-row input, .activity-form-row select { padding: 3px 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); color: var(--ink); font-size: 11px; }
+.activity-form-row input[type="number"] { width: 52px; }
+.activity-hint { padding: 0 1px; color: var(--muted); font-size: 10px; line-height: 1.4; }
 .composer-hint span { padding: 0 3px; }
 
 /* Attachments: chips above the draft, and the path popover that adds them. */
