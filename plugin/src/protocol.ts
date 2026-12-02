@@ -688,6 +688,16 @@ export type AlmaUsage = {
   pricingReady: boolean
 }
 
+// Alma's prompt-compression totals: tokens it saved by compacting tool results before the model saw
+// them, over the whole ledger. `available` is false when Alma's stats store is not running.
+export type AlmaPromptSavings = {
+  available: boolean; savedTokens: number; runs: number; toolCalls: number
+}
+// Alma's command-output compression totals, over the whole ledger.
+export type AlmaRuntimeSavings = {
+  available: boolean; savedTokens: number; commands: number; averagePercent: number
+}
+
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -1099,6 +1109,9 @@ export type AlmaRequests = {
   }
   // What Alma's own usage screen totals for a period, narrowed to the numbers the panel draws.
   'alma.usage': { input: { period: AlmaUsagePeriod }; output: AlmaUsage }
+  // Alma's lifetime compression savings: prompt compression and command-output compression, each
+  // best-effort and unavailable when its stats store is not running.
+  'alma.savings': { input: Record<string, never>; output: { prompt: AlmaPromptSavings; runtime: AlmaRuntimeSavings } }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

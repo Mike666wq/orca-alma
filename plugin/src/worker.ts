@@ -22,9 +22,9 @@ import type {
   AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
-  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
-  AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
+  AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -1682,6 +1682,49 @@ function mapUsage(period: AlmaUsagePeriod, data: any): AlmaUsage {
 async function getUsage(base: string, period: AlmaUsagePeriod): Promise<AlmaUsage> {
   const data = await api<any>(base, `/api/usage/stats?period=${encodeURIComponent(period)}`, 'GET', undefined, 15000)
   return mapUsage(period, data)
+}
+
+// Alma's lifetime compression savings, drawn under the usage dialog. Both stats reads are extras: a
+// failed request or a reply of the wrong shape contributes a zeroed, unavailable side, and neither
+// ever fails the whole read. They are lifetime totals, so the period switch never re-reads them.
+function unavailablePromptSavings(): AlmaPromptSavings {
+  return { available: false, savedTokens: 0, runs: 0, toolCalls: 0 }
+}
+
+function unavailableRuntimeSavings(): AlmaRuntimeSavings {
+  return { available: false, savedTokens: 0, commands: 0, averagePercent: 0 }
+}
+
+function mapPromptSavings(data: any): AlmaPromptSavings {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailablePromptSavings()
+  return {
+    available: data.available === true,
+    savedTokens: activityCount(data.totalSavedTokens),
+    runs: activityCount(data.totalRuns),
+    toolCalls: activityCount(data.totalToolCalls)
+  }
+}
+
+function mapRuntimeSavings(data: any): AlmaRuntimeSavings {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailableRuntimeSavings()
+  const summary = data.summary && typeof data.summary === 'object' && !Array.isArray(data.summary) ? data.summary : {}
+  const raw = Number(summary.avgSavingsPct)
+  // One decimal at most, and never a negative or a non-number: the meta line shows it as a percent.
+  const averagePercent = Number.isFinite(raw) && raw >= 0 ? Math.round(raw * 10) / 10 : 0
+  return {
+    available: data.available === true,
+    savedTokens: activityCount(summary.totalSavedTokens),
+    commands: activityCount(summary.totalCommands),
+    averagePercent
+  }
+}
+
+async function getSavings(base: string): Promise<{ prompt: AlmaPromptSavings; runtime: AlmaRuntimeSavings }> {
+  const [promptReply, runtimeReply] = await Promise.all([
+    api<any>(base, '/api/ptc/stats').catch(() => null),
+    api<any>(base, '/api/rtk/stats').catch(() => null)
+  ])
+  return { prompt: mapPromptSavings(promptReply), runtime: mapRuntimeSavings(runtimeReply) }
 }
 
 // Alma's background orchestration: its personal runtime's runs and the actions waiting for approval.
@@ -4910,6 +4953,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!usagePeriods.has(period)) throw new Error(`用量周期无效：${text(period) || '（空）'}`)
     return getUsage(base, period)
   })
+  // Alma's lifetime compression savings for the usage dialog's 节省 section. Both reads are
+  // best-effort, so this request resolves even when Alma's stats stores are not running.
+  orca.panels.handle('alma.savings', async () => getSavings(await baseUrl(orca)))
 
   orca.panels.handle('alma.approvals', async () => {
     const base = await baseUrl(orca)

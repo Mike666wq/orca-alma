@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "alma-console",
   "name": "Alma Console",
-  "version": "0.53.0",
+  "version": "0.54.0",
   "description": "Browse Alma projects, read and continue chats, choose models and track runs in an Orca sidebar or editor tab.",
   "engines": {
     "orca": ">=1.4.276"

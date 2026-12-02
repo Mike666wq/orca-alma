@@ -5707,3 +5707,87 @@ test('alma.usage reads one period, names each slice, and never trusts a missing 
   assert.equal(await entry.worker.request('alma.usage', bad<{ period: 'day' }>({ period: 'forever' })).catch((error: Error) => error.message), '用量周期无效：forever')
   assert.deepEqual(entry.worker.refusals, [])
 })
+
+test('alma.savings reads both stats stores and maps each lifetime total', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/ptc\/stats$/, () => ok({
+      available: true, totalRuns: 190, totalToolCalls: 1117,
+      totalResultTokens: 100, totalStdoutTokens: 20, totalSavedTokens: 1826447,
+      daily: [{ date: '2026-12-01', runs: 3, toolCalls: 4, savedTokens: 5 }], updatedAt: '2026-12-03T00:00:00.000Z'
+    })],
+    [/^GET \/api\/rtk\/stats$/, () => ok({
+      available: true,
+      summary: { totalCommands: 80, totalInputTokens: 1000, totalOutputTokens: 200, totalSavedTokens: 52933, avgSavingsPct: 27.21, totalTimeMs: 1, avgTimeMs: 1 },
+      daily: []
+    })]
+  ])
+  const savings = await entry.worker.request('alma.savings', {})
+  assert.deepEqual(savings, {
+    prompt: { available: true, savedTokens: 1826447, runs: 190, toolCalls: 1117 },
+    // 27.21 rounds to one decimal; both stats routes are read, in order, exactly once.
+    runtime: { available: true, savedTokens: 52933, commands: 80, averagePercent: 27.2 }
+  })
+  const paths = entry.calls.map(call => call.path)
+  assert.equal(paths.filter(path => path === '/api/ptc/stats').length, 1)
+  assert.equal(paths.filter(path => path === '/api/rtk/stats').length, 1)
+  assert.ok(paths.indexOf('/api/ptc/stats') < paths.indexOf('/api/rtk/stats'))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.savings coerces counters and only trusts an exact true', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/ptc\/stats$/, () => ok({
+      // A truthy-but-not-true `available`, negative and numeric-string counters.
+      available: 'yes', totalRuns: -5, totalToolCalls: '1117', totalSavedTokens: '1826447'
+    })],
+    [/^GET \/api\/rtk\/stats$/, () => ok({
+      available: 1,
+      summary: { totalCommands: '-80', totalSavedTokens: 'abc', avgSavingsPct: -3 }
+    })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.savings', {}), {
+    prompt: { available: false, savedTokens: 1826447, runs: 0, toolCalls: 1117 },
+    runtime: { available: false, savedTokens: 0, commands: 0, averagePercent: 0 }
+  })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.savings degrades one side at a time and never fails on a bad reply', async () => {
+  const prompt = { available: true, totalRuns: 3, totalToolCalls: 9, totalSavedTokens: 700 }
+  const runtime = { available: true, summary: { totalCommands: 4, totalSavedTokens: 120, avgSavingsPct: 12.34 } }
+  // A failed prompt read leaves the runtime side intact.
+  const promptFailed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/ptc\/stats$/, () => ok({ error: 'ptc store not running' }, 500)],
+    [/^GET \/api\/rtk\/stats$/, () => ok(runtime)]
+  ])
+  assert.deepEqual(await promptFailed.worker.request('alma.savings', {}), {
+    prompt: { available: false, savedTokens: 0, runs: 0, toolCalls: 0 },
+    runtime: { available: true, savedTokens: 120, commands: 4, averagePercent: 12.3 }
+  })
+  assert.deepEqual(promptFailed.worker.refusals, [])
+  // A failed runtime read is symmetric.
+  const runtimeFailed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/ptc\/stats$/, () => ok(prompt)],
+    [/^GET \/api\/rtk\/stats$/, () => ok({ error: 'rtk store not running' }, 500)]
+  ])
+  assert.deepEqual(await runtimeFailed.worker.request('alma.savings', {}), {
+    prompt: { available: true, savedTokens: 700, runs: 3, toolCalls: 9 },
+    runtime: { available: false, savedTokens: 0, commands: 0, averagePercent: 0 }
+  })
+  assert.deepEqual(runtimeFailed.worker.refusals, [])
+  // Both failing still resolves to two unavailable shapes, and an array is not an object either.
+  const bothFailed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/ptc\/stats$/, () => ok([])],
+    [/^GET \/api\/rtk\/stats$/, () => ok({ error: 'nope' }, 500)]
+  ])
+  assert.deepEqual(await bothFailed.worker.request('alma.savings', {}), {
+    prompt: { available: false, savedTokens: 0, runs: 0, toolCalls: 0 },
+    runtime: { available: false, savedTokens: 0, commands: 0, averagePercent: 0 }
+  })
+  assert.deepEqual(bothFailed.worker.refusals, [])
+})

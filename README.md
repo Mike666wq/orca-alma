@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.53.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.54.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -776,6 +776,14 @@ switch (`GET /api/usage/stats?period=…`); nothing is cached between opens.
   and would answer all-time, so an invalid one is refused in the panel instead. Every number
   is coerced to a non-negative number, so a missing field cannot reach the frame as
   `undefined`.
+- **节省** follows the model bars with what Alma's own compression saved: **提示压缩** comes from
+  `GET /api/ptc/stats` (tokens saved by compacting tool results before the model saw them) and
+  **命令压缩** from `GET /api/rtk/stats` (tokens saved from command output). Both are lifetime
+  totals over the whole ledger, so unlike the rest of the dialog they do not follow the period
+  switch. Each row shows the tokens saved and its own counters — runs and tool calls for prompt
+  compression, commands and the average percent saved for command compression. Each read is
+  best-effort: a store that is not running simply hides that row, and a failed read hides the
+  whole section rather than showing an error.
 
 ### Prompt library
 
@@ -1510,6 +1518,24 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.54.0 — token savings in the usage dialog
+
+- The 用量 dialog gains a **节省** section after the model bars: **提示压缩** (tokens Alma saved by
+  compacting tool results before the model saw them) and **命令压缩** (tokens saved from command
+  output), each with the tokens saved and its own counters — runs and tool calls, or commands and
+  the average percent saved. Both are lifetime totals, so unlike the rest of the dialog they do not
+  follow the period switch, and the switch never re-reads them.
+- New request: `alma.savings` reads `GET /api/ptc/stats` and `GET /api/rtk/stats`, both
+  best-effort — a failed or malformed reply leaves that side `available: false` with zeroed
+  counters and never fails the request. `available` is trusted only when Alma sends an exact
+  `true`; counters are coerced, and the RTK average is rounded to one decimal.
+- A failed savings read simply hides the section; the usage totals and their own error are
+  untouched.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **190 tests**, `orca plugin
+  check plugin` valid for 0.54.0, `tsc` clean, the startup harness **38 checks** (the extended
+  `usage` mode covers both savings rows, their numbers, the period switch not re-reading them and
+  a failed read hiding the section) and the live browser harness **30 checks**.
 
 ### 0.53.0 — the rearview ledger
 
@@ -3258,7 +3284,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0` and `v0.52.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0` and `v0.53.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

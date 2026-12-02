@@ -58,7 +58,8 @@ const state = {
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
   // The usage dialog: Alma's own totals for the chosen period. Read on every open, never persisted.
-  usageDialog: { period: 'week', usage: null, loading: false, error: '' },
+  // `savings` is Alma's lifetime compression totals, an extra read that never fails the dialog.
+  usageDialog: { period: 'week', usage: null, savings: null, loading: false, error: '' },
   // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
@@ -2815,6 +2816,7 @@ function renderUsage() {
   for (const button of document.querySelectorAll('#usage-dialog .usage-periods button')) {
     button.setAttribute('aria-pressed', String(button.dataset.period === dialogState.period))
   }
+  renderSavings()
   if (!usage) {
     $('usage-summary').textContent = dialogState.loading ? '正在读取…' : ''
     return
@@ -2850,6 +2852,37 @@ function renderUsage() {
     : [make('div', '这个周期还没有记录', 'nav-empty')]))
 }
 
+// The 节省 section: Alma's lifetime compression totals. It is an extra, so it is hidden whenever
+// neither side is available, and it is drawn from the cached answer the period switch never re-reads.
+function renderSavings() {
+  const savings = state.usageDialog.savings
+  const section = $('usage-savings-section')
+  const prompt = savings?.prompt
+  const runtime = savings?.runtime
+  const rows = []
+  if (prompt?.available) {
+    rows.push(savingsRow('提示压缩', `节省 ${formatTokens(prompt.savedTokens)} tokens`, `${prompt.runs} 次运行 · ${prompt.toolCalls} 次工具调用`))
+  }
+  if (runtime?.available) {
+    rows.push(savingsRow(
+      '命令压缩',
+      `节省 ${formatTokens(runtime.savedTokens)} tokens`,
+      `${runtime.commands} 条命令 · ${runtime.averagePercent ? `平均节省 ${runtime.averagePercent}%` : '平均节省 —'}`
+    ))
+  }
+  section.hidden = !rows.length
+  $('usage-savings').replaceChildren(...rows)
+}
+
+function savingsRow(name, value, meta) {
+  const row = make('div', '', 'usage-savings-row')
+  row.setAttribute('role', 'listitem')
+  const head = make('div', '', 'usage-model-head')
+  head.append(make('span', name, 'usage-savings-name'), make('span', value, 'usage-savings-value'))
+  row.append(head, make('span', meta, 'usage-savings-meta'))
+  return row
+}
+
 async function loadUsage(period = state.usageDialog.period) {
   const dialogState = state.usageDialog
   dialogState.period = period
@@ -2875,13 +2908,29 @@ async function loadUsage(period = state.usageDialog.period) {
 function openUsageDialog() {
   const dialogState = state.usageDialog
   dialogState.usage = null
+  dialogState.savings = null
   dialogState.error = ''
   renderUsage()
   if (!usageDialog.open) usageDialog.showModal()
   void loadUsage(dialogState.period)
+  void loadSavings()
+}
+
+// Alma's lifetime compression totals for the 节省 section. It is an extra read, so a failure leaves
+// `savings` null and hides the section; it never touches the usage totals or their error.
+async function loadSavings() {
+  const dialogState = state.usageDialog
+  try {
+    const savings = await call('alma.savings')
+    dialogState.savings = savings
+  } catch {
+    dialogState.savings = null
+  }
+  renderSavings()
 }
 
 function closeUsageDialog() {
+  state.usageDialog.savings = null
   usageDialog.close()
   $('open-usage').focus()
 }

@@ -532,6 +532,16 @@ const shim = (mode, config = {}) => `(() => {
         ` : ''}
         ${mode === 'usage' ? `
         if (name === 'alma.models') return []
+        // Alma's lifetime compression totals. The two numbers are deliberately distinctive so the
+        // check can tell the rendered rows from any other text, and a flag makes the read fail.
+        if (name === 'alma.savings') {
+          window.__smoke.savingsReads = (window.__smoke.savingsReads || 0) + 1
+          if (window.__smoke.savingsFails) throw new Error('烟雾测试：节省读取失败')
+          return {
+            prompt: { available: true, savedTokens: 1826447, runs: 190, toolCalls: 1117 },
+            runtime: { available: true, savedTokens: 52933, commands: 80, averagePercent: 27.2 }
+          }
+        }
         if (name === 'alma.usage') {
           const period = input?.period
           if (period === 'year') return {
@@ -3185,9 +3195,29 @@ async function checkUsage() {
     if ((await page.textContent('#usage-chart-heading')) !== '每月用量') return fail('the year chart still says 每天')
     const november = await page.locator('#usage-chart .usage-bar').last().getAttribute('title')
     if (!november?.startsWith('2026 年 11 月') || !november.includes('1.9B tokens')) return fail(`the last month column is ${november}`)
+    // The 节省 section draws one row per available side, with its own lifetime numbers.
+    const savingsDrawn = await page.waitForFunction(() => !document.querySelector('#usage-savings-section')?.hidden
+      && document.querySelectorAll('#usage-savings .usage-savings-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!savingsDrawn) return fail('the savings section did not draw both rows')
+    const savingsNames = await page.locator('#usage-savings .usage-savings-name').allTextContents()
+    if (savingsNames.join(',') !== '提示压缩,命令压缩') return fail(`the savings rows are ${savingsNames.join(',')}`)
+    const savingsValues = await page.locator('#usage-savings .usage-savings-value').allTextContents()
+    if (savingsValues.join(',') !== '节省 1.8M tokens,节省 53K tokens') return fail(`the savings values are ${savingsValues.join(',')}`)
+    const savingsMetas = await page.locator('#usage-savings .usage-savings-meta').allTextContents()
+    if (savingsMetas.join('|') !== '190 次运行 · 1117 次工具调用|80 条命令 · 平均节省 27.2%') return fail(`the savings metas are ${savingsMetas.join('|')}`)
+    // Switching the period keeps the section and never re-reads the lifetime totals.
+    const savingsReads = await page.evaluate(() => window.__smoke.savingsReads)
+    if (savingsReads !== 1) return fail(`savings were read ${savingsReads} times before the switch`)
     await page.click('#close-usage')
     if (await page.locator('#usage-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: totals, daily columns, model bars and the period switch reach the worker`)
+    // A failed savings read hides the section while the usage totals still draw.
+    await page.evaluate(() => { window.__smoke.savingsFails = true })
+    await page.click('#open-usage')
+    const totalsAgain = await page.waitForFunction(() => document.querySelector('#usage-tokens')?.textContent === '2.6B', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!totalsAgain) return fail('the usage totals did not draw when the savings read failed')
+    if (!(await page.evaluate(() => document.querySelector('#usage-savings-section').hidden))) return fail('the savings section stayed visible after a failed read')
+    await page.click('#close-usage')
+    console.log(`ok    ${label}: totals, daily columns, model bars, the period switch and the savings section reach the worker`)
   } finally {
     if (errors.length) {
       failed = true
