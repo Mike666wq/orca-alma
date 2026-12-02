@@ -46,9 +46,13 @@ const state = {
   // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
-  // Alma's background runtime as an agent: what it is running, what waits for an approval, and
-  // today's budget. Re-read while the dialog is open; the dispatch form keeps what was typed.
-  orchestrationDialog: { data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '' },
+  // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
+  // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
+  // was typed.
+  orchestrationDialog: {
+    data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '',
+    routines: null, routineLoading: false, routineError: '', routineBusy: '', routineConfirm: '', routineHistory: {}
+  },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -1282,9 +1286,82 @@ function approvalRow(approval) {
   return row
 }
 
+function routineRunRow(job, run) {
+  const row = button('', 'routine-run', () => void openRoutineThread(job, run))
+  row.disabled = !run.threadId
+  row.title = run.threadId ? '在 Alma 中打开这次运行的会话' : ''
+  const moment = [formatMoment(run.startedAt), formatDuration(run)].filter(Boolean).join(' · ') || '时间未知'
+  row.append(make('span', moment, 'routine-run-time'))
+  row.append(make('span', run.result || run.error || '没有结果', 'routine-run-result'))
+  return row
+}
+
+function routineHistory(job) {
+  const entry = state.orchestrationDialog.routineHistory[job.id]
+  const box = make('div', '', 'routine-history')
+  box.setAttribute('role', 'list')
+  if (!entry || entry.loading) {
+    box.append(make('div', '正在读取历史…', 'nav-empty'))
+  } else if (entry.error) {
+    box.append(make('div', entry.error, 'routine-error'))
+  } else if (!entry.runs.length) {
+    box.append(make('div', '还没有运行记录。', 'nav-empty'))
+  } else {
+    box.append(...entry.runs.map(run => routineRunRow(job, run)))
+  }
+  return box
+}
+
+function routineRow(job) {
+  const dialogState = state.orchestrationDialog
+  const item = make('div', '', 'routine-item')
+  const row = make('div', '', 'routine-row')
+  row.setAttribute('role', 'listitem')
+  const status = make('span', job.enabled ? '启用' : '停用', 'routine-status')
+  status.dataset.state = job.enabled ? 'on' : 'off'
+  const main = make('div', '', 'routine-main')
+  main.append(make('span', job.name, 'routine-name'))
+  const schedule = [job.schedule || job.scheduleType]
+  if (job.nextRunAt) schedule.push(`下次 ${formatMoment(job.nextRunAt)}`)
+  main.append(make('span', schedule.filter(Boolean).join(' · '), 'routine-meta'))
+  if (job.lastResult) main.append(make('span', job.lastResult, 'routine-detail'))
+  const actions = make('div', '', 'routine-actions')
+  const confirming = dialogState.routineConfirm === job.id
+  const history = button('历史', 'run-action', () => void toggleRoutineHistory(job))
+  const start = button(confirming ? '确认运行' : '运行', 'run-action', () => void requestRunRoutine(job))
+  if (confirming) start.dataset.confirm = 'true'
+  const toggle = button(job.enabled ? '停用' : '启用', 'run-action', () => void toggleRoutine(job))
+  for (const action of [history, start, toggle]) action.disabled = !!dialogState.routineBusy
+  actions.append(history, start, toggle)
+  row.append(status, main, actions)
+  item.append(row)
+  // The history stays inside the routine's own row, so a long list never hides which job it belongs to.
+  if (dialogState.routineHistory[job.id]?.open) item.append(routineHistory(job))
+  return item
+}
+
+function renderRoutines() {
+  const dialogState = state.orchestrationDialog
+  const data = dialogState.routines
+  $('routines-heading').textContent = data ? `例行 · ${data.jobs.length}` : '例行'
+  const children = []
+  if (dialogState.routineError) children.push(make('div', dialogState.routineError, 'routine-error'))
+  if (!data) {
+    if (!dialogState.routineError) children.push(make('div', dialogState.routineLoading ? '正在读取…' : '', 'nav-empty'))
+  } else if (!data.jobs.length) {
+    children.push(make('div', '还没有例行任务。在 Alma 里添加后会出现在这里。', 'nav-empty'))
+  } else {
+    children.push(...data.jobs.map(routineRow))
+  }
+  $('routines-list').replaceChildren(...children)
+}
+
 function renderOrchestration() {
   const dialogState = state.orchestrationDialog
   const data = dialogState.data
+  // Routines load on their own schedule (open, refresh, after a write), so they draw before the
+  // orchestration read has an answer.
+  renderRoutines()
   $('orchestration-error').textContent = dialogState.error
   $('orchestration-error').hidden = !dialogState.error
   $('dispatch-error').textContent = dialogState.dispatchError
@@ -1336,6 +1413,27 @@ async function loadOrchestration({ quiet = false } = {}) {
   }
 }
 
+// Routines change slowly, so they are read on open, on the refresh button and after a write, never by
+// the four-second poll the runs use.
+async function loadRoutines({ quiet = false } = {}) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineLoading) return
+  dialogState.routineLoading = true
+  if (!quiet) {
+    dialogState.routineError = ''
+    renderRoutines()
+  }
+  try {
+    dialogState.routines = await call('alma.routines')
+    dialogState.routineError = ''
+  } catch (error) {
+    dialogState.routineError = errorText(error)
+  } finally {
+    dialogState.routineLoading = false
+    renderRoutines()
+  }
+}
+
 let orchestrationPoll = 0
 function stopOrchestrationPoll() {
   if (!orchestrationPoll) return
@@ -1354,10 +1452,13 @@ function openOrchestrationDialog() {
   const dialogState = state.orchestrationDialog
   dialogState.dispatchError = ''
   dialogState.confirmStop = ''
+  dialogState.routineConfirm = ''
+  dialogState.routineHistory = {}
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
+  void loadRoutines()
   startOrchestrationPoll()
   $('dispatch-task').focus()
 }
@@ -1366,6 +1467,7 @@ function closeOrchestrationDialog() {
   if (state.orchestrationDialog.sending) return
   stopOrchestrationPoll()
   state.orchestrationDialog.confirmStop = ''
+  state.orchestrationDialog.routineConfirm = ''
   orchestrationDialog.close()
   $('open-orchestration').focus()
 }
@@ -1472,6 +1574,89 @@ async function openRunThread(run) {
     showFeedback(`已在 Alma 中打开「${run.title}」`)
   } catch (error) {
     state.orchestrationDialog.error = errorText(error)
+    renderOrchestration()
+  }
+}
+
+async function toggleRoutineHistory(job) {
+  const dialogState = state.orchestrationDialog
+  const entry = dialogState.routineHistory[job.id]
+  if (entry?.open && entry.runs) {
+    entry.open = false
+    renderRoutines()
+    return
+  }
+  if (entry?.runs && !entry.open) {
+    entry.open = true
+    renderRoutines()
+    return
+  }
+  dialogState.routineHistory[job.id] = { open: true, loading: true, error: '', runs: [] }
+  renderRoutines()
+  try {
+    const runs = await call('alma.routine.runs', { id: job.id, limit: 10 })
+    dialogState.routineHistory[job.id] = { open: true, loading: false, error: '', runs }
+  } catch (error) {
+    dialogState.routineHistory[job.id] = { open: true, loading: false, error: errorText(error), runs: [] }
+  }
+  renderRoutines()
+}
+
+async function toggleRoutine(job) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineBusy) return
+  dialogState.routineBusy = job.id
+  dialogState.routineConfirm = ''
+  dialogState.routineError = ''
+  renderOrchestration()
+  try {
+    const updated = await call('alma.routine.toggle', { id: job.id, enabled: !job.enabled })
+    if (dialogState.routines) {
+      dialogState.routines = { jobs: dialogState.routines.jobs.map(item => item.id === updated.id ? updated : item) }
+    }
+    showFeedback(updated.enabled ? `已启用「${updated.name}」` : `已停用「${updated.name}」`)
+    await loadRoutines({ quiet: true })
+  } catch (error) {
+    dialogState.routineError = errorText(error)
+  } finally {
+    dialogState.routineBusy = ''
+    renderOrchestration()
+  }
+}
+
+async function requestRunRoutine(job) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.routineBusy) return
+  // Two clicks: the first arms the row, the second asks Alma to run it now. A sandboxed frame
+  // cannot show a confirm dialog.
+  if (dialogState.routineConfirm !== job.id) {
+    dialogState.routineConfirm = job.id
+    renderOrchestration()
+    return
+  }
+  dialogState.routineConfirm = ''
+  dialogState.routineBusy = job.id
+  dialogState.routineError = ''
+  renderOrchestration()
+  try {
+    await call('alma.routine.run', { id: job.id })
+    showFeedback(`已开始运行「${job.name}」`)
+    await loadRoutines({ quiet: true })
+  } catch (error) {
+    dialogState.routineError = errorText(error)
+  } finally {
+    dialogState.routineBusy = ''
+    renderOrchestration()
+  }
+}
+
+async function openRoutineThread(job, run) {
+  if (!run.threadId) return
+  try {
+    await call('alma.thread.open', { threadId: run.threadId })
+    showFeedback(`已在 Alma 中打开「${job.name}」的运行会话`)
+  } catch (error) {
+    state.orchestrationDialog.routineError = errorText(error)
     renderOrchestration()
   }
 }
@@ -2695,7 +2880,7 @@ promptsDialog.addEventListener('cancel', event => {
 })
 $('open-orchestration').onclick = openOrchestrationDialog
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => void loadOrchestration()
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines() }
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
@@ -2707,6 +2892,7 @@ orchestrationDialog.addEventListener('cancel', event => { if (state.orchestratio
 orchestrationDialog.addEventListener('close', () => {
   stopOrchestrationPoll()
   state.orchestrationDialog.confirmStop = ''
+  state.orchestrationDialog.routineConfirm = ''
 })
 $('close-project').onclick = closeProjectDialog
 $('tab-card').onclick = () => { setProjectTab('card'); renderProjectAgents() }

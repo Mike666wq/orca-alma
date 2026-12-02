@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.15.0 in this source tree and installed on the development Mac with Orca 1.4.284.**
+**Status: 0.16.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -45,6 +45,7 @@ contain Alma; it only talks to it.
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
+| Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Three tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), and Alma's agents (discovered coding CLIs and managed profiles, with run counts). See [Project card and run configuration](#project-card-and-run-configuration). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
@@ -454,6 +455,28 @@ seconds while it is open; nothing is cached after it closes.
 - A dispatch or stop is shown immediately and then confirmed by a quiet refresh, because the
   four-second poll may be in flight when the write lands.
 
+### Routines
+
+The same **编排** dialog lists Alma's cron jobs above the background runs, under **例行**. One
+read — `GET /api/cron/jobs` — becomes `alma.routines`. Jobs are sorted enabled first, then by
+name; a job without an id or a name is dropped, and `payload` (the person's own prompt text)
+never leaves the worker.
+
+- Each row shows `启用` / `停用`, the name, the raw cron expression with `下次 …` when Alma has
+  a next run, and the last result clamped to two lines.
+- **历史** expands up to ten runs inline under the row: start time, duration, and Alma's result
+  label (`result` or `error`, shown as-is). Clicking a run opens the conversation it used
+  (`alma.thread.open`) when Alma recorded one.
+- **运行** takes two clicks, like stopping a background run. Before posting
+  `POST /api/cron/jobs/:id/run` the worker checks the job with `GET /api/cron/jobs/:id`, then
+  fires the POST without awaiting it and answers at once — Alma keeps that request open for the
+  whole run, which can take minutes.
+- **停用** / **启用** posts the one field Alma writes (`POST /api/cron/jobs/:id/toggle` with
+  `{enabled}`) and re-reads the list.
+- Routines are read when the dialog opens, on the refresh button and after each write; they are
+  not part of the four-second poll, because they change slowly. A 404 reads as "this routine is
+  gone", and a 503 as Alma's cron service not being started.
+
 ### Right panel fallback
 
 The **Alma** panel (bot icon in the right-sidebar activity bar) runs the identical
@@ -515,6 +538,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       GET  /api/prompts   POST /api/prompts   PUT /api/prompts/:id   DELETE /api/prompts/:id
         │       GET  /api/personal · /api/personal/runs?limit=20
         │       POST /api/personal/dispatch · /api/personal/stop · /api/personal/approvals/:id
+        │       GET  /api/cron/jobs · /api/cron/jobs/:id · /api/cron/jobs/:id/runs?limit=10
+        │       POST /api/cron/jobs/:id/toggle · /api/cron/jobs/:id/run
         │       GET  /api/handoff/tool-approvals · POST /api/handoff/tool-approvals
         │       GET  /api/handoff/user-questions · POST /api/handoff/user-questions
         │       POST /api/threads · /api/threads/:id/send · /api/workspaces        PUT /api/threads/:id · /api/threads/:id/sidebar-pin
@@ -668,6 +693,29 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.16.0 — routines
+
+- **例行** inside the **编排** dialog lists Alma's cron jobs beside the background runs: an
+  enabled/disabled chip, the job's name and raw cron expression (with `下次 …` when Alma has a
+  next run), its last result in two lines, an inline history of up to ten runs (start time,
+  duration, Alma's result label, and a click that opens the run's conversation), a two-click
+  **运行**, and **停用** / **启用**.
+- New worker requests: `alma.routines` (`GET /api/cron/jobs`), `alma.routine.toggle`
+  (`POST /api/cron/jobs/:id/toggle` with `{enabled}`), `alma.routine.run`
+  (`GET /api/cron/jobs/:id`, then an unawaited `POST /api/cron/jobs/:id/run`) and
+  `alma.routine.runs` (`GET /api/cron/jobs/:id/runs?limit=1..50`, default 10). The worker drops a
+  job without an id or a name, never exposes `payload`, treats a missing `enabled` as enabled,
+  sorts enabled jobs first and then by name, maps 404 and 503 to their own Chinese messages, and
+  validates the id, the boolean and the limit.
+- Verified 2026-12-02 from this worktree: 63 plugin tests passed (four new: the list with
+  coercion, row dropping, no payload and the sort; toggle's body plus the 404/503/validation
+  paths; run-now answering while its run POST never resolves; and history mapping with the limit
+  clamp). TypeScript reported zero errors. `orca plugin check` was valid with no errors or
+  warnings. All nineteen startup checks passed, including a new one that proves the list renders,
+  toggle posts `{id, enabled}`, run takes two clicks, history expands, and a history row opens its
+  thread. The live browser smoke run was not run from this worktree; the coordinator runs it after
+  merge.
 
 ### 0.15.0 — orchestration
 
@@ -1109,7 +1157,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0` and `v0.15.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0` and `v0.16.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

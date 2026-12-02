@@ -407,6 +407,23 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .run-action:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .run-action[data-confirm="true"] { color: var(--danger); font-weight: 600; }
 .approval-allow { color: var(--accent); }
+/* Routines: Alma's cron jobs beside the background runs, with an inline history under each row. */
+.routines-list { display: grid; gap: 3px; }
+.routine-item { border: 1px solid transparent; border-radius: 8px; }
+.routine-item:hover { border-color: var(--line); background: var(--hover); }
+.routine-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 7px; padding: 6px 4px 6px 6px; }
+.routine-status { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+.routine-status[data-state="on"] { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.routine-main { flex: 1 1 170px; min-width: 0; display: grid; gap: 1px; }
+.routine-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.routine-meta { color: var(--muted); font-size: 10px; overflow-wrap: anywhere; }
+.routine-detail { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.routine-actions { flex: none; display: flex; gap: 3px; margin-left: auto; }
+.routine-error { color: var(--danger); font-size: 11px; overflow-wrap: anywhere; }
+.routine-history { display: grid; gap: 2px; margin: 0 6px 5px 20px; padding-left: 7px; border-left: 1px solid var(--line); }
+.routine-run { display: flex; gap: 6px; align-items: baseline; padding: 3px 4px; border-radius: 5px; text-align: left; background: none; color: inherit; font-size: 10.5px; }
+.routine-run-time { flex: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.routine-run-result { min-width: 0; overflow-wrap: anywhere; }
 
 @media (max-width: 630px) {
   .narrow { display: grid; }

@@ -8,6 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
   AlmaRun, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
@@ -730,6 +731,89 @@ async function decidePersonalApproval(base: string, id: string, approve: boolean
   await api<any>(base, `/api/personal/approvals/${encodeURIComponent(id)}`, 'POST', { decision: approve ? 'approve' : 'deny' }).catch((error: unknown) => {
     throw missing(error) ? new Error('这条批准请求不存在或已经处理') : error
   })
+}
+
+// Alma's cron jobs: the scheduled agents its own routines screen keeps. `payload` never leaves the
+// worker; the panel only draws the schedule, the last result and the counters.
+function mapRoutine(item: any): AlmaRoutine | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  const name = text(item.name).trim()
+  if (!id || !name) return null
+  return {
+    id,
+    name,
+    schedule: text(item.schedule).trim(),
+    scheduleType: text(item.scheduleType).trim(),
+    executionMode: text(item.executionMode).trim(),
+    // Only an explicit `false` turns a job off: a missing field is a job Alma runs.
+    enabled: item.enabled !== false,
+    nextRunAt: stamp(item.nextRunAt),
+    lastRunAt: stamp(item.lastRunAt),
+    lastResult: text(item.lastRunResult).trim(),
+    runCount: count(item.runCount)
+  }
+}
+
+function mapRoutineRun(item: any): AlmaRoutineRun | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!id) return null
+  return {
+    id,
+    startedAt: stamp(item.startedAt),
+    completedAt: stamp(item.completedAt),
+    result: text(item.result).trim(),
+    error: text(item.error).trim(),
+    threadId: text(item.threadId).trim()
+  }
+}
+
+const routinePath = (id: string) => `/api/cron/jobs/${encodeURIComponent(id)}`
+
+// A cron endpoint says 404 for a job that is gone, and 503 while Alma's cron service has not
+// started; both have a clearer message than Alma's own.
+function routineFailure(error: unknown): never {
+  if (missing(error)) throw new Error('例行任务不存在或已被删除')
+  if (error instanceof AlmaError && error.status === 503) throw new Error('Alma 的例行任务服务没有启动')
+  throw error
+}
+
+async function getRoutines(base: string): Promise<AlmaRoutines> {
+  const rows = await api<unknown>(base, '/api/cron/jobs').catch((error: unknown) => routineFailure(error))
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的例行任务列表无法读取')
+  const jobs: AlmaRoutine[] = rows
+    .map(mapRoutine)
+    .filter((job: AlmaRoutine | null): job is AlmaRoutine => job !== null)
+    // Running jobs first, then by name: a stable order whatever order Alma answered in.
+    .sort((a: AlmaRoutine, b: AlmaRoutine) =>
+      Number(b.enabled) - Number(a.enabled)
+      || (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return { jobs }
+}
+
+async function toggleRoutine(base: string, id: string, enabled: boolean): Promise<AlmaRoutine> {
+  const updated = await api<any>(base, `${routinePath(id)}/toggle`, 'POST', { enabled }).catch((error: unknown) => routineFailure(error))
+  const routine = mapRoutine(updated)
+  if (!routine) throw new Error('Alma 返回的例行任务无法读取')
+  return routine
+}
+
+// Alma's run endpoint answers only once the whole run is over, which can take minutes. Check the job
+// exists first, then fire the POST and answer at once; the run reports through Alma's own thread.
+async function runRoutine(base: string, id: string): Promise<{ ok: true }> {
+  await api<any>(base, routinePath(id)).catch((error: unknown) => routineFailure(error))
+  void fetch(base + `${routinePath(id)}/run`, { method: 'POST' }).catch(() => {})
+  return { ok: true }
+}
+
+async function getRoutineRuns(base: string, id: string, limit?: number): Promise<AlmaRoutineRun[]> {
+  const requested = Number(limit)
+  // No limit (or an unreadable one) is the panel's default; a real number is clamped to 1..50.
+  const size = limit === undefined || limit === null || !Number.isFinite(requested) ? 10 : Math.min(50, Math.max(1, Math.trunc(requested)))
+  const rows = await api<unknown>(base, `${routinePath(id)}/runs?limit=${size}`).catch((error: unknown) => routineFailure(error))
+  if (!Array.isArray(rows)) throw new Error('Alma 返回的例行运行记录无法读取')
+  return rows.map(mapRoutineRun).filter((run: AlmaRoutineRun | null): run is AlmaRoutineRun => run !== null)
 }
 
 // `alma project create <name> [--path <dir>]` of the CLI, over the API: the same default folder,
@@ -1602,6 +1686,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (typeof approve !== 'boolean') throw new Error('决定必须是布尔值')
     await decidePersonalApproval(base, approvalId, approve)
     return { ok: true as const }
+  })
+  // Alma's scheduled agents: read the jobs, switch one on or off, start one now, read its history.
+  orca.panels.handle('alma.routines', async () => {
+    const base = await baseUrl(orca)
+    return getRoutines(base)
+  })
+  orca.panels.handle('alma.routine.toggle', async ({ id, enabled }) => {
+    const base = await baseUrl(orca)
+    const routineId = required(id, '例行任务 ID ')
+    if (typeof enabled !== 'boolean') throw new Error('启用状态必须是布尔值')
+    return toggleRoutine(base, routineId, enabled)
+  })
+  orca.panels.handle('alma.routine.run', async ({ id }) => {
+    const base = await baseUrl(orca)
+    return runRoutine(base, required(id, '例行任务 ID '))
+  })
+  orca.panels.handle('alma.routine.runs', async ({ id, limit }) => {
+    const base = await baseUrl(orca)
+    return getRoutineRuns(base, required(id, '例行任务 ID '), limit)
   })
   // Context usage is per model: without one Alma answers 400, so fall back to the thread's own model,
   // which is what a normal turn would use.
