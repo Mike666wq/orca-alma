@@ -197,12 +197,19 @@
         <div class="project-field"><span>Alma 管理的 Agent<span class="project-hint">在 Alma 的设置里创建与管理</span></span><div id="agent-profiles" class="agent-list"></div></div>
       </section>
       <section id="panel-plan" class="project-panel" role="tabpanel" aria-labelledby="tab-plan" hidden>
+        <div id="plan-tools" class="plan-tools">
+          <button type="button" id="plan-claim">领取下一步</button>
+          <button type="button" id="plan-refresh">刷新任务计划</button>
+        </div>
+        <div id="plan-notice" class="plan-notice" role="status" hidden></div>
+        <div id="plan-claim-result" class="plan-claim-result" hidden></div>
         <div id="plan-progress" class="plan-progress">
           <span id="plan-progress-text" class="plan-progress-text"></span>
           <progress id="plan-bar" class="plan-bar" max="1" value="0"></progress>
         </div>
         <div id="plan-summary" class="plan-summary"></div>
         <div id="plan-list" class="plan-list" role="list"></div>
+        <div id="plan-actions" class="plan-actions" hidden></div>
         <p id="plan-stamp" class="project-stamp"></p>
         <div id="plan-error" class="dialog-error" role="alert" hidden></div>
       </section>

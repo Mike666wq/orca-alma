@@ -209,7 +209,7 @@ export type AlmaRoutineRun = {
 }
 export type AlmaRoutines = { jobs: AlmaRoutine[] }
 // One block of a project's task graph: what Alma's plan mode would claim, work and review. The panel
-// draws it read-only, so the worker maps only what it shows and clamps the counters.
+// draws it and offers the same writes, so the worker maps only what it shows and clamps the counters.
 export type AlmaPlanBlock = {
   ref: string
   type: string        // 'implementation' | 'review' | as Alma sent it
@@ -241,6 +241,38 @@ export type AlmaPlan = {
   progress: { done: number; total: number }
   updatedAt: string | null
 }
+// What Alma handed out for "claim the next step". `kind` is `block` for an implementation or review
+// block (then `ref` is set), `feedback` for an open review note (then `feedbackId` is set and `ref`
+// is empty), or `none` when there is nothing claimable. `packet` is the work packet as plain text;
+// `alreadyClaimed` says a previous claim for this block was reused. Alma's own result paths are not
+// carried: the panel never shows or needs them.
+export type AlmaPlanClaim = {
+  kind: 'block' | 'feedback' | 'none'
+  ref: string
+  blockType: string
+  feedbackId: string
+  alreadyClaimed: boolean
+  packet: string
+  reason: string
+}
+// An implementation report handed to Alma. `next` is Alma's short hint for what to do next.
+export type AlmaPlanSubmit = { ref: string; runId: string; status: string; next: string }
+// A review verdict. `outcome` may be `max_cycles` when Alma stops the loop; `feedbackId` is set when
+// `needs_changes` opened a review note. Alma's result path is not carried.
+export type AlmaPlanReview = {
+  ref: string
+  verdict: string
+  cycles: number
+  status: string
+  outcome: string | null
+  feedbackId: string
+  next: string
+}
+// A resolved review note: which note was closed and which review block it belonged to.
+export type AlmaPlanResolve = { feedbackId: string; reviewRef: string; next: string }
+// Archive result. Alma answers with the directory it archived into; the panel only learns whether
+// the plan is gone, never a machine path.
+export type AlmaPlanArchive = { archived: boolean }
 // An Alma board: a task board whose cards each run in their own herdr chat. `counts` is Alma's own
 // per-column tally plus the cards waiting on the person. The panel reads boards, adds a card, moves
 // one between columns, starts or continues it, edits its title and body, and deletes it.
@@ -718,8 +750,26 @@ export type AlmaRequests = {
   'alma.project.create': { input: { name: string; path?: string }; output: AlmaWorkspace }
   // The project's card and run configuration, read together as Alma's own sidebar shows them.
   'alma.project.info': { input: { workspaceId: string }; output: AlmaProjectInfo }
-  // The project's task graph, read read-only from Alma's plan route for that workspace directory.
+  // The project's task graph and its read route; the write requests below act on the same graph.
   'alma.plan': { input: { workspaceId: string }; output: AlmaPlan }
+  // Write operations on that graph, each mapped to Alma's own plan route. They act on whatever block
+  // the ref names, so the panel confirms the plan is still the one it drew before offering them.
+  'alma.plan.claim': { input: { workspaceId: string }; output: AlmaPlanClaim }
+  'alma.plan.submit': {
+    input: { workspaceId: string; ref: string; report: string }
+    output: AlmaPlanSubmit
+  }
+  'alma.plan.review': {
+    input: { workspaceId: string; ref: string; verdict: 'passed' | 'needs_changes'; notes?: string }
+    output: AlmaPlanReview
+  }
+  'alma.plan.blocked': {
+    input: { workspaceId: string; ref: string; blocked: boolean; reason?: string }
+    output: AlmaPlan
+  }
+  'alma.plan.resolve': { input: { workspaceId: string; report: string }; output: AlmaPlanResolve }
+  'alma.plan.reset': { input: { workspaceId: string }; output: AlmaPlan }
+  'alma.plan.archive': { input: { workspaceId: string }; output: AlmaPlanArchive }
   // A confirmed card write: the same PUT Alma's own card UI makes, so the next thread reads it.
   'alma.project.card.save': {
     input: { workspaceId: string; brief: string; focus: string; resume?: AlmaProjectResume[] }

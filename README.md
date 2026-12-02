@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.39.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.40.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -52,8 +52,8 @@ contain Alma; it only talks to it.
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, the embedding model status beside the search box, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Recycle bin | Rail footer **回收站** | Alma's deleted conversations: each row's title, message count, deletion time and 30-day expiry, with **恢复** in one click and **永久删除** after a two-click warning, plus loading, empty, failure-and-retry states and a refresh. See [Recycle bin](#回收站-trash). |
-| Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
-| Task graph | Project dialog **任务图** tab | Alma's per-project plan, read-only: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. See [Task graph](#任务图-task-graph). |
+| Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the task graph with its write operations. See [Project card and run configuration](#project-card-and-run-configuration). |
+| Task graph | Project dialog **任务图** tab | Alma's per-project plan: progress, title and goal, the block in progress, each task's status and dependencies, and each block's status, type, run and review counts and blocked reason. **领取下一步** shows Alma's work packet; implementation blocks submit a report or block/unblock; review blocks post a verdict; open review notes are resolved; the whole plan can be reset or archived after two clicks. See [Task graph](#任务图-task-graph). |
 | Commands | Command Palette | `Alma: 刷新` (refresh catalog and models), `Alma: 查看运行中的会话` (notification listing running sessions). |
 | Settings | Settings → Plugins → Alma Console | See [Settings](#settings). |
 | `mcpServers` (optional, local build only) | Settings → MCP servers → *From plugins* | Offers `bridge/server.mjs` to agents Orca launches. See [MCP bridge](#optional-mcp-bridge-for-agents-orca-launches). |
@@ -460,11 +460,13 @@ plugin writes it back through the same endpoints Alma's own window uses.
 
 ### 任务图 (task graph)
 
-**任务图** is the project dialog's fourth tab, read-only: it shows Alma's per-project task
-graph without offering to change it. The worker reads the workspace row first
+**任务图** is the project dialog's fourth tab: it draws Alma's per-project task graph and
+offers the same claim, submit, review, block, resolve, reset and archive operations Alma's
+own plan mode has. The worker reads the workspace row first
 (`GET /api/workspaces/:id`) for its absolute `path`, then asks
 `GET /api/plan?dir=<encodeURIComponent(path)>`; an unknown directory answers `exists:false`,
 while a 400 or 404 from the plan route is reported as a failure rather than as "no plan".
+Every write starts from that same workspace→directory helper, so no route guesses a path.
 
 - Progress is `已完成 done / total` with a matching bar. The summary carries Alma's plan
   title, its goal, and the block in progress (`进行中：T2:B1`). Each task shows a status chip,
@@ -472,13 +474,34 @@ while a 400 or 404 from the plan route is reported as a failure rather than as "
   type (`实现` / `评审`), its title, `第 n 次` once it has run, `评审 n 次` for a review block,
   and its blocked reason when Alma reports one. An open review note is reduced to
   `有未处理的评审反馈`: the note's own text never reaches the panel.
-- The tab never claims, submits, reviews, blocks, resets or archives a plan, and it never
-  creates one — those writes live in Alma. **保存** is hidden on the tab, and **刷新**
-  re-reads the plan.
+- The top toolbar has **领取下一步** and **刷新任务计划**. A claim shows Alma's work packet in
+  a scrollable `<pre>` filled with `textContent` (so instructions that look like markup stay
+  text), the block ref, and whether it was already claimed; a feedback claim says
+  `这是评审反馈返工` and names the feedback id instead of a ref. A `kind:"none"` answer shows
+  Alma's reason. Nothing is claimed until the button is pressed.
+- An implementation block offers **提交报告** (an inline report textarea) and **标记受阻**
+  (an inline reason field); a blocked block offers **解除受阻** instead. A review block offers
+  **评审** with a `通过` / `要求修改` select and an inline notes field; `要求修改` cannot be
+  submitted without notes. When an open review note exists, **处理评审反馈** takes an inline
+  rework report. Finished blocks offer no write.
+- **重置计划** and **归档计划** each need two clicks. The first click arms the button, explains
+  what will be lost, and disarms itself after four seconds; the second click writes. Archive's
+  success notice says only `已归档` — Alma's archived machine path never leaves the worker.
+- A refused write leaves the form and everything typed into it in place and prints Alma's
+  refusal as Chinese (no plan, no open feedback, another thread owns the plan, a required
+  report/notes/reason, an already-finished or unblocked block). A successful write shows a
+  notice and re-reads the plan; the worker also schedules the usual catalog refresh.
+- The write operations appear only for a plan that exists and whose read succeeded. An empty
+  plan, or a failed read, hides **领取下一步**, every block action and reset/archive; only the
+  read-only **刷新任务计划** stays. **保存** is hidden on the tab throughout.
 - The worker maps defensively: a task without an id, or a block without a ref and a title, is
   dropped, counters and progress are clamped to non-negative integers, and one malformed row
   cannot hide the rest of the plan. A project whose Alma row has no directory returns an
-  empty plan instead of guessing one.
+  empty plan instead of guessing one. Refs are checked as `<taskId>:<blockId>` before any
+  request; reports and notes are trimmed and capped at 20 000 characters, reasons at 500.
+  Claim, submit and review answer with narrow results that carry no `reportPath` or
+  `resultPath`; blocked and reset answer with the re-read plan; archive answers only whether
+  the plan is gone. The tab never creates a plan.
 
 ### Skill library
 
@@ -1012,7 +1035,8 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │  HTTP  GET  /api/workspaces · /api/threads?fields=list · /api/threads?ids= · /api/threads/:id · /api/models
         │       GET  /api/search/threads
         │       GET  /api/workspaces/:id · /api/agents · /api/settings        PUT /api/workspaces/:id/project-card · /project-config
-        │       GET  /api/plan?dir=<workspace path>                            (read-only task graph)
+        │       GET  /api/plan?dir=<workspace path>                            (task graph)
+        │       POST /api/plan/{claim,submit,review,blocked,resolve,reset,archive}  (its writes)
         │       GET  /api/boards · /api/boards/:id                             (boards and cards)
         │       POST /api/boards/:id/cards                                    (adds a To do card)
         │       PATCH /api/boards/cards/:id · DELETE /api/boards/cards/:id    (moves or deletes a card)
@@ -1196,6 +1220,58 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.40.0 — task-graph write operations
+
+- The **任务图** tab is no longer read-only. Its top toolbar carries **领取下一步** and
+  **刷新任务计划**; a claim draws Alma's work packet in a scrollable `<pre>` filled with
+  `textContent`, names the block ref and whether it was already claimed, and calls a feedback
+  item `这是评审反馈返工` with its feedback id. A `kind:"none"` answer shows Alma's reason.
+- Implementation blocks gained **提交报告** (inline textarea) and **标记受阻** (inline reason);
+  a blocked block shows **解除受阻** instead. Review blocks gained **评审** with a
+  `通过` / `要求修改` select and notes, where `要求修改` is refused without notes. An open
+  review note adds **处理评审反馈** with an inline rework report. Finished blocks offer no write.
+- **重置计划** and **归档计划** each take two clicks: the first arms the button, explains the
+  consequence, and disarms after four seconds. Archive's success notice says only `已归档`;
+  Alma's archived machine path never reaches the panel. Every success shows a notice and
+  re-reads the plan; a refusal leaves the inline form and everything typed in it in place.
+  Empty plans and failed reads offer none of the write controls.
+- Seven worker requests were added: `alma.plan.claim`, `.submit`, `.review`, `.blocked`,
+  `.resolve`, `.reset` and `.archive`. All of them reuse one workspace→directory helper split
+  out of the old `getPlan` (there is no duplicated resolution). Inputs are checked before any
+  request: refs must look like `T1:B1`, reports and notes are trimmed and capped at 20 000
+  characters, reasons at 500, and the review verdict must be `passed` or `needs_changes`.
+  Alma's common English refusals (no plan, no open feedback, another thread owns the plan,
+  a required report/notes/reason, already done, not blocked) are mapped to Chinese. A
+  successful write calls the existing `scheduleRefresh()`. Claim, submit and review return
+  narrow results without `reportPath`/`resultPath`; blocked and reset return the re-read
+  `AlmaPlan`; archive returns only `{archived}`.
+- Verified 2026-12-02 from this tree:
+  - `orca plugin test plugin`: **163 tests passed**, none failed or skipped. Four are new:
+    claim's exact route/body and narrow block/feedback/idle shapes (plus refresh), submit and
+    review bodies and their pre-request refusals, blocked/unblocked/reset/archive routes and
+    their re-reads and pathless archive, and Alma's 400/404/409 wording.
+  - `tsc -p scripts/tsconfig.check.json`: **zero errors**.
+  - `orca plugin check plugin`: valid, no errors or warnings, reporting **0.40.0**; the
+    workbench entry loads its five files.
+  - `node plugin/src/smoke/panel-init.mjs`: **all 32 startup checks passed**, with the task
+    graph check rewritten. It presses every write once, proves the packet's `<b>` stays text
+    (a `<pre>` with no child elements), keeps a refused report's textarea unchanged, refuses
+    an empty `needs_changes` review before the bridge, disarms reset after four seconds,
+    two-click archives, and draws no write control on an empty plan or a failed read.
+  - The live browser smoke passed **all 28 checks** (**214** bridge requests, **88** posts).
+    It created a disposable two-block plan through Alma's HTTP route, opened the real tab,
+    saw **领取下一步**, **重置计划** / **归档计划** and the block actions, compared the drawn
+    1 task / 2 blocks with Alma's own plan, recorded **0** plan write requests, then deleted
+    the fixture and archived its workspace.
+  - A real API round trip on one disposable workspace: create plan (2 tasks) → claim
+    `T1:B1` (packet 431 characters) → submit (run 1, done) → claim review `T1:B2` → review
+    `needs_changes` (cycle 1, feedback `FB-1`) → resolve `FB-1` → claim `T1:B2` → review
+    `passed` (outcome `passed`) → block and unblock `T2:B1` (reason 等待外部接口) → reset
+    (progress 0 / 3) → archive. Cleanup then deleted the plan (`{deleted:true}`) and archived
+    the disposable workspace (read back and verified). The **11** pre-existing real workspace
+    plan rows were snapshotted before and after: **0 changed**, and the `/tmp` folder was
+    removed.
 
 ### 0.39.0 — creating, editing and deleting routines
 
@@ -2570,7 +2646,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0` and `v0.39.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0` and `v0.40.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

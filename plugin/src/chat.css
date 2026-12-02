@@ -310,7 +310,23 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .agent-meta { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-summary { color: var(--muted); font-size: 10.5px; line-height: 1.4; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .agent-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10px; }
-/* Task graph: the project's Alma plan, drawn read-only. */
+/* Task graph: the project's Alma plan, drawn and written from the panel. */
+.plan-tools { display: flex; gap: 6px; flex-wrap: wrap; }
+.plan-tools button, .plan-block-actions button, .plan-form-actions button, .plan-actions button { padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); font-size: 10.5px; white-space: nowrap; }
+.plan-tools button:hover:not(:disabled), .plan-block-actions button:hover:not(:disabled), .plan-actions button:hover:not(:disabled) { background: var(--hover); }
+.plan-tools button.confirm, .plan-actions button.confirm { border-color: var(--danger); color: var(--danger); font-weight: 600; }
+.plan-notice { padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-size: 11px; line-height: 1.45; }
+.plan-claim-result { display: grid; gap: 4px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.plan-claim-meta { display: flex; gap: 6px; flex-wrap: wrap; color: var(--muted); font-size: 10.5px; }
+.plan-packet { margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 10.5px/1.45 var(--orca-font-mono, monospace); color: var(--ink); }
+.plan-claim-reason { margin: 0; color: var(--muted); font-size: 10.5px; line-height: 1.45; }
+.plan-block-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.plan-form { display: grid; gap: 5px; margin-top: 2px; }
+.plan-form label { display: grid; gap: 3px; color: var(--muted); font-size: 10.5px; }
+.plan-form textarea, .plan-form input, .plan-form select { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); font-size: 11px; }
+.plan-form textarea { min-height: 64px; resize: vertical; }
+.plan-form-actions { display: flex; gap: 5px; }
+.plan-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 2px; }
 .plan-progress { display: grid; gap: 4px; }
 .plan-progress-text { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .plan-bar { width: 100%; height: 6px; border: 0; border-radius: 999px; background: var(--hover); overflow: hidden; }

@@ -48,7 +48,7 @@ const state = {
   attach: {},
   // The project dialog: which project it shows, which tab, what Alma returned, and the resume links
   // being edited (kept in the frame, written only on 保存).
-  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', rules: null, rulesLoading: false, rulesError: '', rulesBusy: '', error: '' },
+  projectDialog: { id: '', tab: 'card', info: null, loading: false, saving: false, resume: [], agents: null, agentsError: '', plan: null, planLoading: false, planError: '', planWriteError: '', planNotice: '', planClaim: null, planBusy: '', planForm: null, planConfirm: '', rules: null, rulesLoading: false, rulesError: '', rulesBusy: '', error: '' },
   // The skills dialog: Alma's skill library (list + one detail read), the search box, and which row
   // a toggle is writing. Nothing here is persisted; every open re-reads what Alma has.
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
@@ -636,10 +636,15 @@ async function loadProjectAgents() {
   renderProjectAgents()
 }
 
-// The task graph: Alma's per-project plan, drawn read-only. Statuses come from Alma as strings; the
-// labels below are only for known ones, and an unknown status is shown as Alma sent it.
+// The task graph: Alma's per-project plan, drawn from the read route and written through the seven
+// plan requests. Every write keeps its form in state so a refusal can leave the typed text in place;
+// a success shows a notice and re-reads the plan. Statuses come from Alma as strings; the labels
+// below are only for known ones, and an unknown status is shown as Alma sent it.
 const planStatusLabels = { pending: '待办', ready: '就绪', in_progress: '进行中', blocked: '受阻', done: '完成' }
 const planBlockTypes = { implementation: '实现', review: '评审' }
+// Reset and archive need two clicks: the first arms and explains, and four seconds without a second
+// click put the button back. The timer lives outside state so a re-render does not forget it.
+let planConfirmTimer = 0
 
 function planStatus(status) {
   const chip = make('span', planStatusLabels[status] || status, 'plan-status')
@@ -647,8 +652,115 @@ function planStatus(status) {
   return chip
 }
 
+function clearPlanConfirm() {
+  if (planConfirmTimer) {
+    clearTimeout(planConfirmTimer)
+    planConfirmTimer = 0
+  }
+}
+
+function armPlanConfirm(kind, text) {
+  const dialogState = state.projectDialog
+  clearPlanConfirm()
+  dialogState.planConfirm = kind
+  dialogState.planNotice = text
+  dialogState.planWriteError = ''
+  planConfirmTimer = setTimeout(() => {
+    planConfirmTimer = 0
+    if (dialogState.planConfirm !== kind) return
+    dialogState.planConfirm = ''
+    dialogState.planNotice = ''
+    renderPlan()
+  }, 4000)
+  renderPlan()
+}
+
+function openPlanForm(form) {
+  const dialogState = state.projectDialog
+  if (dialogState.planBusy) return
+  dialogState.planForm = form
+  dialogState.planWriteError = ''
+  dialogState.planConfirm = ''
+  clearPlanConfirm()
+  renderPlan()
+}
+
+function cancelPlanForm() {
+  state.projectDialog.planForm = null
+  state.projectDialog.planWriteError = ''
+  renderPlan()
+}
+
+function planField(labelText, control) {
+  const label = make('label')
+  label.append(make('span', labelText), control)
+  return label
+}
+
+function planFormActions(label, run) {
+  const actions = make('div', '', 'plan-form-actions')
+  const submit = button(label, '', () => run())
+  submit.disabled = Boolean(state.projectDialog.planBusy)
+  const cancel = button('取消', '', () => cancelPlanForm())
+  cancel.disabled = Boolean(state.projectDialog.planBusy)
+  actions.append(submit, cancel)
+  return actions
+}
+
+// One inline form, drawn under the row (or in the plan-level actions) it belongs to. Text lives in
+// `state.projectDialog.planForm`, so a failed write and a re-render both keep what was typed.
+function planFormNode(form) {
+  const wrap = make('div', '', 'plan-form')
+  if (form.kind === 'submit') {
+    const area = make('textarea')
+    area.rows = 4
+    area.placeholder = '写明这次改了什么、怎么验证的'
+    area.value = form.report || ''
+    area.oninput = () => { form.report = area.value }
+    wrap.append(planField('实现报告', area), planFormActions('提交报告', () => void submitPlanForm()))
+  } else if (form.kind === 'block') {
+    const input = make('input')
+    input.type = 'text'
+    input.placeholder = '为什么无法继续'
+    input.maxLength = 500
+    input.value = form.reason || ''
+    input.oninput = () => { form.reason = input.value }
+    wrap.append(planField('受阻原因', input), planFormActions('标记受阻', () => void blockPlanForm()))
+  } else if (form.kind === 'review') {
+    const select = make('select')
+    for (const [value, label] of [['passed', '通过'], ['needs_changes', '要求修改']]) {
+      const option = make('option', label)
+      option.value = value
+      select.append(option)
+    }
+    select.value = form.verdict === 'needs_changes' ? 'needs_changes' : 'passed'
+    select.onchange = () => {
+      form.verdict = select.value
+      area.placeholder = select.value === 'needs_changes' ? '要求修改时必须写明需要改什么' : '可选：评审说明'
+    }
+    const area = make('textarea')
+    area.rows = 4
+    area.placeholder = form.verdict === 'needs_changes' ? '要求修改时必须写明需要改什么' : '可选：评审说明'
+    area.value = form.notes || ''
+    area.oninput = () => { form.notes = area.value }
+    wrap.append(planField('评审结论', select), planField('评审意见', area), planFormActions('提交评审', () => void reviewPlanForm()))
+  } else if (form.kind === 'resolve') {
+    const area = make('textarea')
+    area.rows = 4
+    area.placeholder = '写明这次返工怎么处理了评审意见'
+    area.value = form.report || ''
+    area.oninput = () => { form.report = area.value }
+    wrap.append(planField('返工报告', area), planFormActions('提交返工报告', () => void resolvePlanForm()))
+  }
+  return wrap
+}
+
 function planBlockRow(block) {
+  const dialogState = state.projectDialog
+  const plan = dialogState.plan
+  const writable = Boolean(plan?.exists) && !dialogState.planError
   const row = make('div', '', 'plan-block')
+  row.dataset.ref = block.ref
   const head = make('div', '', 'plan-block-head')
   head.append(planStatus(block.status))
   const type = planBlockTypes[block.type] || block.type
@@ -660,6 +772,23 @@ function planBlockRow(block) {
   if (meta.length) head.append(make('span', meta.join(' · '), 'plan-meta'))
   row.append(head)
   if (block.blockedReason) row.append(make('div', `受阻：${block.blockedReason}`, 'plan-block-reason'))
+  if (!writable) return row
+  // Finished blocks accept no write; Alma would refuse every one of them. A blocked block offers
+  // only "解除受阻", which is the one write Alma allows there.
+  const actions = make('div', '', 'plan-block-actions')
+  const add = (label, run, className = '') => {
+    const action = button(label, className, run)
+    action.disabled = Boolean(dialogState.planBusy)
+    actions.append(action)
+  }
+  if (block.status === 'blocked') add('解除受阻', () => void unblockPlanBlock(block.ref))
+  else if (block.type === 'implementation' && block.status !== 'done') {
+    add('提交报告', () => openPlanForm({ kind: 'submit', ref: block.ref, report: '' }))
+    add('标记受阻', () => openPlanForm({ kind: 'block', ref: block.ref, reason: '' }))
+  }
+  if (block.type === 'review' && block.status !== 'done' && block.status !== 'blocked') add('评审', () => openPlanForm({ kind: 'review', ref: block.ref, verdict: 'passed', notes: '' }))
+  if (actions.childNodes.length) row.append(actions)
+  if (dialogState.planForm && dialogState.planForm.ref === block.ref) row.append(planFormNode(dialogState.planForm))
   return row
 }
 
@@ -673,18 +802,79 @@ function planTaskRow(task) {
   return row
 }
 
+function renderPlanClaim() {
+  const dialogState = state.projectDialog
+  const box = $('plan-claim-result')
+  const claim = dialogState.planClaim
+  box.replaceChildren()
+  box.hidden = !claim
+  if (!claim) return
+  const meta = make('div', '', 'plan-claim-meta')
+  if (claim.kind === 'block') {
+    meta.append(make('span', `任务块 ${claim.ref}`), make('span', claim.alreadyClaimed ? '此前已领取' : '新领取'))
+    const type = planBlockTypes[claim.blockType] || claim.blockType
+    if (type) meta.append(make('span', type))
+  } else if (claim.kind === 'feedback') {
+    meta.append(make('span', '这是评审反馈返工'), make('span', claim.alreadyClaimed ? '此前已领取' : '新领取'))
+    if (claim.feedbackId) meta.append(make('span', claim.feedbackId))
+  } else {
+    meta.append(make('span', '没有可领取的工作'))
+  }
+  box.append(meta)
+  if (claim.kind === 'none' && claim.reason) box.append(make('p', claim.reason, 'plan-claim-reason'))
+  // The packet is Alma's work instructions: plain text, never markup.
+  if (claim.packet) {
+    const pre = make('pre', '', 'plan-packet')
+    pre.textContent = claim.packet
+    box.append(pre)
+  }
+}
+
+function renderPlanActions(plan, writable) {
+  const dialogState = state.projectDialog
+  const box = $('plan-actions')
+  box.replaceChildren()
+  box.hidden = !writable
+  if (!writable) return
+  if (plan.hasFeedback) {
+    if (dialogState.planForm && dialogState.planForm.kind === 'resolve') box.append(planFormNode(dialogState.planForm))
+    else {
+      const resolve = button('处理评审反馈', '', () => openPlanForm({ kind: 'resolve', report: '' }))
+      resolve.disabled = Boolean(dialogState.planBusy)
+      box.append(resolve)
+    }
+  }
+  const armed = dialogState.planConfirm === 'reset' ? '确认重置' : '重置计划'
+  const reset = button(armed, dialogState.planConfirm === 'reset' ? 'confirm' : '', () => void resetPlan())
+  reset.disabled = Boolean(dialogState.planBusy)
+  const archiveLabel = dialogState.planConfirm === 'archive' ? '确认归档' : '归档计划'
+  const archive = button(archiveLabel, dialogState.planConfirm === 'archive' ? 'confirm' : '', () => void archivePlan())
+  archive.disabled = Boolean(dialogState.planBusy)
+  box.append(reset, archive)
+}
+
 function renderPlan() {
   const dialogState = state.projectDialog
   const plan = dialogState.plan
   const planError = $('plan-error')
-  planError.textContent = dialogState.planError
-  planError.hidden = !dialogState.planError
+  planError.textContent = dialogState.planError || dialogState.planWriteError
+  planError.hidden = !planError.textContent
+  const tools = $('plan-tools')
+  const claim = $('plan-claim')
+  const refresh = $('plan-refresh')
+  const notice = $('plan-notice')
+  const actions = $('plan-actions')
+  notice.textContent = dialogState.planNotice
+  notice.hidden = !dialogState.planNotice
   const progressText = $('plan-progress-text')
   const bar = $('plan-bar')
   const summary = $('plan-summary')
   const list = $('plan-list')
   $('plan-stamp').textContent = ''
+  renderPlanClaim()
   if (dialogState.planLoading && !plan) {
+    tools.hidden = true
+    actions.hidden = true
     progressText.textContent = ''
     bar.hidden = true
     summary.replaceChildren()
@@ -692,13 +882,23 @@ function renderPlan() {
     return
   }
   if (!plan) {
+    tools.hidden = true
+    actions.hidden = true
     progressText.textContent = ''
     bar.hidden = true
     summary.replaceChildren()
     list.replaceChildren()
     return
   }
+  // A plan that does not exist, or a read that failed, is not writable: only a refresh stays.
+  const writable = plan.exists && !dialogState.planError
+  const busy = Boolean(dialogState.planBusy)
+  tools.hidden = false
+  claim.hidden = !writable
+  claim.disabled = busy || dialogState.planLoading
+  refresh.disabled = busy || dialogState.planLoading
   if (!plan.exists) {
+    actions.hidden = true
     progressText.textContent = ''
     bar.hidden = true
     summary.replaceChildren()
@@ -717,6 +917,7 @@ function renderPlan() {
   if (plan.hasFeedback) summary.append(make('div', '有未处理的评审反馈', 'plan-feedback'))
   const rows = plan.tasks.map(planTaskRow)
   list.replaceChildren(...(rows.length ? rows : [make('div', '任务计划还没有任务。', 'plan-empty')]))
+  renderPlanActions(plan, writable)
   const updated = plan.updatedAt ? new Date(plan.updatedAt) : null
   $('plan-stamp').textContent = updated && !Number.isNaN(updated.getTime()) ? `任务计划更新：${updated.toLocaleString()}` : ''
 }
@@ -741,6 +942,130 @@ async function loadPlan(id) {
       renderPlan()
     }
   }
+}
+
+// Every write goes through here: one place to set the busy flag, clear the last refusal, run the
+// bridge call, keep the form on failure, and re-read the plan on success. `success` may read the
+// narrow result to phrase its notice; only claim stores that result for the packet view.
+async function runPlanWrite(name, input, success, options = {}) {
+  const dialogState = state.projectDialog
+  const id = dialogState.id
+  if (!id || dialogState.planBusy) return
+  dialogState.planBusy = name
+  dialogState.planWriteError = ''
+  dialogState.planNotice = ''
+  renderPlan()
+  try {
+    const result = await call(name, { workspaceId: id, ...input })
+    if (dialogState.id !== id) return
+    dialogState.planNotice = typeof success === 'function' ? success(result) : success
+    if (options.claim) dialogState.planClaim = result
+    if (options.archive || options.reset) dialogState.planClaim = null
+    dialogState.planForm = null
+    dialogState.planConfirm = ''
+    clearPlanConfirm()
+    await loadPlan(id)
+  } catch (error) {
+    // Keep the form (and everything typed into it) exactly as it was; the error sits above it.
+    if (dialogState.id !== id) return
+    dialogState.planWriteError = errorText(error)
+  } finally {
+    if (dialogState.id === id) {
+      dialogState.planBusy = ''
+      renderPlan()
+    }
+  }
+}
+
+function claimPlanNext() {
+  return runPlanWrite('alma.plan.claim', {}, result => {
+    if (result.kind === 'feedback') return '已领取评审反馈返工，工作说明见上方。'
+    if (result.kind === 'block') return `已领取任务块 ${result.ref}，工作说明见上方。`
+    return '没有可领取的工作。'
+  }, { claim: true })
+}
+
+async function submitPlanForm() {
+  const dialogState = state.projectDialog
+  const form = dialogState.planForm
+  if (!form || form.kind !== 'submit' || dialogState.planBusy) return
+  const report = (form.report || '').trim()
+  if (!report) {
+    dialogState.planWriteError = '报告内容不能为空'
+    renderPlan()
+    return
+  }
+  await runPlanWrite('alma.plan.submit', { ref: form.ref, report }, `已提交 ${form.ref} 的实现报告。`)
+}
+
+async function blockPlanForm() {
+  const dialogState = state.projectDialog
+  const form = dialogState.planForm
+  if (!form || form.kind !== 'block' || dialogState.planBusy) return
+  const reason = (form.reason || '').trim()
+  if (!reason) {
+    dialogState.planWriteError = '标记受阻时必须填写原因'
+    renderPlan()
+    return
+  }
+  await runPlanWrite('alma.plan.blocked', { ref: form.ref, blocked: true, reason }, `已标记 ${form.ref} 受阻。`)
+}
+
+function unblockPlanBlock(ref) {
+  return runPlanWrite('alma.plan.blocked', { ref, blocked: false }, `已解除 ${ref} 的受阻。`)
+}
+
+async function reviewPlanForm() {
+  const dialogState = state.projectDialog
+  const form = dialogState.planForm
+  if (!form || form.kind !== 'review' || dialogState.planBusy) return
+  const verdict = form.verdict === 'needs_changes' ? 'needs_changes' : 'passed'
+  const notes = (form.notes || '').trim()
+  if (verdict === 'needs_changes' && !notes) {
+    dialogState.planWriteError = '要求修改时必须填写评审意见'
+    renderPlan()
+    return
+  }
+  await runPlanWrite('alma.plan.review', { ref: form.ref, verdict, notes }, result => {
+    if (result.outcome === 'max_cycles') return '评审已记录，并达到评审轮次上限。'
+    return verdict === 'passed' ? '评审已通过。' : '已要求修改，并开启评审反馈。'
+  })
+}
+
+async function resolvePlanForm() {
+  const dialogState = state.projectDialog
+  const form = dialogState.planForm
+  if (!form || form.kind !== 'resolve' || dialogState.planBusy) return
+  const report = (form.report || '').trim()
+  if (!report) {
+    dialogState.planWriteError = '返工报告不能为空'
+    renderPlan()
+    return
+  }
+  await runPlanWrite('alma.plan.resolve', { report }, result => result.feedbackId ? `已解决评审反馈 ${result.feedbackId}。` : '已解决评审反馈。')
+}
+
+function resetPlan() {
+  const dialogState = state.projectDialog
+  if (dialogState.planBusy) return
+  if (dialogState.planConfirm !== 'reset') {
+    armPlanConfirm('reset', '再次点击「确认重置」会清空所有任务块的进度（完成状态、评审轮次和反馈），任务图本身保留。4 秒内不确认会自动取消。')
+    return
+  }
+  clearPlanConfirm()
+  void runPlanWrite('alma.plan.reset', {}, '任务计划已重置。', { reset: true })
+}
+
+function archivePlan() {
+  const dialogState = state.projectDialog
+  if (dialogState.planBusy) return
+  if (dialogState.planConfirm !== 'archive') {
+    armPlanConfirm('archive', '再次点击「确认归档」会移走这个项目的任务计划，任务图标签随后变空。4 秒内不确认会自动取消。')
+    return
+  }
+  clearPlanConfirm()
+  // Alma's own answer names the machine directory it archived into; the notice says only that it is gone.
+  void runPlanWrite('alma.plan.archive', {}, '任务计划已归档。', { archive: true })
 }
 
 async function copyRuleCommand(command) {
@@ -956,6 +1281,13 @@ function openProjectDialog(tab = 'card') {
   dialogState.plan = changed ? null : dialogState.plan
   dialogState.planLoading = false
   dialogState.planError = ''
+  dialogState.planWriteError = ''
+  dialogState.planNotice = ''
+  dialogState.planClaim = null
+  dialogState.planBusy = ''
+  dialogState.planForm = null
+  dialogState.planConfirm = ''
+  clearPlanConfirm()
   dialogState.rules = changed ? null : dialogState.rules
   dialogState.rulesLoading = false
   dialogState.rulesError = ''
@@ -6054,6 +6386,13 @@ $('tab-plan').onclick = () => {
   if (!state.projectDialog.plan) void loadPlan(state.projectDialog.id)
   else renderPlan()
 }
+$('plan-claim').onclick = () => void claimPlanNext()
+$('plan-refresh').onclick = () => {
+  const dialogState = state.projectDialog
+  if (!dialogState.id || dialogState.planBusy) return
+  dialogState.planWriteError = ''
+  void loadPlan(dialogState.id)
+}
 $('tab-rules').onclick = () => {
   setProjectTab('rules')
   if (!state.projectDialog.rules) void loadRules(state.projectDialog.id)
@@ -6095,6 +6434,12 @@ $('project-refresh').onclick = () => {
   state.projectDialog.agentsError = ''
   state.projectDialog.plan = null
   state.projectDialog.planError = ''
+  state.projectDialog.planWriteError = ''
+  state.projectDialog.planNotice = ''
+  state.projectDialog.planClaim = null
+  state.projectDialog.planForm = null
+  state.projectDialog.planConfirm = ''
+  clearPlanConfirm()
   state.projectDialog.rules = null
   state.projectDialog.rulesError = ''
   state.projectDialog.rulesBusy = ''
@@ -6104,6 +6449,7 @@ $('project-refresh').onclick = () => {
 }
 $('project-form').onsubmit = event => { event.preventDefault(); void saveProjectDialog() }
 projectDialog.addEventListener('cancel', event => { if (state.projectDialog.saving) event.preventDefault() })
+projectDialog.addEventListener('close', () => clearPlanConfirm())
 $('rename').onclick = () => openEditor('rename')
 $('move').onclick = () => openEditor('move')
 $('favorite').onclick = () => void toggleFavorite()

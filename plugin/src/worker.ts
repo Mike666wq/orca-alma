@@ -15,6 +15,7 @@ import type {
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
+  AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
@@ -554,17 +555,18 @@ function mapPlanTask(task: any): AlmaPlanTask | null {
   }
 }
 
-// The project's task graph, read read-only from Alma's plan route. `dir` is the workspace's own
-// directory, which is why the workspace row is read first: without one there is no plan to ask about,
-// and an empty answer says so rather than guessing a folder.
-async function getPlan(base: string, workspaceId: string): Promise<AlmaPlan> {
+// The directory a project's plan lives in: the workspace row's own path. One read answers both "does
+// the project exist" and "where is its plan"; an empty path means there is no directory to read or
+// write, and every plan route (read and write alike) starts here so the resolution is never guessed.
+async function workspacePlanDir(base: string, workspaceId: string): Promise<string> {
   const workspace = await api<any>(base, `/api/workspaces/${encodeURIComponent(workspaceId)}`).catch((error: unknown) => {
     throw missing(error) ? new Error('项目不存在或已被删除') : error
   })
-  const path = text(workspace?.path).trim()
-  if (!path) {
-    return { exists: false, title: '', goal: '', tasks: [], current: null, hasFeedback: false, progress: { done: 0, total: 0 }, updatedAt: null }
-  }
+  return text(workspace?.path).trim()
+}
+
+// The project's task graph, read from Alma's plan route for a directory already resolved.
+async function readPlan(base: string, path: string): Promise<AlmaPlan> {
   const data = await api<any>(base, `/api/plan?dir=${encodeURIComponent(path)}`).catch((error: unknown) => {
     // The plan route answers 400/404 for a directory it will not read; that is a failure, not "no plan".
     throw missing(error) || (error instanceof AlmaError && error.status === 400) ? new Error('读取任务计划失败') : error
@@ -587,6 +589,139 @@ async function getPlan(base: string, workspaceId: string): Promise<AlmaPlan> {
     progress: { done: Math.min(total, planCount(data?.progress?.done)), total },
     updatedAt: text(data?.updatedAt).trim() || null
   }
+}
+
+// The project's task graph, read from Alma's plan route for the workspace's own directory. Without
+// one there is no plan to ask about, and an empty answer says so rather than guessing a folder.
+async function getPlan(base: string, workspaceId: string): Promise<AlmaPlan> {
+  const path = await workspacePlanDir(base, workspaceId)
+  if (!path) {
+    return { exists: false, title: '', goal: '', tasks: [], current: null, hasFeedback: false, progress: { done: 0, total: 0 }, updatedAt: null }
+  }
+  return readPlan(base, path)
+}
+
+// A block ref as Alma writes it (`T1:B1`): two non-empty halves joined by one colon, no whitespace or
+// path characters. Checked here so a malformed ref never reaches Alma's plan files.
+const planRefPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}:[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/
+
+function planRef(value: unknown): string {
+  const ref = text(value).trim()
+  if (!ref) throw new Error('任务块标识不能为空')
+  if (!planRefPattern.test(ref)) throw new Error('任务块标识无效')
+  return ref
+}
+
+// A report, note or reason: trimmed, non-empty when required, and capped before it is stored by Alma.
+function planBody(value: unknown, name: string, max: number, required = true): string {
+  const body = text(value).trim()
+  if (!body && required) throw new Error(`${name}不能为空`)
+  if (body.length > max) throw new Error(`${name}不能超过 ${max} 个字符`)
+  return body
+}
+
+// Alma's plan route answers in English with a small, stable set of messages. The panel speaks
+// Chinese, so the common refusals become a sentence that says what to do; anything else keeps Alma's
+// own detail. `404` with no plan and `409` (another thread owns the plan) are the two cross-cutting
+// cases; the rest are per-action wording Alma uses for a bad submission or a stale block.
+function planWriteError(error: unknown): Error {
+  if (!(error instanceof AlmaError)) return error instanceof Error ? error : new Error(errorText(error))
+  const detail = error.message
+  if (error.status === 409 || /belongs to another thread/i.test(detail)) return new Error('任务计划属于另一个会话，无法在这里修改')
+  if (error.status === 404 && /no plan found/i.test(detail)) return new Error('任务计划不存在')
+  if (error.status === 404 && /no open feedback/i.test(detail)) return new Error('没有待处理的评审反馈')
+  if (error.status === 404 && /unknown (task|block)/i.test(detail)) return new Error('任务块不存在，任务计划可能已经变化')
+  if (error.status === 400) {
+    if (/report (content|is) required|rework report is required/i.test(detail)) return new Error('报告内容不能为空')
+    if (/reason is required to block/i.test(detail)) return new Error('标记受阻时必须填写原因')
+    if (/needs_changes verdict requires notes/i.test(detail)) return new Error('要求修改时必须填写评审意见')
+    if (/verdict must be/i.test(detail)) return new Error('评审结论无效')
+    if (/already done/i.test(detail)) return new Error('任务块已经完成，无法标记受阻')
+    if (/is not blocked/i.test(detail)) return new Error('任务块当前没有受阻')
+    if (/cannot accept a submission/i.test(detail)) return new Error('任务块当前状态不能提交报告')
+    if (/another work item is in progress/i.test(detail)) return new Error('另一个任务正在进行中，请先完成它')
+    if (/is a review block/i.test(detail)) return new Error('这是评审块，不能提交实现报告')
+    if (/is an implementation block/i.test(detail)) return new Error('这是实现块，不能提交评审结果')
+  }
+  return error
+}
+
+// A plan write: resolve the directory, POST to Alma's route, and map its refusal. Every write shares
+// this so no route can skip the workspace lookup or leak a machine path into the panel. The directory
+// comes back with the answer so a caller that re-reads the plan does not look the workspace up twice.
+async function writePlan<T>(base: string, workspaceId: string, route: string, body: object): Promise<{ path: string; data: T }> {
+  const path = await workspacePlanDir(base, workspaceId)
+  if (!path) throw new Error('项目没有可用的目录，无法修改任务计划')
+  const data = await api<T>(base, route, 'POST', { dir: path, ...body }).catch((error: unknown) => {
+    throw planWriteError(error)
+  })
+  return { path, data }
+}
+
+// The next work item Alma would hand out. A feedback claim has no ref: `feedbackId` names the open
+// review note instead. `packet` is returned as plain text for the panel's scrollable pre.
+async function claimPlan(base: string, workspaceId: string): Promise<AlmaPlanClaim> {
+  const { data } = await writePlan<any>(base, workspaceId, '/api/plan/claim', {})
+  const kind = data?.kind === 'block' || data?.kind === 'feedback' ? data.kind : 'none'
+  return {
+    kind,
+    ref: kind === 'block' ? text(data?.ref).trim() : '',
+    blockType: kind === 'block' ? text(data?.blockType).trim() : '',
+    feedbackId: kind === 'feedback' ? text(data?.feedbackId).trim() : '',
+    alreadyClaimed: data?.alreadyClaimed === true,
+    packet: text(data?.packet),
+    reason: text(data?.reason).trim()
+  }
+}
+
+function submitPlan(base: string, workspaceId: string, ref: string, report: string): Promise<AlmaPlanSubmit> {
+  return writePlan<any>(base, workspaceId, '/api/plan/submit', { ref, report }).then(({ data }) => ({
+    ref: text(data?.ref).trim(),
+    runId: data?.runId === undefined || data?.runId === null ? '' : String(data.runId),
+    status: text(data?.status).trim(),
+    next: text(data?.next).trim()
+  }))
+}
+
+function reviewPlan(base: string, workspaceId: string, ref: string, verdict: 'passed' | 'needs_changes', notes: string): Promise<AlmaPlanReview> {
+  return writePlan<any>(base, workspaceId, '/api/plan/review', { ref, verdict, notes }).then(({ data }) => ({
+    ref: text(data?.ref).trim(),
+    verdict: text(data?.verdict).trim(),
+    cycles: planCount(data?.cycles),
+    status: text(data?.status).trim(),
+    outcome: text(data?.outcome).trim() || null,
+    feedbackId: text(data?.feedbackId).trim(),
+    next: text(data?.next).trim()
+  }))
+}
+
+async function blockedPlan(base: string, workspaceId: string, ref: string, blocked: boolean, reason: string): Promise<AlmaPlan> {
+  const { path } = await writePlan<any>(base, workspaceId, '/api/plan/blocked', { ref, blocked, ...(blocked ? { reason } : {}) })
+  // Blocking and unblocking answer with Alma's full plan, but it is re-read below with every other
+  // write so the panel always draws the same mapping it does for a plain read.
+  return readPlan(base, path)
+}
+
+function resolvePlan(base: string, workspaceId: string, report: string): Promise<AlmaPlanResolve> {
+  return writePlan<any>(base, workspaceId, '/api/plan/resolve', { report }).then(({ data }) => ({
+    feedbackId: text(data?.feedbackId).trim(),
+    reviewRef: text(data?.reviewRef).trim(),
+    next: text(data?.next).trim()
+  }))
+}
+
+// Reset clears every block's progress but keeps the graph itself; the re-read returns the same shape
+// a plain load does, so the panel can draw it without a second bridge call.
+async function resetPlan(base: string, workspaceId: string): Promise<AlmaPlan> {
+  const { path } = await writePlan<any>(base, workspaceId, '/api/plan/reset', {})
+  return readPlan(base, path)
+}
+
+function archivePlan(base: string, workspaceId: string): Promise<AlmaPlanArchive> {
+  return writePlan<any>(base, workspaceId, '/api/plan/archive', {}).then(({ data }) => ({
+    // The path Alma archived into is its own business; the panel only needs to know it is gone.
+    archived: typeof data?.archivedTo === 'string' && data.archivedTo.trim() !== ''
+  }))
 }
 
 // The configuration as Alma stores it, not the narrowed view the panel draws: `PUT project-config`
@@ -3372,8 +3507,63 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.project.info', async ({ workspaceId }) => {
     return getProjectInfo(await baseUrl(orca), required(workspaceId, '项目 '))
   })
-  // Read-only: the panel never claims, submits, reviews, blocks or resets a plan.
+  // The task graph and its writes. Every write validates its own inputs before any request, resolves
+  // the workspace directory the same way a read does, maps Alma's English refusals, refreshes the
+  // catalog, and returns either a narrow result or the re-read plan.
   orca.panels.handle('alma.plan', async ({ workspaceId }) => getPlan(await baseUrl(orca), required(workspaceId, '项目 ')))
+  orca.panels.handle('alma.plan.claim', async ({ workspaceId }) => {
+    const result = await claimPlan(await baseUrl(orca), required(workspaceId, '项目 '))
+    scheduleRefresh()
+    return result
+  })
+  orca.panels.handle('alma.plan.submit', async ({ workspaceId, ref, report }) => {
+    const id = required(workspaceId, '项目 ')
+    const result = await submitPlan(
+      await baseUrl(orca),
+      id,
+      planRef(ref),
+      planBody(report, '报告内容', 20000)
+    )
+    scheduleRefresh()
+    return result
+  })
+  orca.panels.handle('alma.plan.review', async ({ workspaceId, ref, verdict, notes }) => {
+    const id = required(workspaceId, '项目 ')
+    if (verdict !== 'passed' && verdict !== 'needs_changes') throw new Error('评审结论无效')
+    // Notes are required only for `needs_changes`; for `passed` they may be left out entirely.
+    const note = planBody(notes, '评审意见', 20000, verdict === 'needs_changes')
+    const result = await reviewPlan(await baseUrl(orca), id, planRef(ref), verdict, note)
+    scheduleRefresh()
+    return result
+  })
+  orca.panels.handle('alma.plan.blocked', async ({ workspaceId, ref, blocked, reason }) => {
+    const id = required(workspaceId, '项目 ')
+    if (typeof blocked !== 'boolean') throw new Error('受阻状态无效')
+    // A reason is required to block; unblocking carries none and Alma would ignore one.
+    const why = blocked ? planBody(reason, '受阻原因', 500) : ''
+    const plan = await blockedPlan(await baseUrl(orca), id, planRef(ref), blocked, why)
+    scheduleRefresh()
+    return plan
+  })
+  orca.panels.handle('alma.plan.resolve', async ({ workspaceId, report }) => {
+    const result = await resolvePlan(
+      await baseUrl(orca),
+      required(workspaceId, '项目 '),
+      planBody(report, '返工报告', 20000)
+    )
+    scheduleRefresh()
+    return result
+  })
+  orca.panels.handle('alma.plan.reset', async ({ workspaceId }) => {
+    const plan = await resetPlan(await baseUrl(orca), required(workspaceId, '项目 '))
+    scheduleRefresh()
+    return plan
+  })
+  orca.panels.handle('alma.plan.archive', async ({ workspaceId }) => {
+    const result = await archivePlan(await baseUrl(orca), required(workspaceId, '项目 '))
+    scheduleRefresh()
+    return result
+  })
   // The card is the user's own note about the project; writing it is the same PUT Alma's card UI makes,
   // and an empty brief and focus clear it. `resume` links are checked against `alma://kind/id`.
   orca.panels.handle('alma.project.card.save', async ({ workspaceId, brief, focus, resume }) => {

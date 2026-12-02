@@ -7,7 +7,8 @@
 // requested (a fallback is reported) → follow-up in the same thread → first send of a new thread made
 // to fail (draft and thread kept), retry into that thread → an older page through the `before` cursor
 // → the recycle bin opened read-only and compared with Alma → Alma's address taken away and restored → stop a running generation (its reply must already be
-// drawn from streamed deltas before it ends) → hostile HTML in a message → reload and find the draft
+// drawn from streamed deltas before it ends) → the task-graph tab on a disposable plan, with every
+// write entry visible but nothing written → hostile HTML in a message → reload and find the draft
 // again. Any request refused for carrying `undefined` fails the run.
 //
 // Run from the plugin directory (needs a running Alma, and Playwright somewhere on disk):
@@ -417,23 +418,49 @@ try {
     await shot('05a-project-card')
     await page.click('#tab-agents')
     await shot('05b-project-agents')
-    // The task-graph tab is read-only: 保存 stays hidden, and this fresh project has no plan, so the
-    // panel must draw the same empty plan Alma's own route returns for the workspace directory.
+    // The task-graph tab on a disposable plan created through Alma's own HTTP route: the write
+    // controls must be visible, but this run presses none of them. Only the read leaves the panel,
+    // and the plan is deleted again in the same step so the run's folder carries nothing onward.
+    const planDoc = {
+      title: 'Orca smoke plan',
+      goal: '验证任务图在真实项目上只读展示写入入口',
+      tasks: [{
+        id: 'T1', title: '冒烟任务', blocks: [
+          { id: 'B1', type: 'implementation', title: '实现冒烟', instructions: 'Do the disposable smoke work.' },
+          { id: 'B2', type: 'review', title: '评审冒烟', instructions: 'Review the disposable smoke work.', deps: ['B1'] }
+        ]
+      }]
+    }
+    const created = await fetch(`${baseUrl}/api/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dir: projectDir, plan: planDoc })
+    })
+    assert(created.ok, `creating the disposable plan failed: ${created.status} ${await created.text()}`)
     const planMark = await mark()
     await page.click('#tab-plan')
-    await page.waitForFunction(() => (document.querySelector('#plan-list')?.textContent || '').includes('还没有任务计划'), null, { timeout: 15000 })
+    await page.waitForFunction(() => document.querySelectorAll('#plan-list .plan-block').length > 0, null, { timeout: 15000 })
     const plan = await settled('alma.plan', planMark)
     assert(plan?.ok, `alma.plan failed: ${plan?.error}`)
     assert(plan.input.workspaceId === report.projectId, `plan asked for ${plan.input.workspaceId}`)
-    assert(await page.locator('#project-save').isHidden(), '保存 is still offered on the read-only plan tab')
+    assert(await page.locator('#project-save').isHidden(), '保存 is still offered on the plan tab')
+    // Every write entry is on screen; none of them is pressed.
+    assert(await page.locator('#plan-claim').isVisible(), '领取下一步 is not offered on a real plan')
+    assert(await page.locator('#plan-actions').isVisible(), 'reset/archive are not offered on a real plan')
+    assert(await page.locator('.plan-block-actions button').count() > 0, 'no block write was offered on a real plan')
     const workspace = await (await fetch(`${baseUrl}/api/workspaces/${report.projectId}`)).json()
     const planNow = await (await fetch(`${baseUrl}/api/plan?dir=${encodeURIComponent(workspace.path)}`)).json()
+    assert(planNow.exists === true, `Alma did not create the plan: ${JSON.stringify(planNow).slice(0, 200)}`)
     assert(plan.result.exists === Boolean(planNow.exists), `plan exists ${plan.result.exists} vs Alma ${planNow.exists}`)
     assert(plan.result.tasks.length === (planNow.tasks || []).length, `plan tasks ${plan.result.tasks.length} vs Alma ${(planNow.tasks || []).length}`)
     assert(plan.result.progress.total === (planNow.progress?.total || 0), `plan total ${plan.result.progress.total} vs Alma ${planNow.progress?.total}`)
     assert(plan.result.progress.done === (planNow.progress?.done || 0), `plan done ${plan.result.progress.done} vs Alma ${planNow.progress?.done}`)
     assert(await page.locator('#panel-plan .plan-task').count() === plan.result.tasks.length, 'the plan rows differ from the worker reply')
+    // Nothing in this step called a plan write: creating the plan was harness setup over HTTP.
+    const planWrites = (await state()).requests.filter(entry => /^alma\.plan\.(claim|submit|review|blocked|resolve|reset|archive)$/.test(entry.name))
+    assert(planWrites.length === 0, `the panel wrote a plan: ${planWrites.map(entry => entry.name).join(', ')}`)
     await shot('05c-project-plan')
+    // Remove the fixture again: this is cleanup of the run's own disposable workspace, not a panel write.
+    const removed = await fetch(`${baseUrl}/api/plan?dir=${encodeURIComponent(workspace.path)}`, { method: 'DELETE' })
+    assert(removed.ok, `deleting the disposable plan failed: ${removed.status} ${await removed.text()}`)
     await page.click('#close-project')
     await page.waitForFunction(() => !document.querySelector('#project-dialog')?.open, null, { timeout: 10000 })
     // The card really landed in Alma: the same row the CLI and Alma's window read.
@@ -443,7 +470,8 @@ try {
     return {
       card: stored.card.brief, focus: stored.card.focus, resume: stored.card.resume.length,
       agents: stored.config.preferredAgents, boundary: stored.config.restricted.tools,
-      clis: agents.result.clis.map(cli => `${cli.name}${cli.installed ? '' : ' (missing)'}`)
+      clis: agents.result.clis.map(cli => `${cli.name}${cli.installed ? '' : ' (missing)'}`),
+      plan: { tasks: plan.result.tasks.length, total: plan.result.progress.total, writes: planWrites.length, fixtureDeleted: removed.ok }
     }
   })
 

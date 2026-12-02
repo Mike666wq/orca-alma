@@ -2074,6 +2074,154 @@ test('alma.plan names a deleted project and a plan route refusal, and refuses an
   assert.deepEqual(bad400.worker.refusals, [])
 })
 
+test('alma.plan.claim POSTs the workspace directory and narrows block, feedback and idle answers', async () => {
+  const path = '/tmp/orca smoke/计划'
+  let count = 0
+  const answers = [
+    { kind: 'block', ref: 'T1:B1', blockType: 'implementation', agent: 'claude', packet: '读代码\n再写测试', alreadyClaimed: false, reportPath: '/tmp/secret/report.md' },
+    { kind: 'feedback', feedbackId: 'FB-1', packet: '按评审意见返工', alreadyClaimed: true, agent: 'claude' },
+    { kind: 'none', reason: 'No claimable work — remaining blocks are waiting on dependencies.' }
+  ]
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [/^POST \/api\/plan\/claim$/, () => ok(answers[count++])]
+  ])
+  const before = calls.filter(call => call.path.startsWith('/api/workspaces?')).length
+  assert.deepEqual(await worker.request('alma.plan.claim', { workspaceId: 'w1' }), {
+    kind: 'block', ref: 'T1:B1', blockType: 'implementation', feedbackId: '', alreadyClaimed: false, packet: '读代码\n再写测试', reason: ''
+  })
+  assert.deepEqual(await worker.request('alma.plan.claim', { workspaceId: 'w1' }), {
+    kind: 'feedback', ref: '', blockType: '', feedbackId: 'FB-1', alreadyClaimed: true, packet: '按评审意见返工', reason: ''
+  })
+  assert.deepEqual(await worker.request('alma.plan.claim', { workspaceId: 'w1' }), {
+    kind: 'none', ref: '', blockType: '', feedbackId: '', alreadyClaimed: false, packet: '', reason: 'No claimable work — remaining blocks are waiting on dependencies.'
+  })
+  const posts = calls.filter(call => call.path === '/api/plan/claim')
+  assert.deepEqual(posts.map(call => [call.method, call.body]), [
+    ['POST', { dir: path }], ['POST', { dir: path }], ['POST', { dir: path }]
+  ])
+  // The deep-equality above is the narrow shape: no agent, no reportPath, no result path.
+  assert.ok(!calls.some(call => call.path.includes('secret')))
+  // A successful claim schedules the catalog refresh.
+  await sleep(400)
+  assert.ok(calls.filter(call => call.path.startsWith('/api/workspaces?')).length > before)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.plan.submit and review POST the exact ref, report and verdict, and validate before sending', async () => {
+  const path = '/tmp/smoke'
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [/^POST \/api\/plan\/submit$/, () => ok({ ref: 'T1:B1', runId: 2, status: 'done', reportPath: '/tmp/secret/run-2.md', next: 'alma plan claim' })],
+    [/^POST \/api\/plan\/review$/, body => body.verdict === 'passed'
+      ? ok({ ref: 'T1:B2', verdict: 'passed', cycles: 1, status: 'done', outcome: 'passed', resultPath: '/tmp/secret/review-1.md', next: 'alma plan claim' })
+      : ok({ ref: 'T1:B2', verdict: 'needs_changes', cycles: 2, status: 'ready', feedbackId: 'FB-1', resultPath: '/tmp/secret/review-2.md', next: 'alma plan claim' })]
+  ])
+  assert.deepEqual(await worker.request('alma.plan.submit', { workspaceId: 'w1', ref: 'T1:B1', report: '  改好了\n' }), {
+    ref: 'T1:B1', runId: '2', status: 'done', next: 'alma plan claim'
+  })
+  assert.deepEqual(await worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'passed', notes: '  可以\n' }), {
+    ref: 'T1:B2', verdict: 'passed', cycles: 1, status: 'done', outcome: 'passed', feedbackId: '', next: 'alma plan claim'
+  })
+  assert.deepEqual(await worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'needs_changes', notes: '补测试' }), {
+    ref: 'T1:B2', verdict: 'needs_changes', cycles: 2, status: 'ready', outcome: null, feedbackId: 'FB-1', next: 'alma plan claim'
+  })
+  assert.deepEqual(calls.filter(call => call.path === '/api/plan/submit').map(call => [call.method, call.body]), [
+    ['POST', { dir: path, ref: 'T1:B1', report: '改好了' }]
+  ])
+  assert.deepEqual(calls.filter(call => call.path === '/api/plan/review').map(call => [call.method, call.body]), [
+    ['POST', { dir: path, ref: 'T1:B2', verdict: 'passed', notes: '可以' }],
+    ['POST', { dir: path, ref: 'T1:B2', verdict: 'needs_changes', notes: '补测试' }]
+  ])
+  const before = calls.length
+  assert.equal(await worker.request('alma.plan.submit', { workspaceId: 'w1', ref: 'T1:B1', report: '   ' }).catch((error: Error) => error.message), '报告内容不能为空')
+  assert.equal(await worker.request('alma.plan.submit', { workspaceId: 'w1', ref: 'T1 B1', report: 'x' }).catch((error: Error) => error.message), '任务块标识无效')
+  assert.equal(await worker.request('alma.plan.submit', { workspaceId: 'w1', ref: 'T1:B1', report: 'x'.repeat(20001) }).catch((error: Error) => error.message), '报告内容不能超过 20000 个字符')
+  assert.equal(await worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'maybe' as 'passed', notes: '' }).catch((error: Error) => error.message), '评审结论无效')
+  assert.equal(await worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'needs_changes', notes: '  ' }).catch((error: Error) => error.message), '评审意见不能为空')
+  assert.equal(calls.length, before)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('alma.plan.blocked, reset and archive write the plan and return the re-read graph or a pathless result', async () => {
+  const path = '/tmp/smoke'
+  const plan = {
+    exists: true, workspacePath: path, title: '计划', goal: '', tasks: [{ id: 'T1', title: '实现', status: 'ready', blocks: [{ ref: 'T1:B1', id: 'B1', type: 'implementation', title: '写代码', status: 'blocked', blockedReason: '等接口' }] }],
+    current: null, openFeedback: null, progress: { done: 0, total: 1 }, updatedAt: '2026-12-02T00:00:00.000Z'
+  }
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [/^POST \/api\/plan\/blocked$/, () => ok(plan)],
+    [/^POST \/api\/plan\/reset$/, () => ok(plan)],
+    [/^GET \/api\/plan$/, () => ok(plan)],
+    [/^POST \/api\/plan\/archive$/, () => ok({ archivedTo: '/machine/only/archive/计划-2026' })]
+  ])
+  const blocked = await worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: true, reason: '  等接口  ' })
+  assert.equal(blocked.title, '计划')
+  assert.equal(blocked.exists, true)
+  const afterBlock = calls.length
+  // The write is followed by a plain plan read, not by trusting the route's body.
+  assert.deepEqual(calls.slice(afterBlock - 3).map(call => call.path), [
+    '/api/workspaces/w1', '/api/plan/blocked', `/api/plan?dir=${encodeURIComponent(path)}`
+  ])
+  const unblocked = await worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: false })
+  assert.equal(unblocked.tasks[0].blocks[0].blockedReason, '等接口')
+  assert.deepEqual(calls.filter(call => call.path === '/api/plan/blocked').map(call => call.body), [
+    { dir: path, ref: 'T1:B1', blocked: true, reason: '等接口' },
+    { dir: path, ref: 'T1:B1', blocked: false }
+  ])
+  const reset = await worker.request('alma.plan.reset', { workspaceId: 'w1' })
+  assert.equal(reset.progress.done, 0)
+  assert.deepEqual(calls.filter(call => call.path === '/api/plan/reset').map(call => [call.method, call.body]), [['POST', { dir: path }]])
+  // Archive answers with a machine path; the panel receives only "archived".
+  const archived = await worker.request('alma.plan.archive', { workspaceId: 'w1' })
+  assert.deepEqual(archived, { archived: true })
+  assert.ok(!JSON.stringify(archived).includes('/machine/only'))
+  assert.deepEqual(calls.filter(call => call.path === '/api/plan/archive').map(call => [call.method, call.body]), [['POST', { dir: path }]])
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('plan writes map Alma refusals to Chinese and validate blocked/resolve inputs', async () => {
+  const path = '/tmp/smoke'
+  const make = (route: RegExp, status: number, error: string) => mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [route, () => ({ status, body: { error } })]
+  ])
+  const submit = await make(/^POST \/api\/plan\/submit$/, 404, `No plan found in ${path}. Create one with: alma plan set --file <plan.json>`)
+  assert.equal(await submit.worker.request('alma.plan.submit', { workspaceId: 'w1', ref: 'T1:B1', report: 'x' }).catch((error: Error) => error.message), '任务计划不存在')
+  const review = await make(/^POST \/api\/plan\/review$/, 409, 'This plan belongs to another thread.')
+  assert.equal(await review.worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'passed', notes: '' }).catch((error: Error) => error.message), '任务计划属于另一个会话，无法在这里修改')
+  const feedback = await make(/^POST \/api\/plan\/resolve$/, 404, 'No open feedback to resolve.')
+  assert.equal(await feedback.worker.request('alma.plan.resolve', { workspaceId: 'w1', report: 'x' }).catch((error: Error) => error.message), '没有待处理的评审反馈')
+  const badReview = await make(/^POST \/api\/plan\/review$/, 400, 'A needs_changes verdict requires notes describing the required changes.')
+  assert.equal(await badReview.worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'needs_changes', notes: 'x' }).catch((error: Error) => error.message), '要求修改时必须填写评审意见')
+  const badVerdict = await make(/^POST \/api\/plan\/review$/, 400, 'Verdict must be "passed" or "needs_changes".')
+  assert.equal(await badVerdict.worker.request('alma.plan.review', { workspaceId: 'w1', ref: 'T1:B2', verdict: 'passed', notes: '' }).catch((error: Error) => error.message), '评审结论无效')
+  const done = await make(/^POST \/api\/plan\/blocked$/, 400, 'Block T1:B1 is already done.')
+  assert.equal(await done.worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: true, reason: 'x' }).catch((error: Error) => error.message), '任务块已经完成，无法标记受阻')
+  const notBlocked = await make(/^POST \/api\/plan\/blocked$/, 400, 'Block T1:B1 is not blocked.')
+  assert.equal(await notBlocked.worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: false }).catch((error: Error) => error.message), '任务块当前没有受阻')
+
+  // A reason is required to block and is never sent while unblocking; an unknown ref never reaches Alma.
+  const { worker, calls } = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/workspaces\/w1$/, () => ok({ id: 'w1', name: 'Smoke', path })],
+    [/^POST \/api\/plan\/blocked$/, () => ok({ exists: true, tasks: [], progress: { done: 0, total: 0 } })],
+    [/^GET \/api\/plan$/, () => ok({ exists: false, tasks: [], progress: { done: 0, total: 0 } })]
+  ])
+  const before = calls.length
+  assert.equal(await worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: true, reason: '  ' }).catch((error: Error) => error.message), '受阻原因不能为空')
+  assert.equal(await worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'T1:B1', blocked: true, reason: 'x'.repeat(501) }).catch((error: Error) => error.message), '受阻原因不能超过 500 个字符')
+  assert.equal(await worker.request('alma.plan.blocked', { workspaceId: 'w1', ref: 'AB', blocked: false }).catch((error: Error) => error.message), '任务块标识无效')
+  assert.equal(await worker.request('alma.plan.resolve', { workspaceId: 'w1', report: ' ' }).catch((error: Error) => error.message), '返工报告不能为空')
+  assert.equal(calls.length, before)
+  assert.deepEqual(worker.refusals, [])
+})
+
 test('alma.project.card.save PUTs the confirmed card, refuses a foreign resume link, and re-reads the project', async () => {
   let saved: unknown = null
   const { worker, calls } = await mount([
