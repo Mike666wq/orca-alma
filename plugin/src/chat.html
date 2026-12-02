@@ -31,6 +31,7 @@
         <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
         <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
         <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
+        <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -375,6 +376,20 @@
     <div id="mcp-error" class="dialog-error" role="alert" hidden></div>
     <div id="mcp-list" class="mcp-list" role="list" aria-live="polite"></div>
     <p class="project-hint">这些是 Alma 配置的 MCP 服务器；这里只读取名称、连接状态和工具，不显示命令、地址或密钥。</p>
+  </dialog>
+  <dialog id="rearview-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>回顾</h2>
+        <span id="rearview-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="rearview-refresh" class="icon" aria-label="刷新回顾" title="刷新回顾">↻</button>
+      <button type="button" id="rearview-close" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="rearview-error" class="dialog-error" role="alert" hidden></div>
+    <div id="rearview-stats" class="rearview-stats"></div>
+    <div id="rearview-list" class="rearview-list" role="list"></div>
+    <p class="project-hint">回顾来自 Alma 的倒后镜：只记录预设的环节和结果，不含提示词、输出或身份。</p>
   </dialog>
   <dialog id="traces-dialog">
     <header class="project-dialog-head">

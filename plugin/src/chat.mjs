@@ -16,6 +16,7 @@ const memoriesDialog = $('memories-dialog')
 const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
 const mcpDialog = $('mcp-dialog')
+const rearviewDialog = $('rearview-dialog')
 const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const agentTaskDialog = $('agent-task-dialog')
@@ -78,6 +79,10 @@ const state = {
   // refresh, never cached between opens. `open` maps a server id to whether its cached tools are
   // expanded; the tools arrived with the same read, so expanding never asks Alma again.
   mcp: { servers: [], tools: [], loading: false, error: '', open: {} },
+  // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
+  // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
+  // turn, only the fixed waypoints and marks.
+  rearview: { status: null, stats: null, entries: [], loading: false, error: '' },
   // Alma's own per-turn traces for the selected chat, newest first. Read on every open and on every
   // refresh, never cached across threads. `steps` keeps the fetched steps of one turn by trace id so a
   // second 步骤 click only toggles what is already there; `open` says whether they are drawn.
@@ -2394,6 +2399,149 @@ function closeMcpDialog() {
   state.mcp.open = {}
   mcpDialog.close()
   $('open-mcp').focus()
+}
+
+// Alma's rearview ledger, read-only. The worker maps the fixed waypoint keys and mark characters,
+// so a row can only draw those and the thread it names; no prompt or output ever reaches the panel.
+const rearviewWaypoints = {
+  turn: '回合', agent: '子代理', support: '辅助', provider: '模型', reference: '参考', bash: '命令',
+  read: '读取', edit: '修改', write: '写入', glob: '匹配', grep: '搜索', task: '任务', skill: '技能',
+  websearch: '检索', webfetch: '网页', run_script: '脚本', browser: '浏览器', computer_use: '电脑',
+  send_file: '文件', image: '图片', todo: '待办', mail: '消息', mcp: 'MCP', plugin_tool: '插件', tool: '工具'
+}
+const rearviewLabel = key => rearviewWaypoints[key] || key
+const rearviewBadge = mark => mark === 'ok' ? '成功' : mark === 'fail' ? '失败' : '未完成'
+const rearviewBadgeClass = mark => `rearview-badge${mark === 'ok' ? ' ok' : mark === 'fail' ? ' fail' : ''}`
+const rearviewThreadTitle = threadId => threadId
+  ? state.catalog.threads.find(thread => thread.id === threadId)?.title || '无标题会话'
+  : '无标题会话'
+// `M/D HH:MM` in the viewer's own zone; Alma records the minute only.
+function rearviewTime(at) {
+  if (!(at > 0)) return '—'
+  const date = new Date(at)
+  return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function rearviewRow(entry) {
+  const row = make('article', '', 'rearview-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.entryId = entry.id
+  const head = make('div', '', 'rearview-head')
+  head.append(
+    make('span', rearviewBadge(entry.mark), rearviewBadgeClass(entry.mark)),
+    make('span', rearviewTime(entry.at), 'rearview-time'),
+    make('span', rearviewThreadTitle(entry.threadId), 'rearview-thread')
+  )
+  if (entry.threadId) head.append(button('打开', 'rearview-open rearview-open-thread', () => void openRearviewThread(entry)))
+  row.append(head)
+  if (entry.chain.length) {
+    const chain = make('div', '', 'rearview-chain')
+    entry.chain.forEach((step, index) => {
+      if (index) chain.append(make('span', '›', 'rearview-sep'))
+      const chip = make('span', '', 'rearview-chip')
+      chip.append(make('span', rearviewLabel(step.waypoint)))
+      const suffix = step.mark === 'fail' ? '!' : step.mark === 'unknown' ? '?' : ''
+      if (suffix) chip.append(make('span', suffix, 'rearview-chip-mark'))
+      chain.append(chip)
+    })
+    row.append(chain)
+  }
+  return row
+}
+
+function renderRearview() {
+  const dialogState = state.rearview
+  const count = dialogState.entries.length
+  $('rearview-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : !dialogState.status ? (dialogState.error ? '读取失败' : '')
+    : dialogState.status.count === 0 ? '还没有可用的回顾'
+    : dialogState.stats
+      ? `共 ${dialogState.stats.total} 次 · 已完成 ${dialogState.stats.ok} · 失败 ${dialogState.stats.fail} · 未完成 ${dialogState.stats.unknown}`
+      : ''
+  const error = $('rearview-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error))
+    // Only a failed read offers a retry; a failed 打开 leaves its rows in place.
+    if (!count) error.append(button('重试', 'rearview-retry', () => void refreshRearviewDialog()))
+  }
+  const stats = $('rearview-stats')
+  stats.replaceChildren()
+  if (!dialogState.loading && dialogState.stats) {
+    const totals = Number.isFinite(dialogState.stats.averageChain) ? dialogState.stats.averageChain : 0
+    const parts = [`平均 ${totals.toFixed(1)} 个环节`, ...dialogState.stats.byWaypoint.slice(0, 8).map(item => `${rearviewLabel(item.key)} ${item.count}`)]
+    stats.textContent = parts.join(' · ')
+  }
+  const list = $('rearview-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取回顾…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', '还没有可用的回顾', 'nav-empty')]))
+    return
+  }
+  list.replaceChildren(...dialogState.entries.map(rearviewRow))
+}
+
+async function refreshRearviewDialog() {
+  const dialogState = state.rearview
+  dialogState.loading = true
+  dialogState.error = ''
+  renderRearview()
+  try {
+    const result = await call('alma.rearview')
+    if (!result || typeof result !== 'object' || !result.status || typeof result.status !== 'object' || !Array.isArray(result.entries)) {
+      throw new Error('Alma 返回的回顾无法读取')
+    }
+    dialogState.status = result.status
+    dialogState.stats = result.stats && typeof result.stats === 'object' ? result.stats : null
+    dialogState.entries = result.entries
+  } catch (error) {
+    dialogState.status = null
+    dialogState.stats = null
+    dialogState.entries = []
+    dialogState.error = `读取回顾失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  if (!rearviewDialog.open) return
+  renderRearview()
+}
+
+async function openRearviewThread(entry) {
+  try {
+    await call('alma.thread.open', { threadId: entry.threadId })
+    showFeedback(`已在 Alma 中打开「${rearviewThreadTitle(entry.threadId)}」`)
+  } catch (error) {
+    // The rows stay: this is one failed focus request, not a failed read.
+    state.rearview.error = `打开会话失败：${errorText(error)}`
+    renderRearview()
+  }
+}
+
+function openRearviewDialog() {
+  const dialogState = state.rearview
+  dialogState.status = null
+  dialogState.stats = null
+  dialogState.entries = []
+  dialogState.loading = false
+  dialogState.error = ''
+  renderRearview()
+  if (!rearviewDialog.open) rearviewDialog.showModal()
+  $('rearview-close').focus()
+  void refreshRearviewDialog()
+}
+
+function closeRearviewDialog() {
+  state.rearview.status = null
+  state.rearview.stats = null
+  state.rearview.entries = []
+  state.rearview.loading = false
+  state.rearview.error = ''
+  rearviewDialog.close()
+  $('open-rearview').focus()
 }
 
 // Alma's own per-turn traces of one chat: one row per turn of its model loop, newest first, with the
@@ -7992,6 +8140,10 @@ $('close-mcp').onclick = closeMcpDialog
 $('mcp-refresh').onclick = () => void refreshMcpDialog()
 mcpDialog.addEventListener('cancel', () => { state.mcp.open = {} })
 mcpDialog.addEventListener('close', () => $('open-mcp').focus())
+$('open-rearview').onclick = openRearviewDialog
+$('rearview-close').onclick = closeRearviewDialog
+$('rearview-refresh').onclick = () => void refreshRearviewDialog()
+rearviewDialog.addEventListener('close', () => $('open-rearview').focus())
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -8307,7 +8459,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || rearviewDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

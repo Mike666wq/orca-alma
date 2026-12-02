@@ -5345,6 +5345,147 @@ test('alma.mcp.servers degrades a failed status or tools read and keeps Alma\'s 
   assert.equal(await malformed.worker.request('alma.mcp.servers', {}).catch((error: Error) => error.message), 'Alma 返回的 MCP 服务器列表无法读取')
 })
 
+test('alma.rearview reads status, stats and the newest entries in that order and maps every field', async () => {
+  const entries = [
+    { i: 'rv_a', t: '2026-12-02T20:44Z', c: 'turn>bash>read', m: '✓', x: { threadId: 't1' }, prompt: 'SECRET-PROMPT', output: 'SECRET-OUTPUT' },
+    { i: 'rv_b', t: '2026-12-02T20:43Z', c: 'turn>bash!>read?', m: '!', x: {} },
+    // An empty segment is dropped, an unreadable time stays null, and a whitespace thread id is no id.
+    { i: 'rv_c', t: 'not a date', c: 'turn>>tool>', m: '?', x: { threadId: '  ' } },
+    // A row without an id has nothing to address, so it is dropped.
+    { i: '   ', t: '2026-12-02T20:41Z', c: 'turn', m: '✓' },
+    // An unknown mark and a non-string thread id both degrade: no mark word and no thread.
+    { i: 'rv_d', t: '2026-12-02T20:40Z', c: '', m: 'other', x: { threadId: 42 } }
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ok({ count: 1492, lastMilestone: 1000, nextMilestone: 5000, pendingMilestoneAck: true })],
+    [/^GET \/api\/rearview\/stats$/, () => ok({
+      total: 1492,
+      byMark: { '✓': 1200, '!': 200, '?': 92 },
+      // Alma's order for ties is kept; the counts decide the descending order.
+      byWaypoint: { read: 98, bash: 120, edit: 40 },
+      avgChainLength: 3.256
+    })],
+    [/^GET \/api\/rearview\/entries$/, () => ok({ entries })]
+  ])
+  const result = await entry.worker.request('alma.rearview', {}) as any
+  // Exactly three reads, in the order the worker makes them.
+  assert.deepEqual(entry.calls.filter(call => call.path.startsWith('/api/rearview')).map(call => `${call.method} ${call.path}`), [
+    'GET /api/rearview/status', 'GET /api/rearview/stats', 'GET /api/rearview/entries?limit=200'
+  ])
+  assert.deepEqual(result.status, { count: 1492, lastMilestone: 1000, nextMilestone: 5000, pendingAck: true })
+  assert.deepEqual(result.stats, {
+    total: 1492, ok: 1200, fail: 200, unknown: 92, averageChain: 3.26,
+    byWaypoint: [{ key: 'bash', count: 120 }, { key: 'read', count: 98 }, { key: 'edit', count: 40 }]
+  })
+  // Newest first, in Alma's order; each chain keeps its waypoints and their own worst marks.
+  assert.deepEqual(result.entries, [
+    {
+      id: 'rv_a', at: Date.parse('2026-12-02T20:44Z'), mark: 'ok',
+      chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'bash', mark: '' }, { waypoint: 'read', mark: '' }],
+      threadId: 't1'
+    },
+    {
+      id: 'rv_b', at: Date.parse('2026-12-02T20:43Z'), mark: 'fail',
+      chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'bash', mark: 'fail' }, { waypoint: 'read', mark: 'unknown' }],
+      threadId: ''
+    },
+    {
+      id: 'rv_c', at: null, mark: 'unknown',
+      chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'tool', mark: '' }],
+      threadId: ''
+    },
+    { id: 'rv_d', at: Date.parse('2026-12-02T20:40Z'), mark: '', chain: [], threadId: '' }
+  ])
+  // No prompt or output Alma carried beyond the mapped fields reaches the panel.
+  assert.ok(!JSON.stringify(result).includes('SECRET'), `a turn field reached the panel: ${JSON.stringify(result)}`)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.rearview bounds every field and keeps the newest 100 rows, 20 steps and 24 waypoints', async () => {
+  const padded = {
+    i: `${'i'.repeat(130)}SECRET`, t: '2026-12-02T20:44Z',
+    c: Array.from({ length: 25 }, () => ` ${'w'.repeat(50)}SECRET `).join('>') + '>bash!',
+    m: '✓', x: { threadId: `${'t'.repeat(140)}SECRET` }, prompt: 'SECRET-PROMPT'
+  }
+  const rows = [padded, ...Array.from({ length: 119 }, (_, index) => ({
+    i: `rv_${index}`, t: '2026-12-02T20:00Z', c: 'turn', m: '✓'
+  }))]
+  // 30 ordered keys plus an empty one, a negative count and a numeric string: empty keys go, 24 stay.
+  const byWaypoint: Record<string, unknown> = {
+    '': 5,
+    ...Object.fromEntries(Array.from({ length: 30 }, (_, index) => [`k${String(index).padStart(2, '0')}`, 30 - index])),
+    neg: -4,
+    str: '4'
+  }
+  const entry = await mount([
+    ...catalogRoutes(),
+    // Negative and numeric-string counters coerce, and a missing nextMilestone stays null.
+    [/^GET \/api\/rearview\/status$/, () => ok({ count: -5, lastMilestone: '17', pendingMilestoneAck: 'true' })],
+    [/^GET \/api\/rearview\/stats$/, () => ok({ total: '17', byMark: { '✓': -2, '!': '7' }, byWaypoint, avgChainLength: 3.14159 })],
+    [/^GET \/api\/rearview\/entries$/, () => ok({ entries: rows })]
+  ])
+  const result = await entry.worker.request('alma.rearview', {}) as any
+  assert.deepEqual(result.status, { count: 0, lastMilestone: 17, nextMilestone: null, pendingAck: false })
+  assert.deepEqual(result.stats, {
+    total: 17, ok: 0, fail: 7, unknown: 0, averageChain: 3.14,
+    byWaypoint: Array.from({ length: 24 }, (_, index) => ({ key: `k${String(index).padStart(2, '0')}`, count: 30 - index }))
+  })
+  // 120 rows cap at 100; the padded row keeps its own id, thread, chain and waypoint bounds.
+  assert.equal(result.entries.length, 100)
+  assert.equal(result.entries[0].id.length, 120)
+  assert.equal(result.entries[0].threadId.length, 128)
+  assert.equal(result.entries[0].chain.length, 20)
+  assert.ok(result.entries[0].chain.every((step: any) => step.waypoint.length === 40))
+  assert.equal(result.entries.at(-1).id, 'rv_98')
+  // Neither the padding nor the extra row fields carry a SECRET into the panel.
+  assert.ok(!JSON.stringify(result).includes('SECRET'), 'padding reached the panel')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.rearview degrades a failed stats read and keeps Alma\'s message for status and entries', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ok({ count: 3, lastMilestone: 0, nextMilestone: 5000, pendingMilestoneAck: false })],
+    [/^GET \/api\/rearview\/stats$/, () => ({ status: 500, body: { error: 'stats store is down' } })],
+    [/^GET \/api\/rearview\/entries$/, () => ok({ entries: [{ i: 'rv_1', t: '2026-12-02T20:44Z', c: 'turn>bash', m: '✓' }] })]
+  ])
+  // A failed stats read leaves zeroed totals and no waypoints, but the status and rows still draw.
+  const result = await entry.worker.request('alma.rearview', {}) as any
+  assert.deepEqual(result.status, { count: 3, lastMilestone: 0, nextMilestone: 5000, pendingAck: false })
+  assert.deepEqual(result.stats, { total: 0, ok: 0, fail: 0, unknown: 0, averageChain: 0, byWaypoint: [] })
+  assert.deepEqual(result.entries, [{
+    id: 'rv_1', at: Date.parse('2026-12-02T20:44Z'), mark: 'ok',
+    chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'bash', mark: '' }], threadId: ''
+  }])
+
+  // A 500 on either required read keeps Alma's own message; a non-object or non-array 200 is the two errors.
+  const statusDown = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ({ status: 500, body: { error: 'rearview store is unavailable' } })]
+  ])
+  assert.equal(await statusDown.worker.request('alma.rearview', {}).catch((error: Error) => error.message), 'rearview store is unavailable')
+  const entriesDown = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ok({ count: 1, lastMilestone: 0, nextMilestone: null, pendingMilestoneAck: false })],
+    [/^GET \/api\/rearview\/stats$/, () => ok({ total: 1, byMark: {}, byWaypoint: {}, avgChainLength: 1 })],
+    [/^GET \/api\/rearview\/entries$/, () => ({ status: 500, body: { error: 'ledger store is unavailable' } })]
+  ])
+  assert.equal(await entriesDown.worker.request('alma.rearview', {}).catch((error: Error) => error.message), 'ledger store is unavailable')
+  const malformedStatus = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ok([])]
+  ])
+  assert.equal(await malformedStatus.worker.request('alma.rearview', {}).catch((error: Error) => error.message), 'Alma 返回的回顾状态无法读取')
+  const malformedEntries = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/rearview\/status$/, () => ok({ count: 1, lastMilestone: 0, nextMilestone: null, pendingMilestoneAck: false })],
+    [/^GET \/api\/rearview\/stats$/, () => ok({ total: 1, byMark: {}, byWaypoint: {}, avgChainLength: 1 })],
+    [/^GET \/api\/rearview\/entries$/, () => ok({ rows: [] })]
+  ])
+  assert.equal(await malformedEntries.worker.request('alma.rearview', {}).catch((error: Error) => error.message), 'Alma 返回的回顾列表无法读取')
+})
+
 test('alma.thread.traces reads Alma\'s own turns newest first, bounds every field and keeps the newest 50', async () => {
   const rows = [
     {

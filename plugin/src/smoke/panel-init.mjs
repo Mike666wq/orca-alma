@@ -1065,6 +1065,38 @@ const shim = (mode, config = {}) => `(() => {
           return { servers: mcp.servers.map(item => ({ ...item })), tools: mcp.tools.map(item => ({ ...item })) }
         }
         ` : ''}
+        ${mode === 'rearview' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: mapped marks, split chains and the thread id only.
+        window.__smoke.rearview ||= {
+          catalogThreads: [{ id: 't-rv-1', title: '回顾会话', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          status: { count: 1492, lastMilestone: 1000, nextMilestone: 5000, pendingAck: true },
+          stats: { total: 1492, ok: 1200, fail: 200, unknown: 92, averageChain: 3.25, byWaypoint: [{ key: 'bash', count: 120 }, { key: 'read', count: 98 }, { key: 'edit', count: 40 }] },
+          entries: [
+            { id: 'rv_new', at: 1700000000000, mark: 'ok', chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'bash', mark: '' }, { waypoint: 'read', mark: '' }], threadId: 't-rv-1' },
+            { id: 'rv_fail', at: 1699999000000, mark: 'fail', chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'bash', mark: 'fail' }], threadId: '' },
+            { id: 'rv_unknown', at: 1699998000000, mark: 'unknown', chain: [{ waypoint: 'turn', mark: '' }, { waypoint: 'tool', mark: 'unknown' }], threadId: '' }
+          ],
+          reads: 0, fails: false, opens: []
+        }
+        const rearview = window.__smoke.rearview
+        if (name === 'alma.catalog') return { threads: rearview.catalogThreads, workspaces: rearview.catalogWorkspaces }
+        if (name === 'alma.rearview') {
+          rearview.reads += 1
+          if (rearview.fails) throw new Error('烟雾测试：回顾读取失败')
+          return {
+            status: { ...rearview.status },
+            stats: { ...rearview.stats, byWaypoint: rearview.stats.byWaypoint.map(item => ({ ...item })) },
+            entries: rearview.entries.map(item => ({ ...item, chain: item.chain.map(step => ({ ...step })) }))
+          }
+        }
+        if (name === 'alma.thread.open') {
+          rearview.opens.push(input)
+          return { opened: true }
+        }
+        ` : ''}
         ${mode === 'traces' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1210,7 +1242,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1267,6 +1299,7 @@ const labels = {
   memories: 'read-only memory list, paging and semantic search with a worker shim',
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim',
   mcp: 'MCP servers: two rows with badges, transport and counters, a cached 工具 expansion, and a failed read with retry',
+  rearview: 'rearview: three rows with badges, chips and a thread title, 打开 opens it once, and a failed read retries',
   traces: 'per-turn traces: both turns, step expansion, a failed read with retry and a failed step read with retry'
 }
 async function check(mode) {
@@ -4853,6 +4886,84 @@ async function checkMcp() {
   }
 }
 
+async function checkRearview() {
+  const label = 'rearview'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const chainText = index => page.evaluate(i => document.querySelectorAll('#rearview-list .rearview-row')[i]?.querySelector('.rearview-chain')?.textContent || '', index)
+  try {
+    await page.goto(`${origin}/chat.html?mode=rearview`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The sixth footer button must stay clickable at the narrowest panel width.
+    if (!(await page.locator('#open-rearview').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-rearview').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    await page.click('#open-rearview')
+    const opened = await page.waitForFunction(() => document.querySelector('#rearview-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#rearview-list .rearview-row').length === 3, null, { timeout: 5000 })
+    if ((await page.textContent('#rearview-summary')) !== '共 1492 次 · 已完成 1200 · 失败 200 · 未完成 92') return fail(`the summary reads ${await page.textContent('#rearview-summary')}`)
+    if ((await page.textContent('#rearview-stats')) !== '平均 3.3 个环节 · 命令 120 · 读取 98 · 修改 40') return fail(`the stats line reads ${await page.textContent('#rearview-stats')}`)
+    const rows = page.locator('#rearview-list .rearview-row')
+    // The newest row: 成功, its local time, the catalog's title, 打开, and an unmarked clean chain.
+    const first = rows.nth(0)
+    const firstBadge = await first.locator('.rearview-badge').textContent()
+    if (firstBadge !== '成功') return fail(`the first badge reads ${JSON.stringify(firstBadge)}`)
+    const expectedTime = await page.evaluate(() => {
+      const date = new Date(1700000000000)
+      return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    })
+    if ((await first.locator('.rearview-time').textContent()) !== expectedTime) return fail(`the first time reads ${await first.locator('.rearview-time').textContent()}`)
+    if ((await first.locator('.rearview-thread').textContent()) !== '回顾会话') return fail('the first row lost its thread title')
+    if ((await first.locator('.rearview-open').count()) !== 1) return fail('the first row has no 打开 button')
+    if ((await chainText(0)) !== '回合›命令›读取') return fail(`the first chain reads ${JSON.stringify(await chainText(0))}`)
+    // The failed row carries a muted ! after its own bad step; the unknown row a ?.
+    if ((await rows.nth(1).locator('.rearview-badge').textContent()) !== '失败') return fail('the second badge is not 失败')
+    if ((await rows.nth(1).locator('.rearview-thread').textContent()) !== '无标题会话') return fail('the untitled row does not say 无标题会话')
+    if ((await rows.nth(1).locator('.rearview-open').count()) !== 0) return fail('a row without a thread offered 打开')
+    if ((await chainText(1)) !== '回合›命令!') return fail(`the failed chain reads ${JSON.stringify(await chainText(1))}`)
+    if ((await rows.nth(2).locator('.rearview-badge').textContent()) !== '未完成') return fail('the third badge is not 未完成')
+    if ((await chainText(2)) !== '回合›工具?') return fail(`the unknown chain reads ${JSON.stringify(await chainText(2))}`)
+    // 打开 asks Alma to focus exactly that thread, once.
+    await first.locator('.rearview-open').click()
+    const focusSent = await page.waitForFunction(() => (window.__smoke.rearview?.opens || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!focusSent) return fail('打开 did not call alma.thread.open')
+    const openCall = await page.evaluate(() => window.__smoke.rearview.opens[0])
+    if (JSON.stringify(openCall) !== JSON.stringify({ threadId: 't-rv-1' })) return fail(`alma.thread.open was sent ${JSON.stringify(openCall)}`)
+    // A failed read explains itself, clears the rows and offers 重试; the retry draws them again.
+    await page.evaluate(() => { window.__smoke.rearview.fails = true })
+    await page.click('#rearview-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#rearview-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取回顾失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed rearview read was not explained')
+    if ((await page.locator('#rearview-list .rearview-row').count()) !== 0) return fail('the rows survived a failed read')
+    if (!(await page.locator('.rearview-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.evaluate(() => { window.__smoke.rearview.fails = false })
+    await page.click('.rearview-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#rearview-list .rearview-row').length === 3 && document.querySelector('#rearview-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the rows')
+    await page.click('#rearview-close')
+    await page.waitForFunction(() => !document.querySelector('#rearview-dialog')?.open, null, { timeout: 5000 })
+    if ((await page.evaluate(() => document.activeElement?.id)) !== 'open-rearview') return fail('closing did not return focus to the footer button')
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.rearview').length !== 3) return fail('the ledger was not read on open, a failed refresh and retry')
+    if (requests.filter(name => name === 'alma.thread.open').length !== 1) return fail('alma.thread.open was not sent exactly once')
+    const writes = requests.filter(name => !/^alma\.(rearview|thread\.open|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the footer opens at the narrow width, the summary and stats lines map, all three rows carry badges, chips and titles, 打开 focuses once and a failed read retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkTraces() {
   const label = 'traces'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -4978,6 +5089,7 @@ try {
   await checkTrash()
   await checkLoops()
   await checkMcp()
+  await checkRearview()
   await checkTraces()
 } finally {
   await browser.close()

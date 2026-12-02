@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.52.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.53.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -700,6 +700,39 @@ a failed tools read leaves no expandable rows. Neither fails the dialog.
 
 The worker keeps at most 50 servers and 300 tools, and bounds every string. It never carries a
 server's command, args, url, headers or env, or a tool's input schema: any of those can hold a token.
+
+### 回顾
+
+**回顾** in the rail's footer opens a read-only dialog listing what Alma's rearview ledger recorded
+for the newest turns. It is one request per open and per refresh (`alma.rearview`), plus a re-read
+from **重试** after a failure. Behind it the worker reads three Alma endpoints: `GET
+/api/rearview/status` for the ledger's count and milestones and `GET /api/rearview/entries?limit=200`
+for its rows (both required — a failure or a malformed reply is the request's error, with Alma's own
+message), and the best-effort `GET /api/rearview/stats` for the whole ledger's totals. A failed
+stats read still returns the status and rows, with zeroed numbers.
+
+The ledger records fixed waypoints and a mark, never a prompt, an output, an argument or an
+identity: each entry is the minute a turn ended, the chain of waypoints it passed and, optionally,
+the thread it belongs to. The waypoints are a fixed vocabulary, drawn in Chinese: turn 回合, agent
+子代理, support 辅助, provider 模型, reference 参考, bash 命令, read 读取, edit 修改, write 写入,
+glob 匹配, grep 搜索, task 任务, skill 技能, websearch 检索, webfetch 网页, run_script 脚本,
+browser 浏览器, computer_use 电脑, send_file 文件, image 图片, todo 待办, mail 消息, mcp MCP,
+plugin_tool 插件 and tool 工具; an unknown waypoint keeps its raw key. Alma's mark characters map to
+stable words: `✓` is 成功, `!` is 失败 and `?` is 未完成; a chip whose own station ended badly carries
+a muted `!` or `?` after its label.
+
+- The summary reads `共 N 次 · 已完成 A · 失败 B · 未完成 C`, or `还没有可用的回顾` when the ledger
+  is empty. The line under it gives `平均 x.x 个环节` and the top eight waypoints by count.
+- Each row, newest first, shows its mark badge, the local time as `M/D HH:MM`, the thread's title
+  (or `无标题会话`) and, when the row names a thread, **打开**.
+- **打开** only asks Alma to focus that thread (`alma.thread.open`); it shows
+  `已在 Alma 中打开「…」` on success and Alma's error in the dialog on failure, keeping the rows.
+- A failed read shows Alma's error with **重试**, which reads all three paths again. **↻** does the
+  same on demand.
+
+The worker asks Alma for up to 200 rows and keeps the newest 100, at most 20 chain steps per row and
+at most 24 waypoints in the stats line. The stats cover the whole ledger, while the rows cover only
+those newest 100.
 
 ### 逐轮追踪
 
@@ -1477,6 +1510,27 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.53.0 — the rearview ledger
+
+- **回顾** in the rail's footer opens a read-only dialog over Alma's rearview ledger: the summary
+  `共 N 次 · 已完成 A · 失败 B · 未完成 C`, a line with `平均 x.x 个环节` and the top eight
+  waypoints, then the newest 100 turns — each with a 成功/失败/未完成 badge, the local time as
+  `M/D HH:MM`, the thread's title and a **打开** button that asks Alma to focus that thread, and
+  the turn's waypoint chain as chips with their own worst marks.
+- New request: `alma.rearview` fans out to `GET /api/rearview/status` and
+  `GET /api/rearview/entries?limit=200` (both required; a failure or malformed reply keeps Alma's
+  message) and the best-effort `GET /api/rearview/stats` (a failure leaves zeroed totals, the rows
+  still draw). At most 100 entries, 20 chain steps and 24 waypoints; counts coerced.
+- The ledger holds only fixed waypoints, a minute time, a mark and optionally a thread id — no
+  prompt, output, argument or identity crosses. The panel maps Alma's `✓`/`!`/`?` to
+  成功/失败/未完成 and the fixed waypoint vocabulary to Chinese labels.
+- The rail footer now wraps at narrow widths so six links stay clickable; the status text gives up
+  its width first.
+- Verified 2026-12-03 from this tree: `orca plugin test plugin` **187 tests**, `orca plugin
+  check plugin` valid for 0.53.0, `tsc` clean, the startup harness **38 checks** (the new
+  `rearview` mode covers the summary, stats, all three rows, 打开 and a failed read with 重试)
+  and the live browser harness **30 checks**.
 
 ### 0.52.0 — MCP servers in the panel
 
@@ -3204,7 +3258,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0` and `v0.51.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0` and `v0.52.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

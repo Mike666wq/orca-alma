@@ -606,6 +606,21 @@ export type AlmaMcpServer = {
 }
 // One tool an MCP server exposes: its name and one-line description only.
 export type AlmaMcpTool = { server: string; name: string; description: string }
+// Alma's rearview bookkeeping: how many turns the ledger holds and where its milestones are.
+export type AlmaRearviewStatus = {
+  count: number; lastMilestone: number; nextMilestone: number | null; pendingAck: boolean
+}
+// The whole ledger's totals, not just the rows the dialog shows. `byWaypoint` is sorted by count.
+export type AlmaRearviewStats = {
+  total: number; ok: number; fail: number; unknown: number; averageChain: number
+  byWaypoint: { key: string; count: number }[]
+}
+// One recorded turn: when, how it ended, the waypoints it passed (with each one's own worst mark)
+// and the thread it belongs to. The ledger holds no text from the turn itself.
+export type AlmaRearviewStep = { waypoint: string; mark: string }
+export type AlmaRearviewEntry = {
+  id: string; at: number | null; mark: string; chain: AlmaRearviewStep[]; threadId: string
+}
 // One row of Alma's own TodoWrite list for a thread. The list belongs to the tool and is rewritten
 // during a turn; the panel only reads it. An unrecognised status is mapped to `other`.
 export type AlmaThreadTodo = { content: string; status: 'pending' | 'in_progress' | 'completed' | 'other' }
@@ -1054,6 +1069,10 @@ export type AlmaRequests = {
   // counters. The worker never carries a server's config (command, args, url, headers, env) or a
   // tool's input schema: those can hold a token.
   'alma.mcp.servers': { input: Record<string, never>; output: { servers: AlmaMcpServer[]; tools: AlmaMcpTool[] } }
+  // Read-only: Alma's rearview ledger — the counts and milestones behind it, the whole ledger's
+  // totals, and its newest turns. The ledger records fixed waypoints and marks only: no prompt,
+  // output, argument or identity crosses.
+  'alma.rearview': { input: Record<string, never>; output: { status: AlmaRearviewStatus; stats: AlmaRearviewStats; entries: AlmaRearviewEntry[] } }
   // Pause or resume the thread's existing goal. Alma requires the condition on every write, so the
   // worker re-reads the goal first; there is no creation here.
   'alma.thread.goal.paused': { input: { threadId: string; paused: boolean }; output: { goal: AlmaThreadGoal | null } }

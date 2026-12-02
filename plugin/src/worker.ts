@@ -19,6 +19,7 @@ import type {
   AlmaThreadTrace, AlmaTraceStep,
   AlmaLoop,
   AlmaMcpServer, AlmaMcpTool,
+  AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
@@ -913,6 +914,89 @@ async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; 
     if (tools.length === mcpLimits.tools) break
   }
   return { servers, tools }
+}
+
+// Alma's rearview ledger, read-only. It records one row per turn: the fixed waypoints that turn
+// passed, how it ended, the minute it ended and optionally the thread. Status and entries are the
+// spine, so their failure and a reply of the wrong shape both fail the request with Alma's own
+// message. The whole-ledger stats are an extra an older Alma may not have, so they degrade to
+// zeros rather than hiding the rows. No prompt, output, argument or identity crosses.
+const rearviewLimits = { entries: 100, chain: 20, waypoints: 24, waypointMax: 40, idMax: 120, threadMax: 128 }
+
+// Alma's mark characters map to stable words; anything else is simply unmarked.
+function rearviewMark(value: unknown): string {
+  const raw = text(value).trim()
+  return raw === '✓' ? 'ok' : raw === '!' ? 'fail' : raw === '?' ? 'unknown' : ''
+}
+
+function rearviewChain(value: unknown): AlmaRearviewStep[] {
+  const chain: AlmaRearviewStep[] = []
+  for (const segment of text(value).split('>')) {
+    const raw = segment.trim()
+    if (!raw) continue
+    // A trailing ! or ? is that waypoint's own worst mark; the waypoint itself keeps its key.
+    const suffix = raw.endsWith('!') || raw.endsWith('?') ? raw.slice(-1) : ''
+    const waypoint = activityText(suffix ? raw.slice(0, -1) : raw, rearviewLimits.waypointMax)
+    // A segment that was only a mark has no waypoint to draw, so it is not a step.
+    if (!waypoint) continue
+    chain.push({ waypoint, mark: rearviewMark(suffix) })
+    if (chain.length === rearviewLimits.chain) break
+  }
+  return chain
+}
+
+async function getRearview(base: string): Promise<{ status: AlmaRearviewStatus; stats: AlmaRearviewStats; entries: AlmaRearviewEntry[] }> {
+  const statusReply = await api<any>(base, '/api/rearview/status')
+  if (!statusReply || typeof statusReply !== 'object' || Array.isArray(statusReply)) throw new Error('Alma 返回的回顾状态无法读取')
+  const statsReply = await api<any>(base, '/api/rearview/stats').catch(() => null)
+  const entriesReply = await api<any>(base, '/api/rearview/entries?limit=200')
+  if (!entriesReply || typeof entriesReply !== 'object' || Array.isArray(entriesReply) || !Array.isArray(entriesReply.entries)) {
+    throw new Error('Alma 返回的回顾列表无法读取')
+  }
+  const status: AlmaRearviewStatus = {
+    count: activityCount(statusReply.count),
+    lastMilestone: activityCount(statusReply.lastMilestone),
+    nextMilestone: statusReply.nextMilestone === null || statusReply.nextMilestone === undefined ? null : activityCount(statusReply.nextMilestone),
+    pendingAck: statusReply.pendingMilestoneAck === true
+  }
+  const rawStats = statsReply && typeof statsReply === 'object' && !Array.isArray(statsReply) ? statsReply : null
+  const byMark = rawStats?.byMark && typeof rawStats.byMark === 'object' && !Array.isArray(rawStats.byMark) ? rawStats.byMark : {}
+  const rawWaypoints = rawStats?.byWaypoint && typeof rawStats.byWaypoint === 'object' && !Array.isArray(rawStats.byWaypoint) ? rawStats.byWaypoint : {}
+  const average = Number(rawStats?.avgChainLength)
+  const byWaypoint: { key: string; count: number }[] = []
+  for (const [rawKey, rawCount] of Object.entries(rawWaypoints)) {
+    const key = activityText(rawKey, rearviewLimits.waypointMax)
+    if (!key) continue
+    byWaypoint.push({ key, count: activityCount(rawCount) })
+  }
+  // Counts descend; Alma's own order stays for ties (Array.sort is stable).
+  byWaypoint.sort((a, b) => b.count - a.count)
+  const stats: AlmaRearviewStats = {
+    total: activityCount(rawStats?.total),
+    ok: activityCount(byMark['✓']),
+    fail: activityCount(byMark['!']),
+    unknown: activityCount(byMark['?']),
+    averageChain: Number.isFinite(average) && average >= 0 ? Math.round(average * 100) / 100 : 0,
+    byWaypoint: byWaypoint.slice(0, rearviewLimits.waypoints)
+  }
+  const entries: AlmaRearviewEntry[] = []
+  for (const row of entriesReply.entries) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    const id = activityText(row.i, rearviewLimits.idMax)
+    if (!id) continue
+    const rawThread = row.x && typeof row.x === 'object' && !Array.isArray(row.x) ? row.x.threadId : undefined
+    const threadId = typeof rawThread === 'string' ? activityText(rawThread, rearviewLimits.threadMax) : ''
+    entries.push({
+      id,
+      at: stamp(row.t),
+      mark: rearviewMark(row.m),
+      chain: rearviewChain(row.c),
+      threadId
+    })
+    // Alma answers newest first; the dialog shows the newest 100 of them, in that order.
+    if (entries.length === rearviewLimits.entries) break
+  }
+  return { status, stats, entries }
 }
 
 // The creation routes answer with the same English errors as the other goal and loop writes. Only
@@ -4778,6 +4862,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Every MCP server Alma has configured, with its live counters and tools. Read-only; the config
   // and tool schemas are dropped in the worker and never reach the panel.
   orca.panels.handle('alma.mcp.servers', async () => getMcpServers(await baseUrl(orca)))
+  // Alma's rearview ledger: its counts, the whole ledger's totals and the newest rows. Read-only;
+  // the ledger itself carries no prompt, output, argument or identity.
+  orca.panels.handle('alma.rearview', async () => getRearview(await baseUrl(orca)))
   // Creating a goal and starting a loop. Both refuse empty text before any request; the loop's
   // interval is clamped the way Alma clamps it. Todos stay read-only.
   orca.panels.handle('alma.thread.goal.set', async ({ threadId, condition, edit }) => {
