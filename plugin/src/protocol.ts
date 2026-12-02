@@ -343,6 +343,8 @@ export type AlmaHerdrClose = {
   workspace: string | null
   kept: string | null
 }
+// Whether Alma's personal agent is now following a chat until the task it was told about is done.
+export type AlmaHerdrFollow = { paneId: string; followed: boolean }
 // A choice waiting on a chat's screen, and what Alma answered. `checked` is the current mark on a
 // multi-select choice, or null when the prompt is a single choice.
 export type AlmaHerdrAnswerOption = { number: number; label: string; checked: boolean | null }
@@ -604,6 +606,7 @@ export type AlmaRequests = {
     output: AlmaHerdrAnswer
   }
   'alma.herdr.close': { input: { paneId: string }; output: AlmaHerdrClose }
+  'alma.herdr.follow': { input: { paneId: string; task?: string; stop?: boolean }; output: AlmaHerdrFollow }
   // Alma's memory store: one page, or a semantic search over it. Both read-only.
   'alma.memories': { input: { limit?: number; offset?: number }; output: AlmaMemories }
   'alma.memories.search': { input: { query: string; limit?: number }; output: AlmaMemories }

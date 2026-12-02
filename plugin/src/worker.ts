@@ -8,7 +8,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
-  AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose,
+  AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
   AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
@@ -1307,6 +1307,28 @@ async function closeHerdrChat(base: string, paneId: unknown): Promise<AlmaHerdrC
   }
 }
 
+// Following gives the chat to Alma's personal agent until the task it is told about is done, so it
+// needs both a pane and what counts as done. Stopping takes the pane alone and never closes it.
+async function followHerdrChat(base: string, input: { paneId?: unknown; task?: unknown; stop?: unknown }): Promise<AlmaHerdrFollow> {
+  const pane = required(input?.paneId, '终端会话 ID ').trim()
+  const stop = input?.stop === true
+  const task = typeof input?.task === 'string' ? input.task.trim() : ''
+  if (!stop && !task) throw new Error('先写下这个会话在做什么、什么算完成')
+  if (task.length > 20000) throw new Error('跟随说明太长了')
+  const result = await api<any>(base, '/api/herdr/follow', 'POST', json({
+    pane,
+    ...(stop ? { stop: true } : { task })
+  })).catch((error: unknown) => {
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法跟随这个会话')
+    throw error
+  })
+  if (result?.error && typeof result.error === 'object') {
+    throw new Error(text(result.error.message).trim() || (stop ? 'Alma 无法停止跟随这个会话' : 'Alma 无法跟随这个会话'))
+  }
+  if (result?.ok !== true) throw new Error('Alma 返回的跟随结果无法读取')
+  return { paneId: pane, followed: result?.followed === true }
+}
+
 // A pane's visible screen comes from herdr's own RPC. Reading it never types into the terminal.
 async function readHerdrPane(base: string, paneId: unknown): Promise<AlmaHerdrScreen> {
   const pane = required(paneId, '终端会话 ID ').trim()
@@ -2408,6 +2430,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.close', async ({ paneId }) => {
     const base = await baseUrl(orca)
     return closeHerdrChat(base, paneId)
+  })
+  orca.panels.handle('alma.herdr.follow', async input => {
+    const base = await baseUrl(orca)
+    return followHerdrChat(base, input)
   })
   // Alma's memory store: a page of it, a semantic search, and manual writes.
   orca.panels.handle('alma.memories', async ({ limit, offset }) => {

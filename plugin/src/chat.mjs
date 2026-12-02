@@ -52,7 +52,7 @@ const state = {
   // Enter. Nothing is persisted; every open re-reads Alma, and no memory is ever created or deleted.
   memoriesDialog: { items: [], total: 0, offset: 0, limit: 20, loading: false, more: false, error: '', query: '', searching: false, editing: '', saving: false, confirmId: '' },
   // The herdr pane whose screen the read-only dialog shows; `text` is already stripped of escapes.
-  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, closing: false, closeConfirm: false, closeError: '' },
+  herdrScreen: { paneId: '', title: '', agent: null, text: '', loading: false, error: '', sending: false, sendError: '', answering: false, answerError: '', next: null, followed: false, following: false, followError: '', closing: false, closeConfirm: false, closeError: '' },
   // Alma's background runtime as an agent: what it is running, what waits for an approval, today's
   // budget, and its scheduled routines (read on open, not by the poll). The dispatch form keeps what
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
@@ -2544,8 +2544,17 @@ function renderHerdrScreen() {
     : ''
   $('herdr-answer-next').textContent = nextText
   $('herdr-answer-next').hidden = !nextText
+  // Following is offered to an agent chat until Alma's personal agent is already watching it.
+  $('herdr-follow-form').hidden = !screen.agent || screen.followed
+  $('herdr-follow-error').textContent = screen.followError
+  $('herdr-follow-error').hidden = !screen.followError
+  $('herdr-follow').disabled = screen.following
+  $('herdr-follow').textContent = screen.following ? '跟随中…' : '跟随'
+  $('herdr-unfollow').hidden = !screen.followed
+  $('herdr-unfollow').disabled = screen.following
+  $('herdr-unfollow').textContent = screen.following ? '取消中…' : '取消跟随'
   $('herdr-close-chat').textContent = screen.closing ? '关闭中…' : screen.closeConfirm ? '确认关闭' : '关闭会话'
-  $('herdr-close-chat').disabled = screen.closing || screen.sending || screen.answering
+  $('herdr-close-chat').disabled = screen.closing || screen.sending || screen.answering || screen.following
   $('herdr-close-chat').classList.toggle('confirm', screen.closeConfirm)
   $('herdr-close-error').textContent = screen.closeError
   $('herdr-close-error').hidden = !screen.closeError
@@ -2633,9 +2642,56 @@ async function answerHerdrChoice(submit) {
   }
 }
 
+// Following hands a chat to Alma's personal agent until the task is done. It needs a pane and what
+// counts as done; stopping only needs the pane and never closes the chat.
+async function followHerdrChat() {
+  const screen = state.herdrScreen
+  if (screen.following) return
+  const task = $('herdr-follow-task').value.trim()
+  screen.followError = ''
+  if (!task) {
+    screen.followError = '先写下这个会话在做什么、什么算完成'
+    renderHerdrScreen()
+    return
+  }
+  screen.following = true
+  renderHerdrScreen()
+  try {
+    const result = await call('alma.herdr.follow', { paneId: screen.paneId, task })
+    screen.followed = result.followed
+    $('herdr-follow-task').value = ''
+    showFeedback(result.followed ? 'Alma 开始跟随这个会话' : 'Alma 不再跟随这个会话')
+    void loadHerdr()
+  } catch (error) {
+    screen.followError = errorText(error)
+  } finally {
+    screen.following = false
+    renderHerdrScreen()
+  }
+}
+
+async function stopFollowingHerdrChat() {
+  const screen = state.herdrScreen
+  if (screen.following) return
+  screen.following = true
+  screen.followError = ''
+  renderHerdrScreen()
+  try {
+    const result = await call('alma.herdr.follow', { paneId: screen.paneId, stop: true })
+    screen.followed = result.followed
+    showFeedback('Alma 不再跟随这个会话')
+    void loadHerdr()
+  } catch (error) {
+    screen.followError = errorText(error)
+  } finally {
+    screen.following = false
+    renderHerdrScreen()
+  }
+}
+
 async function requestCloseHerdrChat() {
   const screen = state.herdrScreen
-  if (screen.closing || screen.sending || screen.answering) return
+  if (screen.closing || screen.sending || screen.answering || screen.following) return
   // Two clicks: the first arms the button for five seconds, the second ends the chat.
   if (!screen.closeConfirm) {
     screen.closeConfirm = true
@@ -2682,19 +2738,23 @@ function openHerdrScreen(chat) {
   screen.answering = false
   screen.answerError = ''
   screen.next = null
+  screen.followed = chat.followed === true
+  screen.following = false
+  screen.followError = ''
   screen.closing = false
   screen.closeConfirm = false
   screen.closeError = ''
   $('herdr-send-text').value = ''
   $('herdr-answer-option').value = ''
   $('herdr-answer-text').value = ''
+  $('herdr-follow-task').value = ''
   renderHerdrScreen()
   if (!herdrScreenDialog.open) herdrScreenDialog.showModal()
   void loadHerdrScreen()
 }
 
 function closeHerdrScreen() {
-  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.closing) return
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing) return
   clearTimeout(herdrCloseTimer)
   herdrScreenDialog.close()
   state.herdrScreen.paneId = ''
@@ -4357,9 +4417,11 @@ $('herdr-screen-close').onclick = closeHerdrScreen
 $('herdr-send-form').onsubmit = event => { event.preventDefault(); void sendHerdrTask() }
 $('herdr-answer-form').onsubmit = event => { event.preventDefault(); void answerHerdrChoice(false) }
 $('herdr-answer-submit').onclick = () => void answerHerdrChoice(true)
+$('herdr-follow-form').onsubmit = event => { event.preventDefault(); void followHerdrChat() }
+$('herdr-unfollow').onclick = () => void stopFollowingHerdrChat()
 $('herdr-close-chat').onclick = () => void requestCloseHerdrChat()
 herdrScreenDialog.addEventListener('cancel', event => {
-  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.closing) event.preventDefault()
+  if (state.herdrScreen.sending || state.herdrScreen.answering || state.herdrScreen.following || state.herdrScreen.closing) event.preventDefault()
 })
 herdrScreenDialog.addEventListener('close', () => {
   clearTimeout(herdrCloseTimer)
@@ -4369,6 +4431,9 @@ herdrScreenDialog.addEventListener('close', () => {
   state.herdrScreen.sendError = ''
   state.herdrScreen.answerError = ''
   state.herdrScreen.next = null
+  state.herdrScreen.followed = false
+  state.herdrScreen.following = false
+  state.herdrScreen.followError = ''
   state.herdrScreen.closeConfirm = false
   state.herdrScreen.closeError = ''
 })

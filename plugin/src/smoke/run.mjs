@@ -760,13 +760,21 @@ try {
         assert(!shown.includes('\x1b'), 'the pane screen still contains terminal escapes')
         if (expectedScreen) assert(shown === expectedScreen, 'the shown screen does not match Alma')
         else assert(shown.includes('没有可显示的屏幕内容'), 'an empty screen did not explain itself')
-        // The composer and answer form are offered only to a chat with an agent; this run writes to neither.
+        // The composer, answer and follow controls are offered only to a chat with an agent; this run writes to none.
         if (panes[0].agent) {
           assert(await page.locator('#herdr-send-form').isVisible(), 'the composer is hidden for a chat with an agent')
           assert(await page.locator('#herdr-answer-form').isVisible(), 'the answer form is hidden for a chat with an agent')
+          if (panes[0].followed) {
+            assert(await page.locator('#herdr-follow-form').isHidden(), 'the follow form is shown for an already followed chat')
+            assert(await page.locator('#herdr-unfollow').isVisible(), '取消跟随 is missing for a followed chat')
+          } else {
+            assert(await page.locator('#herdr-follow-form').isVisible(), 'the follow form is hidden for a chat with an agent')
+            assert(await page.locator('#herdr-unfollow').isHidden(), '取消跟随 is shown for a chat nobody follows')
+          }
         } else {
           assert(await page.locator('#herdr-send-form').isHidden(), 'the composer is shown for a bare shell')
           assert(await page.locator('#herdr-answer-form').isHidden(), 'the answer form is shown for a bare shell')
+          assert(await page.locator('#herdr-follow-form').isHidden(), 'the follow form is shown for a bare shell')
         }
         // The close button exists in both cases but this run never clicks it.
         assert(await page.locator('#herdr-close-chat').isVisible(), 'the close button is missing')

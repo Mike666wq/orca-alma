@@ -437,7 +437,16 @@
       <div id="herdr-answer-next" class="herdr-answer-next" hidden></div>
       <p class="project-hint">回答屏幕上正在等待的选择；「提交」等于按回车。选项以屏幕上的为准，没有选择在等待时 Alma 会说明。</p>
     </form>
+    <form id="herdr-follow-form" class="herdr-form herdr-follow-form" hidden>
+      <textarea id="herdr-follow-task" rows="2" maxlength="20000" placeholder="它在做什么，什么算完成" aria-label="跟随说明"></textarea>
+      <div class="herdr-form-actions">
+        <button type="submit" id="herdr-follow">跟随</button>
+      </div>
+      <p class="project-hint">让 Alma 的个人 agent 跟着这个会话，直到你写的事情做完；它会在 Alma 里汇报。</p>
+    </form>
+    <div id="herdr-follow-error" class="dialog-error" role="alert" hidden></div>
     <div class="herdr-screen-actions">
+      <button type="button" id="herdr-unfollow" hidden>取消跟随</button>
       <button type="button" id="herdr-close-chat">关闭会话</button>
     </div>
     <div id="herdr-close-error" class="dialog-error" role="alert" hidden></div>

@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.30.0 in this source tree and checked with Orca 1.4.284.**
+**Status: 0.31.0 in this source tree and checked with Orca 1.4.284.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -48,7 +48,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, and its cards grouped by column with each card's agent, body and chat status, plus **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms, read-only: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
-| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task and a form to answer a choice waiting on its screen. See [Herdr workspaces](#herdr-workspaces-终端会话). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task, **查看** to read a chat's visible screen, a composer to hand that chat its next task, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Project card and run configuration | Chat header `▤` and thread menu **项目卡片与设置** | Four tabs: the project card (brief, focus, resume links), the run configuration (preferred agents and skills, default model and reasoning effort, and the tool/model/agent/MCP boundary), Alma's agents (discovered coding CLIs and managed profiles, with run counts), and the read-only task graph. See [Project card and run configuration](#project-card-and-run-configuration). |
@@ -620,22 +620,29 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   stray key; a refused number comes back with its own reason.
   After an answer the input clears, the screen and the roster reload, and any next choice Alma
   reports is shown under the form. The option numbers and wording are the screen's own.
+- **跟随**: a chat with an agent can be handed to Alma's personal agent. Write what the chat is
+  doing and what counts as done, then press **跟随**; it posts `POST /api/herdr/follow` with
+  `{pane, task}` (`alma.herdr.follow`). While Alma is watching, the form is replaced by
+  **取消跟随**, which posts `{pane, stop:true}` and only stops the watching — the chat stays open.
+  A chat the roster already marks `跟随中` opens with **取消跟随** instead of the form. An empty
+  task is refused in the panel (`先写下这个会话在做什么、什么算完成`), and the text is trimmed
+  (20000 characters at most).
 - **关闭会话**: every chat screen ends with **关闭会话**, armed by a first click and carried out
   by a second one within five seconds. It posts `POST /api/herdr/close` with `{pane}`
   (`alma.herdr.close`). This is the dialog's one destructive action: it ends whatever the chat is
   doing, and when Alma opened the workspace for that chat and no other chat is left, the
   workspace closes with it — the confirmation says which happened. Either way the chat leaves the
   roster behind the dialog.
-- **Nothing else writes**: there is no follow, run, keys or workspace button, and the worker
-  builds no other mutating herdr route. Reading a screen is read-only; following a chat still
-  belongs to Alma's own herdr panel.
+- **Nothing else writes**: there is no run, keys or workspace button, and the worker builds no
+  other mutating herdr route. Reading a screen is read-only.
 - A workspace without an id is dropped and one without a label names itself after its folder; a
   chat without a pane id is dropped, its name falls back to what the agent calls itself and then
   to the pane id, and a missing status reads `unknown`. A list that is not an array is
   `Alma 返回的终端工作区无法读取`; a 502 on launch reads `Herdr 离线，无法启动终端会话`, a 502
   on a screen read reads `Herdr 离线，无法读取终端屏幕`, a 502 on continuing a chat reads
   `Herdr 离线，无法把任务交给这个会话`, and a 502 on answering reads
-  `Herdr 离线，无法回答这个会话`; a 502 on closing reads `Herdr 离线，无法关闭这个会话`.
+  `Herdr 离线，无法回答这个会话`; a 502 on closing reads `Herdr 离线，无法关闭这个会话`, and a
+  502 on following reads `Herdr 离线，无法跟随这个会话`.
 
 ### Memories (记忆)
 
@@ -740,6 +747,7 @@ src/worker.ts                       (trusted-worker: separate Node process on th
         │       POST /api/herdr/task  (pane)                                   (continues an open chat)
         │       POST /api/herdr/answer                                        (answers a choice on screen)
         │       POST /api/herdr/close                                         (ends a chat, and its solo workspace)
+        │       POST /api/herdr/follow                                        (Alma watches a chat, or stops)
         │       GET  /api/memories?limit=&offset=   POST /api/memories/search   (memories, read and written)
         │       POST /api/memories   PUT /api/memories/:id   DELETE /api/memories/:id
         │       GET  /api/skills[/:id] · /api/skills-path   PUT /api/skills/:id   POST /api/skills/refresh
@@ -903,6 +911,27 @@ local project names and should stay on the development machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.31.0 — following a chat with Alma's personal agent
+
+- A chat with an agent now offers **跟随**: write what it is doing and what counts as done, then
+  press **跟随**. It posts `POST /api/herdr/follow` with `{pane, task}` through the new
+  `alma.herdr.follow`; Alma's personal agent then watches the chat until that is done and reports
+  back in Alma. While it watches, the dialog shows **取消跟随** instead of the form; that posts
+  `{pane, stop:true}` and only stops the watching, leaving the chat open. A chat the roster
+  already marks `跟随中` opens with **取消跟随**.
+- An empty task is refused in the panel (`先写下这个会话在做什么、什么算完成`), and the text is
+  trimmed (20000 characters at most). The worker reads a 502 as
+  `Herdr 离线，无法跟随这个会话`, shows Alma's own refusal when it sends one, and reads an answer
+  without `ok:true` as `Alma 返回的跟随结果无法读取`.
+- Verified 2026-12-02 from this tree: 102 plugin tests passed (two new: the trimmed task and the
+  followed flag, and stopping with the pane alone; and the missing pane/task, long words, offline
+  502, Alma's refusal with and without a message, and an unreadable answer). TypeScript reported
+  zero errors. `orca plugin check` was valid with no errors or warnings. All twenty-four startup
+  checks passed; the herdr check now refuses empty work, follows with trimmed text, proves the
+  unfollow button replaces the form, then unfollows and proves the form returns; a bare shell keeps
+  the form hidden. The live browser smoke run passed all 26 checks without following anything: it
+  asserts the follow controls match the chat's `跟随中` state and never clicks them.
 
 ### 0.30.0 — deleting a board card
 
@@ -1713,7 +1742,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0` and `v0.30.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0` and `v0.31.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
