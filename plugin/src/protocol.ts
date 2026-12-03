@@ -168,6 +168,25 @@ export type AlmaPrompt = {
   updatedAt: number | null
 }
 export type AlmaPrompts = { prompts: AlmaPrompt[] }
+// One image Alma has cached for a conversation: enough to draw a tile and open its thread. The bytes
+// are a second, cached request (alma.attachment.image); no absolute path or message id crosses.
+export type AlmaGalleryImage = {
+  id: string
+  threadId: string
+  threadTitle: string
+  mediaType: string
+  filename: string
+  width: number
+  height: number
+  createdAt: number | null
+  image: string
+}
+export type AlmaGallery = {
+  images: AlmaGalleryImage[]
+  total: number
+  hasMore: boolean
+  offset: number
+}
 // One background run of Alma's personal runtime: a scheduled routine, a task dispatched to it, or an
 // inbound request. `threadId` is the run's own conversation; `status` is Alma's (`running`, `done`,
 // `failed`, `stopped`, or `waiting` while an approval blocks it).
@@ -1047,6 +1066,9 @@ export type AlmaRequests = {
   'alma.prompts': { input: Record<string, never>; output: AlmaPrompts }
   'alma.prompt.save': { input: { id?: string; name: string; content: string }; output: AlmaPrompt }
   'alma.prompt.delete': { input: { id: string }; output: { deleted: true } }
+  // Alma's gallery cache, one page at a time. Read-only: the panel draws thumbnails from
+  // alma.attachment.image and opens a row's conversation through alma.thread.open.
+  'alma.gallery': { input: { limit?: number; offset?: number }; output: AlmaGallery }
   // Alma as a background agent: what it is running, what it waits to be allowed, and how much of
   // today's budget it has used.
   'alma.orchestration': { input: Record<string, never>; output: AlmaOrchestration }

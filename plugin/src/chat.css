@@ -631,6 +631,26 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .rearview-sep { color: var(--muted); opacity: .55; font-size: 10px; }
 .rearview-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
 .rearview-retry:hover { border-color: var(--accent); color: var(--accent); }
+/* Gallery: a grid of cached images, each a 72px thumbnail with its name, size and thread. */
+#gallery-dialog { width: min(620px, calc(100% - 26px)); }
+.gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; max-height: min(56vh, 480px); overflow-y: auto; margin: 2px 0; }
+.gallery-grid > .nav-empty { grid-column: 1 / -1; }
+.gallery-tile { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 7px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.gallery-thumb { flex: none; display: grid; place-items: center; width: 72px; height: 72px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: var(--canvas); }
+.gallery-thumb.pending { border-style: dashed; }
+.gallery-thumb-note { padding: 0 4px; color: var(--muted); font-size: 9.5px; text-align: center; }
+.gallery-thumb .attachment-image { display: block; width: 72px; height: 72px; max-width: 72px; max-height: 72px; object-fit: cover; border-radius: 0; }
+.gallery-body { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.gallery-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+.gallery-meta { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.gallery-thread { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.gallery-open { justify-self: start; margin-top: 2px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.gallery-open:hover { border-color: var(--accent); color: var(--accent); }
+.gallery-actions { align-items: center; justify-content: space-between; gap: 8px; }
+.gallery-hint { color: var(--muted); font-size: 10.5px; }
+.gallery-hint:empty { display: none; }
+.gallery-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.gallery-retry:hover { border-color: var(--accent); color: var(--accent); }
 #traces-dialog { width: min(520px, calc(100% - 26px)); }
 .traces-list { display: grid; gap: 6px; max-height: min(56vh, 480px); overflow-y: auto; margin: 2px 0; }
 .trace-row { display: grid; gap: 5px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
@@ -1026,4 +1046,8 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
   .transcript-inner { padding: 18px 14px 22px; }
   .composer-region { padding: 6px 10px 8px; }
   .message.user { max-width: 88%; }
+}
+@media (max-width: 420px) {
+  /* One tile per row on the narrowest panel: a 72px thumbnail plus a readable name never overflows. */
+  .gallery-grid { grid-template-columns: 1fr; }
 }

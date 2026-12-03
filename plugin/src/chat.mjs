@@ -19,6 +19,7 @@ const mcpDialog = $('mcp-dialog')
 const providersDialog = $('providers-dialog')
 const connectionsDialog = $('connections-dialog')
 const rearviewDialog = $('rearview-dialog')
+const galleryDialog = $('gallery-dialog')
 const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const agentTaskDialog = $('agent-task-dialog')
@@ -94,6 +95,11 @@ const state = {
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
   rearview: { status: null, stats: null, entries: [], loading: false, error: '' },
+  // Alma's gallery cache, read-only and one page at a time. `pages` counts the pages appended so far
+  // so a later page knows its offset; `busyMore` is the 加载更多 write in flight, and `data` is the
+  // last page's total and hasMore. `failed` remembers which offset a retry should read again. The
+  // image bytes live in the shared imageCache, never here.
+  gallery: { open: false, loading: false, error: '', data: null, pages: 0, busyMore: false, failed: null },
   // Alma's own per-turn traces for the selected chat, newest first. Read on every open and on every
   // refresh, never cached across threads. `steps` keeps the fetched steps of one turn by trace id so a
   // second 步骤 click only toggles what is already there; `open` says whether they are drawn.
@@ -2835,6 +2841,172 @@ function closeRearviewDialog() {
   state.rearview.error = ''
   rearviewDialog.close()
   $('open-rearview').focus()
+}
+
+// Alma's gallery cache, read-only and paged. Every tile draws a thumbnail from the shared image cache
+// (`alma.attachment.image`) and its filename, size and moment; the only write is 打开会话, which
+// focuses the thread Alma says the image belongs to. No absolute path or message id is ever drawn.
+const galleryLimit = 24
+
+function galleryThumb(image) {
+  const thumb = make('div', '', 'gallery-thumb')
+  const cached = imageCache.get(image.image)
+  if (cached === undefined) {
+    thumb.classList.add('pending')
+    thumb.append(make('span', '载入中…', 'gallery-thumb-note'))
+    if (!imagePending.has(image.image)) void loadImage(image.image, () => { if (galleryDialog.open) renderGallery() })
+  } else if (cached === null) {
+    thumb.classList.add('missing')
+    thumb.append(make('span', '不可用', 'gallery-thumb-note'))
+  } else {
+    thumb.append(imageNode({ text: image.filename || '图片' }, cached))
+  }
+  return thumb
+}
+
+function galleryTile(image) {
+  const tile = make('article', '', 'gallery-tile')
+  tile.setAttribute('role', 'listitem')
+  tile.dataset.focusKey = `gallery:${image.id}`
+  tile.append(galleryThumb(image))
+  const body = make('div', '', 'gallery-body')
+  body.append(make('div', image.filename || '图片', 'gallery-name'))
+  const meta = []
+  if (image.width > 0 && image.height > 0) meta.push(`${image.width}×${image.height}`)
+  const when = formatMoment(image.createdAt)
+  if (when) meta.push(when)
+  body.append(make('div', meta.join(' · '), 'gallery-meta'))
+  body.append(make('div', image.threadTitle || '无标题会话', 'gallery-thread'))
+  if (image.threadId) {
+    const open = button('打开会话', 'gallery-open', () => { void openGalleryThread(image) })
+    open.setAttribute('aria-label', `在 Alma 中打开图片所属的会话：${image.threadTitle || '无标题会话'}`)
+    body.append(open)
+  }
+  tile.append(body)
+  return tile
+}
+
+function renderGallery() {
+  const dialogState = state.gallery
+  const images = dialogState.data?.images || []
+  $('gallery-summary').textContent = dialogState.loading && !images.length
+    ? '正在读取…'
+    : dialogState.data
+      ? `共 ${dialogState.data.total} 张 · 已载入 ${images.length} 张`
+      : dialogState.error ? '读取失败' : ''
+  const error = $('gallery-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error))
+    const failed = dialogState.failed
+    // A failed page retries the same offset; a failed first page starts over at zero.
+    if (failed) error.append(button('重试', 'gallery-retry', () => { void loadGallery({ more: failed.more, offset: failed.offset }) }))
+  }
+  const grid = $('gallery-grid')
+  if (dialogState.loading && !images.length) {
+    grid.replaceChildren(make('div', '正在读取图片库…', 'nav-empty project-loading'))
+  } else if (!images.length) {
+    grid.replaceChildren(...(dialogState.error ? [] : [make('div', 'Alma 里还没有缓存的图片', 'nav-empty')]))
+  } else {
+    grid.replaceChildren(...images.map(galleryTile))
+  }
+  const busy = dialogState.loading || dialogState.busyMore
+  const more = $('gallery-more')
+  more.hidden = !dialogState.data?.hasMore
+  more.textContent = busy ? '载入中…' : '加载更多'
+  more.disabled = busy
+  $('gallery-hint').textContent = dialogState.data && !dialogState.data.hasMore && images.length ? '已经到底了' : ''
+}
+
+// One page at a time: `offset` names the row to start at, and an append keeps the tiles already
+// drawn. A page that fails leaves what was drawn in place and remembers where to try again.
+async function loadGallery({ more = false, offset } = {}) {
+  const dialogState = state.gallery
+  if (dialogState.loading || dialogState.busyMore) return
+  const at = Number.isFinite(offset) ? offset : more && dialogState.data ? dialogState.data.offset : 0
+  const appending = more && at > 0
+  if (appending) dialogState.busyMore = true
+  else dialogState.loading = true
+  dialogState.error = ''
+  dialogState.failed = null
+  renderGallery()
+  try {
+    const result = await call('alma.gallery', { limit: galleryLimit, offset: at })
+    if (!result || typeof result !== 'object' || !Array.isArray(result.images)) throw new Error('Alma 返回的图片库无法读取')
+    const images = appending ? [...(dialogState.data?.images || []), ...result.images] : result.images
+    dialogState.data = {
+      images,
+      total: Number(result.total) > 0 ? Math.trunc(Number(result.total)) : 0,
+      hasMore: result.hasMore === true,
+      offset: at + result.images.length
+    }
+    dialogState.pages = appending ? dialogState.pages + 1 : 1
+  } catch (error) {
+    dialogState.error = `读取图片库失败：${errorText(error)}`
+    dialogState.failed = { more: appending, offset: at }
+    if (!appending) {
+      dialogState.data = null
+      dialogState.pages = 0
+    }
+  } finally {
+    dialogState.loading = false
+    dialogState.busyMore = false
+  }
+  if (!galleryDialog.open) return
+  renderGallery()
+}
+
+// A refresh goes back to the first page, as a fresh open would: later pages were read against a total
+// that may have moved since.
+async function refreshGalleryDialog() {
+  const dialogState = state.gallery
+  if (dialogState.loading || dialogState.busyMore) return
+  dialogState.data = null
+  dialogState.pages = 0
+  dialogState.error = ''
+  dialogState.failed = null
+  await loadGallery()
+}
+
+async function openGalleryThread(image) {
+  try {
+    await call('alma.thread.open', { threadId: image.threadId })
+    showFeedback(`已在 Alma 中打开「${image.threadTitle || '无标题会话'}」`)
+  } catch (error) {
+    // The tiles stay: this is one failed focus request, not a failed read.
+    state.gallery.error = `打开会话失败：${errorText(error)}`
+    state.gallery.failed = null
+    renderGallery()
+  }
+}
+
+function openGalleryDialog() {
+  const dialogState = state.gallery
+  dialogState.open = true
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.data = null
+  dialogState.pages = 0
+  dialogState.busyMore = false
+  dialogState.failed = null
+  renderGallery()
+  if (!galleryDialog.open) galleryDialog.showModal()
+  $('gallery-close').focus()
+  void loadGallery()
+}
+
+function closeGalleryDialog() {
+  const dialogState = state.gallery
+  dialogState.open = false
+  dialogState.loading = false
+  dialogState.error = ''
+  dialogState.data = null
+  dialogState.pages = 0
+  dialogState.busyMore = false
+  dialogState.failed = null
+  galleryDialog.close()
+  $('open-gallery').focus()
 }
 
 // Alma's own per-turn traces of one chat: one row per turn of its model loop, newest first, with the
@@ -8061,7 +8233,7 @@ function imageNode(part, dataUrl) {
   return image
 }
 
-async function loadImage(gallery) {
+async function loadImage(gallery, redraw = () => renderMessages('auto')) {
   imagePending.add(gallery)
   try {
     const result = await call('alma.attachment.image', { image: gallery })
@@ -8071,7 +8243,7 @@ async function loadImage(gallery) {
   } finally {
     imagePending.delete(gallery)
   }
-  renderMessages('auto')
+  redraw()
 }
 
 function messageView(message) {
@@ -8810,6 +8982,11 @@ $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()
 rearviewDialog.addEventListener('close', () => $('open-rearview').focus())
+$('open-gallery').onclick = openGalleryDialog
+$('gallery-close').onclick = closeGalleryDialog
+$('gallery-refresh').onclick = () => void refreshGalleryDialog()
+$('gallery-more').onclick = () => void loadGallery({ more: true })
+galleryDialog.addEventListener('close', () => $('open-gallery').focus())
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -9134,7 +9311,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

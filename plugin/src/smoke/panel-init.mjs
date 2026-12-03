@@ -1177,6 +1177,38 @@ const shim = (mode, config = {}) => `(() => {
           return { opened: true }
         }
         ` : ''}
+        ${mode === 'gallery' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: two pages of drawable rows and a cached data URL.
+        window.__smoke.gallery ||= {
+          catalogThreads: [{ id: 't-gal-1', title: '图片会话', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          pages: [
+            { images: [
+              { id: 'gi_1', threadId: 't-gal-1', threadTitle: '图片会话', mediaType: 'image/png', filename: 'a.png', width: 640, height: 480, createdAt: 1700000000000, image: '/api/gallery/cache/a.png' },
+              { id: 'gi_2', threadId: '', threadTitle: '', mediaType: 'image/jpeg', filename: 'b.jpg', width: 1024, height: 768, createdAt: 1699999000000, image: '/api/gallery/cache/b.jpg' }
+            ], total: 3, hasMore: true },
+            { images: [
+              { id: 'gi_3', threadId: 't-gal-1', threadTitle: '图片会话', mediaType: 'image/png', filename: 'c.png', width: 320, height: 240, createdAt: 1699998000000, image: '/api/gallery/cache/c.png' }
+            ], total: 3, hasMore: false }
+          ],
+          reads: [], fails: false, opens: []
+        }
+        const gallery = window.__smoke.gallery
+        if (name === 'alma.catalog') return { threads: gallery.catalogThreads, workspaces: gallery.catalogWorkspaces }
+        if (name === 'alma.gallery') {
+          gallery.reads.push({ ...input })
+          if (gallery.fails) { gallery.fails = false; throw new Error('烟雾测试：图片库读取失败') }
+          const page = Number(input?.offset) >= 2 ? gallery.pages[1] : gallery.pages[0]
+          return { images: page.images.map(image => ({ ...image })), total: page.total, hasMore: page.hasMore, offset: Number(input?.offset) || 0 }
+        }
+        if (name === 'alma.attachment.image') return { dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }
+        if (name === 'alma.thread.open') {
+          gallery.opens.push(input)
+          return { opened: true }
+        }
+        ` : ''}
         ${mode === 'traces' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1379,7 +1411,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1437,6 +1469,7 @@ const labels = {
   herdr: 'herdr workspaces, chats, a pane screen, its composer, answer form, follow and two-click close with a worker shim',
   mcp: 'MCP servers: two rows with badges, transport and counters, cached 工具 and 资源 expansions, text and binary 读取, and a failed read with retry',
   rearview: 'rearview: three rows with badges, chips and a thread title, 打开 opens it once, and a failed read retries',
+  gallery: 'gallery: two tiles with thumbnails, a paged 加载更多, 打开会话 and a failed page with retry',
   traces: 'per-turn traces: both turns, step expansion, a failed read with retry and a failed step read with retry'
 }
 async function check(mode) {
@@ -5422,6 +5455,94 @@ async function checkRearview() {
   }
 }
 
+async function checkGallery() {
+  const label = 'gallery'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const tiles = () => page.locator('#gallery-grid .gallery-tile')
+  try {
+    await page.goto(`${origin}/chat.html?mode=gallery`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The new footer button must stay clickable at the narrowest panel width, beside 回顾.
+    if (!(await page.locator('#open-gallery').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-gallery').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    if ((await page.textContent('#open-gallery')) !== '图片') return fail('the footer button is not labelled 图片')
+    await page.click('#open-gallery')
+    const opened = await page.waitForFunction(() => document.querySelector('#gallery-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#gallery-grid .gallery-tile').length === 2, null, { timeout: 5000 })
+    if ((await page.textContent('#gallery-summary')) !== '共 3 张 · 已载入 2 张') return fail(`the summary reads ${await page.textContent('#gallery-summary')}`)
+    const first = tiles().nth(0)
+    const second = tiles().nth(1)
+    const firstText = await first.innerText()
+    for (const expected of ['a.png', '640×480']) if (!firstText.includes(expected)) return fail(`the first tile is missing ${JSON.stringify(expected)}: ${JSON.stringify(firstText)}`)
+    const secondText = await second.innerText()
+    for (const expected of ['b.jpg', '1024×768']) if (!secondText.includes(expected)) return fail(`the second tile is missing ${JSON.stringify(expected)}: ${JSON.stringify(secondText)}`)
+    // Both thumbnails are data URLs drawn from the cache, never a gallery URL the CSP would refuse.
+    await page.waitForFunction(() => document.querySelectorAll('#gallery-grid .gallery-tile img').length === 2, null, { timeout: 5000 })
+    const sources = await page.evaluate(() => Array.from(document.querySelectorAll('#gallery-grid .gallery-tile img'), image => image.src.slice(0, 22)))
+    if (!sources.every(source => source === 'data:image/png;base64,')) return fail(`a thumbnail is not a data URL: ${JSON.stringify(sources)}`)
+    // Only the row with a thread offers 打开会话, and it asks Alma to focus exactly that thread.
+    if ((await first.locator('.gallery-open').count()) !== 1) return fail('the first tile has no 打开会话')
+    if ((await second.locator('.gallery-open').count()) !== 0) return fail('a tile without a thread offered 打开会话')
+    await first.locator('.gallery-open').click()
+    const focusSent = await page.waitForFunction(() => (window.__smoke.gallery?.opens || []).length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!focusSent) return fail('打开会话 did not call alma.thread.open')
+    const openCall = await page.evaluate(() => window.__smoke.gallery.opens[0])
+    if (JSON.stringify(openCall) !== JSON.stringify({ threadId: 't-gal-1' })) return fail(`alma.thread.open was sent ${JSON.stringify(openCall)}`)
+    // 加载更多 appends the third tile, then the dialog says it reached the end.
+    if (!(await page.locator('#gallery-more').isVisible())) return fail('a page with hasMore offered no 加载更多')
+    await page.click('#gallery-more')
+    await page.waitForFunction(() => document.querySelectorAll('#gallery-grid .gallery-tile').length === 3, null, { timeout: 5000 })
+    if ((await page.textContent('#gallery-summary')) !== '共 3 张 · 已载入 3 张') return fail(`the summary after paging reads ${await page.textContent('#gallery-summary')}`)
+    if (await page.locator('#gallery-more').isVisible()) return fail('加载更多 survived the last page')
+    if ((await page.textContent('#gallery-hint')) !== '已经到底了') return fail(`the end hint reads ${await page.textContent('#gallery-hint')}`)
+    // The grid fits both panel widths without widening the page or the dialog.
+    for (const width of [420, 320]) {
+      await page.setViewportSize({ width, height: 760 })
+      const fits = await page.evaluate(() => {
+        const grid = document.querySelector('#gallery-grid')
+        const box = grid.getBoundingClientRect()
+        return document.documentElement.scrollWidth <= document.documentElement.clientWidth
+          && box.right <= document.documentElement.clientWidth
+          && [...grid.querySelectorAll('.gallery-tile')].every(tile => tile.getBoundingClientRect().right <= box.right + 0.5)
+      })
+      if (!fits) return fail(`the gallery grid does not fit cleanly at ${width}px`)
+    }
+    await page.setViewportSize({ width: 420, height: 760 })
+    const offsets = await page.evaluate(() => window.__smoke.gallery.reads.map(read => Number(read.offset) || 0))
+    if (JSON.stringify(offsets) !== JSON.stringify([0, 2])) return fail(`the pages were read at ${JSON.stringify(offsets)}`)
+    // A failed page explains itself and offers 重试; the retry re-reads the same offset.
+    await page.evaluate(() => { window.__smoke.gallery.fails = true })
+    await page.click('#gallery-refresh')
+    const failedRead = await page.waitForFunction(() => {
+      const error = document.querySelector('#gallery-error')
+      return error && !error.hidden && (error.textContent || '').includes('读取图片库失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedRead) return fail('a failed gallery read was not explained')
+    if (!(await page.locator('.gallery-retry').isVisible())) return fail('a failed read offered no retry')
+    await page.click('.gallery-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#gallery-grid .gallery-tile').length === 2 && document.querySelector('#gallery-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the first page again')
+    await page.click('#gallery-close')
+    await page.waitForFunction(() => !document.querySelector('#gallery-dialog')?.open, null, { timeout: 5000 })
+    if ((await page.evaluate(() => document.activeElement?.id)) !== 'open-gallery') return fail('closing did not return focus to the footer button')
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const writes = requests.filter(name => !/^alma\.(gallery|attachment\.image|thread\.open|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the footer opens at the narrow width, two tiles draw data-URL thumbnails with names and sizes, 打开会话 focuses once, 加载更多 appends to the end, and a failed page retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkTraces() {
   const label = 'traces'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -5550,6 +5671,7 @@ try {
   await checkProviders()
   await checkConnections()
   await checkRearview()
+  await checkGallery()
   await checkTraces()
 } finally {
   await browser.close()
