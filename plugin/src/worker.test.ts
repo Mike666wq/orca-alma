@@ -5810,6 +5810,91 @@ test('alma.loops maps Alma\'s running loops, drops unusable rows, caps at 50 and
   assert.equal(await down.worker.request('alma.loops', {}).catch((error: Error) => error.message), 'loop store is unavailable')
 })
 
+test('alma.overview reads its four lightweight routes independently and leaves each failed source unknown', async () => {
+  const agents = {
+    discovered: [{ name: 'Claude Code' }],
+    stats: { totalCompleted: 3, totalFailed: 1 },
+    running: [
+      { id: '  task-1  ', description: '  整理发布\n清单  ', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 12, prompt: 'SECRET-PROMPT' },
+      { id: '   ', description: 'no id' }
+    ],
+    recent: [{ id: 'done-1', description: 'SECRET-RECENT' }]
+  }
+  const servers = [
+    { id: 'computer-use', name: 'computer-use', config: { command: 'SECRET-COMMAND', args: ['SECRET-ARG'], env: { TOKEN: 'SECRET-ENV' } }, status: 'connected' },
+    { id: 'remote', name: 'remote', config: { url: 'https://SECRET-URL.example' }, status: 'disconnected' },
+    // Neither id nor name: unusable and never counted as configured.
+    { config: { command: 'SECRET-ORPHAN' } }
+  ]
+  const routes: [RegExp, Handler][] = [
+    [/^GET \/api\/loops$/, () => ok({ loops: [
+      { threadId: ' t-loop-1 ', title: 'SECRET-TITLE', prompt: 'SECRET-LOOP-PROMPT', intervalMs: 60_000, iterations: 1 },
+      { threadId: '', prompt: 'dropped' },
+      { threadId: 't-empty', prompt: ' \n\t ' }
+    ] })],
+    [/^GET \/api\/agents$/, () => ok(agents)],
+    [/^GET \/api\/mcp-servers$/, () => ok(servers)],
+    // `ghost` is initialized but not configured, so it never inflates the connected count.
+    [/^GET \/api\/mcp-client\/status$/, () => ok({ servers: [
+      { name: 'computer-use', initialized: true, toolCount: 23, resourceCount: 4 },
+      { name: 'remote', initialized: 'true' },
+      { name: 'ghost', initialized: true }
+    ] })]
+  ]
+  const entry = await mount([...catalogRoutes(), ...routes])
+  assert.deepEqual(await entry.worker.request('alma.overview', {}), {
+    // Loops use the same usability rule as alma.loops: a thread id and a prompt are both required.
+    loops: { known: true, count: 1 },
+    // The running list is the shared bounded mapper's answer, not Alma's stats counter.
+    subagents: {
+      known: true,
+      running: 1,
+      tasks: [{ id: 'task-1', description: '整理发布 清单', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 12 }]
+    },
+    mcp: { known: true, connected: 1, configured: 2 }
+  })
+  // Exactly the four lightweight reads plus the catalog and approval polling every panel mount runs;
+  // no settings, tools, resources or agent detail, and nothing beyond the mapped counters crosses.
+  // The background routes are dropped by path alone because their polls may land mid-request.
+  assert.deepEqual(
+    entry.calls.filter(call => {
+      const path = call.path.split('?')[0]
+      return path.startsWith('/api/') && !['/api/workspaces', '/api/threads', '/api/handoff/tool-approvals', '/api/handoff/user-questions'].includes(path)
+    }).map(call => `${call.method} ${call.path}`).sort(),
+    ['GET /api/agents', 'GET /api/loops', 'GET /api/mcp-client/status', 'GET /api/mcp-servers']
+  )
+  assert.ok(!JSON.stringify(await entry.worker.request('alma.overview', {})).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+
+  // A failed store leaves only its own source unknown; the other reads still populate.
+  const partial = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/loops$/, () => ({ status: 500, body: { error: 'loop store is unavailable' } })],
+    [/^GET \/api\/agents$/, () => ok(agents)],
+    [/^GET \/api\/mcp-servers$/, () => ({ status: 500, body: { error: 'mcp store is unavailable' } })],
+    [/^GET \/api\/mcp-client\/status$/, () => ok({ servers: [] })]
+  ])
+  const partialResult = await partial.worker.request('alma.overview', {}) as { loops: any; subagents: any; mcp: any }
+  assert.deepEqual(partialResult.loops, { known: false })
+  assert.equal(partialResult.subagents.known, true)
+  assert.equal(partialResult.subagents.running, 1)
+  assert.deepEqual(partialResult.mcp, { known: false })
+
+  // A malformed shape is unknown too: a bare number is never drawn as a zero.
+  const malformed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/loops$/, () => ok({ loops: 'nope' })],
+    [/^GET \/api\/agents$/, () => ok({ running: {} })],
+    [/^GET \/api\/mcp-servers$/, () => ok({ nope: true })],
+    [/^GET \/api\/mcp-client\/status$/, () => ok({ servers: [] })]
+  ])
+  assert.deepEqual(await malformed.worker.request('alma.overview', {}), {
+    loops: { known: false },
+    subagents: { known: false },
+    mcp: { known: false }
+  })
+})
+
 test('alma.mcp.servers reads four paths, maps stdio and http servers, joins status and never carries config', async () => {
   const servers = [
     {

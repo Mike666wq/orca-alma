@@ -169,6 +169,10 @@ const state = {
     herdrSleeping: null, herdrSleepingError: '', herdrSleepingLoading: false,
     herdrWakeConfirm: '', herdrWaking: ''
   },
+  // 总览's three independent counters (loops, running subagents, connected MCP). Each is `null` until
+  // its own read answers and stays `null` when that source is unknown; `seq` invalidates a read that
+  // lands after the dialog was closed or refreshed again. Read on open and on ↻, never by the poll.
+  overview: { loops: null, subagents: null, mcp: null, loading: false, error: '', seq: 0 },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
   context: null, contextKey: '', contextOpen: false, compacting: false,
@@ -3969,14 +3973,52 @@ async function openTodayThread(entry) {
 }
 
 // 总览: one row of tiles that turns every section of the dialog into a jump target. Every count comes
-// from state the dialog already holds — the orchestration read for the runs, approvals and today, and
-// each section's own read for routines, swarms, boards, terminals and the heartbeat. A source that is
-// still loading or failed reads `—` and its tile is disabled, so a tile never claims a zero it does
+// from state the dialog already holds — the orchestration read for the runs, approvals and today, the
+// separate lightweight overview read for loops, subagents and MCP, and each section's own read for
+// routines, swarms, boards, terminals and the heartbeat. A source that is still loading or failed
+// reads `—`; a section tile is then disabled, but the three detail entry points (循环, 子代理, MCP)
+// stay usable because their dialog or section can explain itself. A tile never claims a zero it does
 // not know.
+const overviewSourceCount = (source, field) => source && source.known ? source[field] : null
+
 const overviewTiles = [
   { label: '运行中', section: 'runs-block', count: data => data?.running, note: () => '' },
   { label: '等待批准', section: 'personal-approvals-block', count: data => data?.pendingApprovals, note: () => '' },
-  { label: '今日失败', section: 'today-block', count: data => data?.today?.attention?.length, note: () => '' },
+  {
+    // Alma's attention list covers `today.days` days, not just today, so the label says 需处理 and
+    // the note states the window. When the 今日 block hid itself (nothing to report at all) there is
+    // nowhere to jump, so the tile is disabled instead of focusing a hidden heading.
+    label: '需处理', section: 'today-block',
+    count: data => data?.today?.attention?.length,
+    note: data => data?.today?.days > 1 ? `近 ${data.today.days} 天` : '',
+    available: data => {
+      const today = data?.today
+      if (!today) return false
+      return !!((today.attention?.length) || (today.items?.length) || (today.quiet?.length) || today.running > 0)
+    }
+  },
+  {
+    label: '循环', section: 'loops-dialog', jump: 'loops', available: () => true,
+    count: (data, dialogState, overview) => overviewSourceCount(overview.loops, 'count'),
+    note: () => ''
+  },
+  {
+    label: '子代理', section: 'agents-block', available: () => true,
+    count: (data, dialogState, overview) => overviewSourceCount(overview.subagents, 'running'),
+    note: (data, dialogState, overview) => {
+      const subagents = overview.subagents
+      return subagents && subagents.known && subagents.running > subagents.tasks.length
+        ? `显示 ${subagents.tasks.length} 个` : ''
+    }
+  },
+  {
+    label: 'MCP', section: 'mcp-dialog', jump: 'mcp', available: () => true,
+    count: (data, dialogState, overview) => overviewSourceCount(overview.mcp, 'connected'),
+    note: (data, dialogState, overview) => {
+      const mcp = overview.mcp
+      return mcp && mcp.known ? `共 ${mcp.configured} 个` : ''
+    }
+  },
   {
     label: '例程', section: 'routine-block',
     count: (data, dialogState) => dialogState.routines ? dialogState.routines.jobs.filter(job => job.enabled).length : null,
@@ -4010,11 +4052,27 @@ const overviewTiles = [
   }
 ]
 
+// A tile jumps inside the dialog, or ends the dialog and opens the detail dialog that owns the count.
+// Closing first matters: two nested modals leave the lower one unreachable until the top one is
+// dismissed, and a close refused because a write is in flight must not open one anyway.
+function jumpOverviewTile(tile) {
+  if (tile.jump === 'loops') {
+    if (closeOrchestrationDialog()) openLoopsDialog()
+    return
+  }
+  if (tile.jump === 'mcp') {
+    if (closeOrchestrationDialog()) openMcpDialog()
+    return
+  }
+  focusOverviewSection(tile.section)
+}
+
 // Scroll the section into view and move focus to its heading. The heading carries `tabindex="-1"` from
-// the render pass, so the move is visible and the next Tab continues from there.
+// the render pass, so the move is visible and the next Tab continues from there. A hidden block (the
+// 今日 section with nothing to report) is not a jump target.
 function focusOverviewSection(section) {
   const block = $(section)
-  if (!block) return
+  if (!block || block.hidden) return
   block.scrollIntoView({ block: 'start' })
   const heading = block.querySelector('h3.usage-heading')
   if (heading) heading.focus()
@@ -4022,17 +4080,19 @@ function focusOverviewSection(section) {
 
 function renderOverview(data, dialogState) {
   const strip = $('overview-strip')
+  const overview = state.overview
   // Replacing a tile drops focus to <body>; keep the focused control's key across the rebuild, so a
-  // poll that lands while a tile has focus does not move the person's place.
+  // poll or a refresh that lands while a tile has focus does not move the person's place.
   const focusedKey = focusKeyNow()
   strip.replaceChildren(...overviewTiles.map(tile => {
-    const node = button('', 'overview-tile', () => focusOverviewSection(tile.section))
+    const node = button('', 'overview-tile', () => jumpOverviewTile(tile))
     node.dataset.section = tile.section
     node.dataset.focusKey = `overview:${tile.section}`
-    const count = tile.count(data, dialogState)
-    const note = tile.note(data, dialogState)
+    const count = tile.count(data, dialogState, overview)
+    const note = tile.note(data, dialogState, overview)
     const known = count !== null && count !== undefined
-    node.disabled = !known
+    const available = tile.available ? tile.available(data, dialogState, overview) : known
+    node.disabled = !available
     node.append(make('span', known ? String(count) : '—', 'overview-count'))
     node.append(make('span', tile.label, 'overview-label'))
     if (note) node.append(make('span', note, 'overview-note'))
@@ -4045,6 +4105,115 @@ function renderOverview(data, dialogState) {
     if (heading && !heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
   }
   restoreFocusKey(focusedKey)
+}
+
+// The bounded running-subagent list inside 编排. Its rows come from `alma.overview`, which maps them
+// with the same bounded task mapper the Agents view uses, and each 查看 opens the existing task
+// inspector. A source still loading or unknown says so; it never draws a bare zero.
+let agentsOverviewSignature = ''
+function renderAgentsOverview() {
+  const overview = state.overview
+  const subagents = overview.subagents
+  const signature = JSON.stringify([overview.loading, overview.error, subagents])
+  if (signature === agentsOverviewSignature) return
+  agentsOverviewSignature = signature
+  const focusedKey = focusKeyNow()
+  const status = $('agents-status')
+  const list = $('agents-running')
+  const error = $('agents-error')
+  error.hidden = true
+  error.replaceChildren()
+  if (!subagents) {
+    status.textContent = overview.loading ? '正在读取…' : ''
+    list.replaceChildren(make('div', overview.loading ? '正在读取正在运行的子代理…' : '无法读取正在运行的子代理', 'nav-empty'))
+    if (overview.error) {
+      status.textContent = ''
+      error.hidden = false
+      error.append(make('span', overview.error), button('重试', 'agents-overview-retry', () => void loadOverviewSources()))
+    }
+    restoreFocusKey(focusedKey)
+    return
+  }
+  const tasks = subagents.tasks
+  status.textContent = tasks.length < subagents.running
+    ? `${subagents.running} 个运行中 · 显示前 ${tasks.length} 个`
+    : `${subagents.running} 个运行中`
+  if (!tasks.length) {
+    list.replaceChildren(make('div', '没有正在运行的子代理', 'nav-empty'))
+    restoreFocusKey(focusedKey)
+    return
+  }
+  list.replaceChildren(...tasks.map(task => {
+    const row = make('div', '', 'agent-row')
+    row.setAttribute('role', 'listitem')
+    row.append(make('span', '▶', 'agent-icon'))
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', task.description || task.id, 'agent-name'))
+    const meta = [task.type, task.model, `已运行 ${task.runMinutes} 分钟`].filter(Boolean).join(' · ')
+    if (meta) body.append(make('span', meta, 'agent-meta'))
+    const view = button('查看', 'agents-overview-open', event => openAgentTask(task.id, event.currentTarget))
+    view.dataset.focusKey = `agents-task:${task.id}`
+    view.setAttribute('aria-label', `查看子代理任务：${task.description || task.id}`)
+    row.append(body, make('span', task.status || '未知', 'agent-badge'), view)
+    return row
+  }))
+  restoreFocusKey(focusedKey)
+}
+
+// 总览's three independent counters. One request carries all three so a single refresh reads them
+// together; each source inside it is already mapped by the worker, and an unknown source stays null.
+// `seq` drops an answer that landed after the dialog closed or a newer refresh began; the panel never
+// polls this, so the four-second run poll cannot ride on it.
+async function loadOverviewSources() {
+  const overview = state.overview
+  const seq = ++overview.seq
+  overview.loading = true
+  overview.error = ''
+  renderAgentsOverview()
+  renderOverview(state.orchestrationDialog.data, state.orchestrationDialog)
+  try {
+    const result = await call('alma.overview')
+    if (seq !== overview.seq || !orchestrationDialog.open) return
+    const source = value => value && value.known === true
+    const loops = result?.loops
+    const subagents = result?.subagents
+    const mcp = result?.mcp
+    overview.loops = source(loops) && Number.isFinite(loops.count) ? { known: true, count: loops.count } : null
+    overview.subagents = source(subagents) && Number.isFinite(subagents.running) && Array.isArray(subagents.tasks)
+      ? { known: true, running: subagents.running, tasks: subagents.tasks }
+      : null
+    overview.mcp = source(mcp) && Number.isFinite(mcp.connected) && Number.isFinite(mcp.configured)
+      ? { known: true, connected: mcp.connected, configured: mcp.configured }
+      : null
+    overview.error = ''
+  } catch (error) {
+    if (seq !== overview.seq || !orchestrationDialog.open) return
+    overview.loops = null
+    overview.subagents = null
+    overview.mcp = null
+    overview.error = errorText(error)
+  } finally {
+    if (seq === overview.seq) {
+      overview.loading = false
+      if (orchestrationDialog.open) {
+        renderAgentsOverview()
+        renderOverview(state.orchestrationDialog.data, state.orchestrationDialog)
+      }
+    }
+  }
+}
+
+// Drop the last overview read and its rendered rows before a new dialog opens; the caller starts one
+// new read immediately, so the section says 正在读取 rather than claiming a zero.
+function resetOverviewSources() {
+  const overview = state.overview
+  overview.seq += 1
+  overview.loops = null
+  overview.subagents = null
+  overview.mcp = null
+  overview.loading = true
+  overview.error = ''
+  agentsOverviewSignature = ''
 }
 
 // 今日: what Alma's own runtime finished today and what needs the person. The block is hidden when
@@ -6817,8 +6986,10 @@ function renderOrchestration() {
   // A reload that no longer lists the steered run closes its form: there is nothing left to steer.
   if (data && dialogState.steerId && !data.runs.some(run => run.id === dialogState.steerId)) resetSteer()
   // Routines load on their own schedule (open, refresh, after a write), so they draw before the
-  // orchestration read has an answer.
+  // orchestration read has an answer. The subagent rows come from the separate overview read and
+  // redraw on that read too; their signature keeps this poll from rebuilding identical rows.
   renderRoutines()
+  renderAgentsOverview()
   $('orchestration-error').textContent = dialogState.error
   $('orchestration-error').hidden = !dialogState.error
   $('dispatch-error').textContent = dialogState.dispatchError
@@ -7093,10 +7264,12 @@ function openOrchestrationDialog() {
   dialogState.herdrSleepingLoading = false
   dialogState.herdrWakeConfirm = ''
   dialogState.herdrWaking = ''
+  resetOverviewSources()
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
+  void loadOverviewSources()
   void loadRoutines()
   void loadHeartbeat()
   void loadBoards()
@@ -7108,7 +7281,7 @@ function openOrchestrationDialog() {
 }
 
 function closeOrchestrationDialog() {
-  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) return
+  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) return false
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
   clearTimeout(boardConfirmTimer)
@@ -7142,8 +7315,12 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.herdrWakeConfirm = ''
   state.orchestrationDialog.herdrWaking = ''
   clearTimeout(herdrWakeTimer)
+  // A read still in flight must not paint into a closed dialog or the next open.
+  state.overview.seq += 1
+  state.overview.loading = false
   orchestrationDialog.close()
   $('open-orchestration').focus()
+  return true
 }
 
 async function dispatchTask() {
@@ -9521,7 +9698,7 @@ for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 
   })
 }
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr(); void loadHerdrSleeping() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadOverviewSources(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr(); void loadHerdrSleeping() }
 $('herdr-new').onclick = openHerdrForm
 $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }

@@ -22,7 +22,7 @@ import type {
   AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
-  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaGallery, AlmaGalleryImage, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaGallery, AlmaGalleryImage, AlmaOrchestration, AlmaOverview, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaConnection, AlmaConnections,
@@ -969,6 +969,58 @@ async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; 
     if (resources.length === mcpLimits.resources) break
   }
   return { servers, tools, resources }
+}
+
+// The 总览 counters: three independent GETs, each caught on its own so one failing store leaves only
+// that source unknown. The subagent list is the same bounded mapping the Agents view uses. Loops are
+// counted with the same usability rule as `getLoops`, without carrying a prompt; MCP counts configured
+// servers and how many of them the status read says are initialized, without carrying any config.
+const overviewSourceUnknown = <T>(): T => ({ known: false }) as T
+
+async function getOverview(base: string): Promise<AlmaOverview> {
+  const [loopsReply, agentsReply, serversReply, statusReply] = await Promise.all([
+    api<any>(base, '/api/loops').catch(() => null),
+    api<any>(base, '/api/agents').catch(() => null),
+    api<any>(base, '/api/mcp-servers').catch(() => null),
+    api<any>(base, '/api/mcp-client/status').catch(() => null)
+  ])
+  let loops: AlmaOverview['loops'] = overviewSourceUnknown()
+  if (Array.isArray(loopsReply?.loops)) {
+    let count = 0
+    for (const row of loopsReply.loops) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+      if (!text(row.threadId).trim()) continue
+      if (!text(row.prompt).trim()) continue
+      count += 1
+      if (count === loopListLimit) break
+    }
+    loops = { known: true, count }
+  }
+  let subagents: AlmaOverview['subagents'] = overviewSourceUnknown()
+  if (agentsReply && typeof agentsReply === 'object' && !Array.isArray(agentsReply) && Array.isArray(agentsReply.running)) {
+    const tasks = mapAgentTasks(agentsReply.running)
+    subagents = { known: true, running: tasks.length, tasks }
+  }
+  let mcp: AlmaOverview['mcp'] = overviewSourceUnknown()
+  if (Array.isArray(serversReply) && Array.isArray(statusReply?.servers)) {
+    const statusRows = statusReply.servers
+    let configured = 0
+    let connected = 0
+    for (const row of serversReply) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+      const rawId = activityText(row.id, mcpIdMax)
+      const rawName = activityText(row.name, mcpNameMax)
+      if (!rawId && !rawName) continue
+      const id = rawId || rawName.slice(0, mcpIdMax)
+      configured += 1
+      const status = statusRows.find((entry: any) => entry && typeof entry === 'object' && !Array.isArray(entry)
+        && (activityText(entry.name, mcpNameMax) === id || (rawName !== '' && activityText(entry.name, mcpNameMax) === rawName)))
+      if (status?.initialized === true) connected += 1
+      if (configured === mcpLimits.servers) break
+    }
+    mcp = { known: true, connected, configured }
+  }
+  return { loops, subagents, mcp }
 }
 
 // One MCP resource's content. Text crosses with its newlines, bounded; a binary resource crosses as
@@ -5251,6 +5303,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     return getOrchestration(base)
   })
+  // The three 总览 counters are their own read, on open and on refresh, never on the run poll.
+  orca.panels.handle('alma.overview', async () => getOverview(await baseUrl(orca)))
   orca.panels.handle('alma.personal.dispatch', async ({ title, task, model }) => {
     const base = await baseUrl(orca)
     return dispatchPersonal(base, { title, task, model })
