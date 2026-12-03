@@ -27,6 +27,7 @@ import type {
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaConnection, AlmaConnections,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaStorage, AlmaThread, AlmaTrashedThread,
+  AlmaVitals,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -2040,6 +2041,55 @@ async function getStorage(base: string): Promise<AlmaStorage> {
       ? { available: true, enabled: sync.enabled === true, lastSnapshotAt: stamp(sync.lastSnapshotAt) }
       : { available: false, enabled: false, lastSnapshotAt: null }
   }
+}
+
+// Alma's own state, read-only from `GET /api/alma/vitals`. Alma's handler computes `fatigue` (0–100)
+// and the `level` word from its fatigue file (awake/tired/sleepy/sleeping) and reads `mood` and
+// `energy` from its emotion base file; when that file is missing or older than six hours it answers
+// mood:null and its default 7/7. (`valence` is not carried: no row needs it.) Nothing here is
+// guessed: only real numbers or decimal numeric strings count, out-of-range values are clamped, an
+// unrecognised level or a stamp that cannot be a real update moment becomes null, and `available`
+// says whether the endpoint answered a readable object at all.
+const vitalLevels = new Set<string>(['awake', 'tired', 'sleepy', 'sleeping'])
+const vitalDecimal = /^-?(?:\d+\.?\d*|\.\d+)$/
+function unavailableVitals(): AlmaVitals {
+  return { available: false, fatigue: null, level: null, isNight: null, mood: null, energy: null, updated: null }
+}
+
+function vitalNumber(value: unknown, min: number, max: number, decimals: number): number | null {
+  // A number, or a plain decimal string; booleans and arrays are not numbers even though Number()
+  // would coerce them.
+  const raw = typeof value === 'number' ? value : typeof value === 'string' && vitalDecimal.test(value.trim()) ? Number(value) : NaN
+  if (!Number.isFinite(raw)) return null
+  const factor = 10 ** decimals
+  return Math.round(Math.min(max, Math.max(min, raw)) * factor) / factor
+}
+
+function vitalUpdated(value: unknown): number | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const ms = Date.parse(value)
+  // A real update moment is in the past (a small clock skew is tolerated); anything else is not shown.
+  return Number.isFinite(ms) && ms > 0 && ms <= Date.now() + 60000 ? ms : null
+}
+
+function mapVitals(data: any): AlmaVitals {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailableVitals()
+  const level = typeof data.level === 'string' && vitalLevels.has(data.level.trim())
+    ? data.level.trim() as AlmaVitals['level']
+    : null
+  return {
+    available: true,
+    fatigue: vitalNumber(data.fatigue, 0, 100, 0),
+    level,
+    isNight: typeof data.isNight === 'boolean' ? data.isNight : null,
+    mood: text(data.mood).trim().slice(0, 80) || null,
+    energy: vitalNumber(data.energy, 0, 10, 1),
+    updated: vitalUpdated(data.updated)
+  }
+}
+
+async function getVitals(base: string): Promise<AlmaVitals> {
+  return mapVitals(await api<any>(base, '/api/alma/vitals'))
 }
 
 // Alma's background orchestration: its personal runtime's runs and the actions waiting for approval.
@@ -5459,6 +5509,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Alma's local data footprint and cloud-sync state for the usage dialog's 存储 section. The
   // storage total is required; the sync state degrades to unavailable instead of failing the read.
   orca.panels.handle('alma.storage', async () => getStorage(await baseUrl(orca)))
+  // Read-only: Alma's own current state — fatigue and its level word, day/night, and the emotion
+  // base file's mood and energy. Every field may be missing or null; the panel draws only what Alma
+  // actually answered.
+  orca.panels.handle('alma.vitals', async () => getVitals(await baseUrl(orca)))
 
   orca.panels.handle('alma.approvals', async () => {
     const base = await baseUrl(orca)

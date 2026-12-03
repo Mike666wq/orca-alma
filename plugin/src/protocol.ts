@@ -801,6 +801,23 @@ export type AlmaStorage = {
   sync: { available: boolean; enabled: boolean; lastSnapshotAt: number | null }
 }
 
+// Alma's own state as `GET /api/alma/vitals` reports it. `fatigue` is its 0–100 counter and `level`
+// the word it derives from it; `isNight` is its clock's day/night answer. The rest comes from the
+// emotion base file: a free-text mood and the documented 0–10 energy (Alma's valence is dropped —
+// no row needs it). Alma itself answers nulls for the emotion side when that file is missing or
+// older than six hours, so every field is nullable. `available` is false when the endpoint did not
+// answer a readable object at all. `updated` is the emotion file's own stamp as epoch milliseconds,
+// only when it can be a real past moment.
+export type AlmaVitals = {
+  available: boolean
+  fatigue: number | null
+  level: 'awake' | 'tired' | 'sleepy' | 'sleeping' | null
+  isNight: boolean | null
+  mood: string | null
+  energy: number | null
+  updated: number | null
+}
+
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -1241,6 +1258,9 @@ export type AlmaRequests = {
   'alma.savings': { input: Record<string, never>; output: { prompt: AlmaPromptSavings; runtime: AlmaRuntimeSavings } }
   // Alma's storage total and cloud-sync state; read once per usage open, not per period.
   'alma.storage': { input: Record<string, never>; output: AlmaStorage }
+  // Read-only: Alma's own current state — fatigue and its level word, day/night, and the emotion
+  // base file's mood and energy. Every field may be missing; the panel draws what it has.
+  'alma.vitals': { input: Record<string, never>; output: AlmaVitals }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

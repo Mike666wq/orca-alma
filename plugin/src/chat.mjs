@@ -18,6 +18,7 @@ const loopsDialog = $('loops-dialog')
 const mcpDialog = $('mcp-dialog')
 const providersDialog = $('providers-dialog')
 const connectionsDialog = $('connections-dialog')
+const vitalsDialog = $('vitals-dialog')
 const rearviewDialog = $('rearview-dialog')
 const galleryDialog = $('gallery-dialog')
 const tracesDialog = $('traces-dialog')
@@ -92,6 +93,11 @@ const state = {
   // computers), read on every open and refresh, never cached. The rows carry a state word, a short
   // detail and a count only; no path, account id, token or address ever reached the panel.
   connections: { open: false, data: null, loading: false, error: '' },
+  // Alma's own current state (its vitals endpoint): fatigue and its level word, day/night, and the
+  // emotion base's mood and energy. Read on every open and refresh, never cached. Every field can be
+  // missing; the panel draws only what Alma actually answered. `seq` invalidates a read that lands
+  // after the dialog was closed, so a stale answer cannot replace what a later open loaded.
+  vitals: { open: false, data: null, loading: false, error: '', seq: 0 },
   // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
@@ -2703,6 +2709,109 @@ function closeConnectionsDialog() {
   state.connections.open = false
   connectionsDialog.close()
   $('open-connections').focus()
+}
+
+// Alma's own state (状态), read-only from the rail. The worker has already clamped the numbers and
+// dropped unrecognised levels or unusable stamps, so this view only draws plain text rows: it never
+// invents a value for a missing one, and an answer with nothing usable is one honest empty state.
+const vitalLevelLabel = { awake: '清醒', tired: '疲倦', sleepy: '困倦', sleeping: '睡着' }
+
+function vitalRow(label, value) {
+  const row = make('div', '', 'vitals-row')
+  row.setAttribute('role', 'listitem')
+  row.append(make('span', label, 'vitals-label'), make('span', value, 'vitals-value'))
+  return row
+}
+
+function renderVitals() {
+  const dialogState = state.vitals
+  const data = dialogState.data
+  $('vitals-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !data ? '读取失败'
+    : data && !data.available ? '暂不可用'
+    : data ? 'Alma 当前状态' : ''
+  const error = $('vitals-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'vitals-retry', () => void refreshVitals()))
+  }
+  const list = $('vitals-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取状态…', 'nav-empty'))
+    return
+  }
+  if (!data) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', '尚未读取状态', 'nav-empty')]))
+    return
+  }
+  if (!data.available) {
+    list.replaceChildren(make('div', 'Alma 暂未提供状态', 'nav-empty'))
+    return
+  }
+  const missing = data.fatigue === null && data.level === null && data.isNight === null
+    && data.mood === null && data.energy === null
+  if (missing) {
+    list.replaceChildren(make('div', 'Alma 返回的状态为空', 'nav-empty'))
+    return
+  }
+  const fatigue = data.fatigue === null ? '不可用' : `${data.fatigue} / 100`
+  const rows = [
+    vitalRow('心情', data.mood === null ? '未提供' : data.mood),
+    vitalRow('精力', data.energy === null ? '不可用' : `${data.energy} / 10`),
+    vitalRow('疲劳', data.level === null ? fatigue : `${fatigue} · ${vitalLevelLabel[data.level] || data.level}`),
+    vitalRow('昼夜', data.isNight === null ? '不可用' : data.isNight ? '夜间' : '白天')
+  ]
+  // Alma's stamp is the emotion reading's own moment; it is drawn only when the worker accepted it.
+  if (data.updated !== null) rows.push(vitalRow('心情更新', new Date(data.updated).toLocaleString()))
+  list.replaceChildren(...rows)
+}
+
+async function refreshVitals() {
+  const dialogState = state.vitals
+  // One read at a time: a second refresh click while the first is in flight would only race it.
+  if (dialogState.loading) return
+  const seq = ++dialogState.seq
+  dialogState.loading = true
+  dialogState.error = ''
+  renderVitals()
+  try {
+    const result = await call('alma.vitals')
+    if (seq !== dialogState.seq) return
+    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Alma 返回的状态无法读取')
+    dialogState.data = result
+  } catch (error) {
+    if (seq !== dialogState.seq) return
+    dialogState.data = null
+    dialogState.error = `读取状态失败：${errorText(error)}`
+  }
+  if (seq !== dialogState.seq) return
+  dialogState.loading = false
+  if (!vitalsDialog.open) return
+  renderVitals()
+}
+
+function openVitalsDialog() {
+  state.vitals.data = null
+  state.vitals.loading = false
+  state.vitals.error = ''
+  state.vitals.open = true
+  renderVitals()
+  if (!vitalsDialog.open) vitalsDialog.showModal()
+  $('close-vitals').focus()
+  void refreshVitals()
+}
+
+function closeVitalsDialog() {
+  // Invalidate any read still in flight so it cannot replace the state a later open loads.
+  state.vitals.seq += 1
+  state.vitals.data = null
+  state.vitals.loading = false
+  state.vitals.error = ''
+  state.vitals.open = false
+  vitalsDialog.close()
+  $('open-vitals').focus()
 }
 
 // Alma's rearview ledger, read-only. The worker maps the fixed waypoint keys and mark characters,
@@ -9180,6 +9289,10 @@ $('open-connections').onclick = openConnectionsDialog
 $('close-connections').onclick = closeConnectionsDialog
 $('connections-refresh').onclick = () => void refreshConnections()
 connectionsDialog.addEventListener('close', () => $('open-connections').focus())
+$('open-vitals').onclick = openVitalsDialog
+$('close-vitals').onclick = closeVitalsDialog
+$('vitals-refresh').onclick = () => void refreshVitals()
+vitalsDialog.addEventListener('close', () => $('open-vitals').focus())
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()
@@ -9513,7 +9626,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || vitalsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }
