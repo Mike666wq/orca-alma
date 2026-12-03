@@ -127,6 +127,12 @@ const state = {
   // was typed; the steer form keeps the one run it writes to plus its draft, error and in-flight flag.
   orchestrationDialog: {
     data: null, loading: false, error: '', dispatchError: '', sending: false, stopping: '', confirmStop: '', deciding: '',
+    // 项目任务: an explicit project, an optional model and a task, run through the same
+    // `alma.thread.create` + `alma.send` requests the composer uses. `thread` is a conversation the
+    // form created whose first send was not confirmed: a second press opens it, never creates
+    // another. `receipt` is the last confirmed conversation and its models, kept across closing the
+    // dialog. `createUnknown` marks a create that may have landed, so a retry is a deliberate press.
+    projectTask: { busy: false, phase: '', error: '', thread: null, receipt: null, createUnknown: false },
     steerId: '', steerText: '', steering: false, steerError: '',
     routines: null, routineLoading: false, routineError: '', routineBusy: '', routineConfirm: '', routineHistory: {},
     // The inline routine form: `routineEditing` is null when it is closed, else `{ id, main }` with an
@@ -4263,6 +4269,257 @@ function populateDispatchModels() {
   select.value = options.some(([value]) => value === current) ? current : ''
 }
 
+// Real projects only: Alma marks archived, temporary and session workspaces as `extra`, and create
+// refuses them. If that is all Alma has, the form still lists them so the choice is explicit.
+function projectTaskProjects() {
+  const projects = state.catalog.workspaces.filter(project => !project.extra)
+  return projects.length ? projects : state.catalog.workspaces
+}
+
+// The 项目任务 selects, filled on open and whenever Alma's projects or models change. An option set
+// that did not change is left alone, and an explicit choice survives a refresh; otherwise the
+// current visible project is the default, then Alma's default project, then the first one.
+function populateProjectTask() {
+  const projectSelect = $('project-task-project')
+  const projects = projectTaskProjects()
+  const ids = projects.map(project => project.id)
+  const signature = ids.join('\u0000')
+  const previous = projectSelect.value
+  if (projectSelect.dataset.signature !== signature) {
+    projectSelect.replaceChildren(...projects.map(project => {
+      const option = make('option', project.name || project.path || project.id)
+      option.value = project.id
+      return option
+    }))
+    projectSelect.dataset.signature = signature
+  }
+  const fallback = [state.project, projects.find(project => project.default)?.id, ids[0]]
+    .find(id => id && ids.includes(id)) || ''
+  projectSelect.value = ids.includes(previous) ? previous : fallback
+  const modelSelect = $('project-task-model')
+  const modelIds = state.models.map(model => model.key)
+  const modelSignature = modelIds.join('\u0000')
+  const previousModel = modelSelect.value
+  if (modelSelect.dataset.signature !== modelSignature) {
+    modelSelect.replaceChildren(...[['', 'Alma 默认'], ...state.models.map(model => [model.key, model.name || model.key])].map(([value, label]) => {
+      const option = make('option', label)
+      option.value = value
+      return option
+    }))
+    modelSelect.dataset.signature = modelSignature
+  }
+  modelSelect.value = modelIds.includes(previousModel) ? previousModel : ''
+}
+
+// Alma may answer with or without the provider prefix (`p:m1` vs `m1`). Only one of the two values
+// may be qualified for them to name the same model — `p1:m` and `p2:m` are different models even
+// though their bare keys match — and the bare key must identify exactly one known model. Otherwise
+// the receipt keeps both values instead of claiming a match.
+function sameModel(requested, accepted) {
+  if (!requested || !accepted) return false
+  if (requested === accepted) return true
+  const qualified = key => key.includes(':')
+  if (qualified(requested) === qualified(accepted)) return false
+  const bare = key => {
+    const at = key.indexOf(':')
+    return at > 0 ? key.slice(at + 1) : key
+  }
+  if (bare(requested) !== bare(accepted)) return false
+  const matches = state.models.filter(model => bare(model.key) === bare(requested))
+  return matches.length === 1 && (matches[0].key === requested || matches[0].key === accepted)
+}
+
+// What the receipt may claim about the model: a request that Alma answered with no model is never
+// dressed up as verified, an answer to the default request is still worth naming, and a
+// provider-qualified answer that is not provably the same model is shown beside the request
+// rather than folded into it.
+function projectTaskModelLine(receipt) {
+  if (!receipt.requested) return receipt.accepted ? `Alma 使用 ${modelName(receipt.accepted)}` : ''
+  if (!receipt.accepted) return `请求模型 ${modelName(receipt.requested)}；Alma 未回报实际使用的模型`
+  if (sameModel(receipt.requested, receipt.accepted)) return `模型 ${modelName(receipt.accepted)}`
+  return `请求 ${modelName(receipt.requested)}，Alma 实际使用 ${modelName(receipt.accepted)}`
+}
+
+function renderProjectTaskReceipt() {
+  const task = state.orchestrationDialog.projectTask
+  const box = $('project-task-receipt')
+  const rows = []
+  if (task.receipt) {
+    const receipt = task.receipt
+    rows.push(make('div', `已开始「${receipt.title}」`, 'project-task-receipt-title'))
+    const where = projectFor(receipt.workspaceId)?.name || receipt.projectName
+    if (where) rows.push(make('div', where, 'project-task-receipt-meta'))
+    const modelLine = projectTaskModelLine(receipt)
+    if (modelLine) rows.push(make('div', modelLine, 'project-task-receipt-meta'))
+    rows.push(projectTaskActions(receipt.thread, false))
+  } else if (task.thread) {
+    const thread = task.thread
+    if (task.phase === 'mismatch') {
+      rows.push(make('div', `会话「${thread.title}」已创建，任务未发送`, 'project-task-receipt-title'))
+      rows.push(make('div', '它没有落在所选项目里；先打开确认或回 Alma 移动，再开始新任务。', 'project-task-receipt-meta'))
+    } else {
+      rows.push(make('div', `会话「${thread.title}」已创建，任务发送未确认`, 'project-task-receipt-title'))
+      rows.push(make('div', '先打开它确认任务是否已经发出；不会自动重试。', 'project-task-receipt-meta'))
+    }
+    rows.push(projectTaskActions(thread, true))
+  }
+  box.hidden = !rows.length
+  box.replaceChildren(...rows)
+}
+
+function projectTaskActions(thread, allowReset) {
+  const actions = make('div', '', 'project-task-receipt-actions')
+  if (thread) {
+    const open = button('在 Orca 中打开', 'project-task-open', () => openProjectTaskThread(thread))
+    open.dataset.focusKey = 'project-task-open'
+    actions.append(open)
+  }
+  if (allowReset) actions.append(button('开始新任务', 'project-task-new', startNewProjectTask))
+  return actions
+}
+
+function renderProjectTask() {
+  const task = state.orchestrationDialog.projectTask
+  populateProjectTask()
+  const projects = projectTaskProjects()
+  const busy = task.busy
+  const blocked = Boolean(task.thread) || !projects.length
+  const submit = $('project-task-submit')
+  submit.disabled = busy || blocked
+  submit.textContent = busy
+    ? (task.phase === 'sending' ? '发送中…' : '创建中…')
+    : task.thread ? '先处理已建会话' : task.createUnknown ? '确认再建一次' : '开始项目任务'
+  for (const id of ['project-task-text', 'project-task-title', 'project-task-project', 'project-task-model']) $(id).disabled = busy
+  $('project-task-error').textContent = task.error
+  $('project-task-error').hidden = !task.error
+  const hint = document.querySelector('#project-task-form .dispatch-hint')
+  hint.textContent = !projects.length
+    ? '还没有可用的 Alma 项目，先在 Alma 里新建一个项目'
+    : task.thread
+      ? (task.phase === 'mismatch'
+        ? '会话建在了别的项目，任务没有发送；先打开确认'
+        : '会话已创建，发送未确认；先打开确认，不会自动重试')
+      : '新建项目会话并立即开始；不受后台派发的每日预算限制'
+  renderProjectTaskReceipt()
+}
+
+// The receipt's 在 Orca 中打开 goes through the same navigation the directory uses, so the
+// conversation comes with its status, approvals and transcript. The dialog closes first: it is
+// modal, and the chosen conversation has to be visible behind it.
+function openProjectTaskThread(thread) {
+  if (state.orchestrationDialog.projectTask.busy) return
+  const known = state.catalog.threads.find(item => item.id === thread.id) || thread
+  closeOrchestrationDialog()
+  if (orchestrationDialog.open) return
+  chooseThread(known)
+}
+
+// The explicit way out of an unconfirmed send: the receipt goes, the typed task stays so nothing is
+// lost, and the next press may create a genuinely new conversation.
+function startNewProjectTask() {
+  const task = state.orchestrationDialog.projectTask
+  task.thread = null
+  task.receipt = null
+  task.createUnknown = false
+  task.phase = ''
+  task.error = ''
+  renderProjectTask()
+  $('project-task-text').focus()
+}
+
+// 项目任务 creates a conversation in the chosen project and sends the task there through the same
+// requests the composer uses. It never consults the personal runtime's budget. A create that fails
+// is ambiguous (Alma may have made the conversation): the draft stays, the user is told to inspect
+// before pressing again, and the button says so. A send that fails keeps its thread and task in the
+// form; a second press opens that thread instead of creating another.
+async function startProjectTask() {
+  const task = state.orchestrationDialog.projectTask
+  if (task.busy) return
+  if (task.thread) {
+    task.error = task.phase === 'mismatch'
+      ? '会话建在了别的项目，任务没有发送。先打开它确认或移动；要换一个新任务，点「开始新任务」。'
+      : '会话已经创建，发送结果未确认。先打开它确认；要换一个新任务，点「开始新任务」。'
+    renderProjectTask()
+    return
+  }
+  const text = $('project-task-text').value.trim()
+  const title = $('project-task-title').value.trim()
+  const project = $('project-task-project').value
+  const model = $('project-task-model').value
+  task.error = ''
+  if (!project) {
+    task.error = '先选择一个项目'
+    renderProjectTask()
+    $('project-task-project').focus()
+    return
+  }
+  if (!text) {
+    task.error = '先写下要交给 Alma 的任务'
+    renderProjectTask()
+    $('project-task-text').focus()
+    return
+  }
+  const prompt = [...text].slice(0, 20000).join('')
+  const name = ([...title].slice(0, 80).join('')) || [...text.replace(/\s+/g, ' ')].slice(0, 64).join('')
+  // A receipt belongs to the task that produced it. Clearing it here means a failed send below shows
+  // the conversation this attempt created, not the previous success still sitting in the box.
+  task.receipt = null
+  task.busy = true
+  task.phase = 'creating'
+  renderProjectTask()
+  let thread = null
+  try {
+    thread = await call('alma.thread.create', { title: name, workspaceId: project, ...(model && { model }) })
+  } catch (error) {
+    task.busy = false
+    task.phase = ''
+    task.createUnknown = true
+    task.error = `创建会话未确认：${errorText(error)}。草稿已保留；先刷新项目或会话列表确认没有多出来的会话，再决定是否重试。`
+    renderProjectTask()
+    return
+  }
+  task.createUnknown = false
+  // The conversation is real the moment create answers: put it in the directory at once and protect
+  // it from a catalog computed just before the creation, exactly as the composer's own send does.
+  state.created.add(thread.id)
+  addThread(thread)
+  task.thread = thread
+  if (thread.workspaceId !== project) {
+    // Alma put the conversation somewhere other than the project the user picked. Keep the returned
+    // reference so it can be opened, but do not send the task into the wrong project on their behalf.
+    task.busy = false
+    task.phase = 'mismatch'
+    task.error = `会话建在了另一个项目（${projectFor(thread.workspaceId)?.name || '未分类'}），没有发送任务。先打开它确认，或回 Alma 移动它；要换一个新任务，点「开始新任务」。`
+    renderProjectTask()
+    return
+  }
+  task.phase = 'sending'
+  renderProjectTask()
+  try {
+    const accepted = await call('alma.send', { threadId: thread.id, prompt, ...(model && { model }) })
+    task.busy = false
+    task.phase = ''
+    task.thread = null
+    task.receipt = {
+      thread, title: thread.title || name, workspaceId: thread.workspaceId || project,
+      projectName: projectFor(thread.workspaceId)?.name || '', requested: model,
+      accepted: typeof accepted?.model === 'string' ? accepted.model : ''
+    }
+    task.error = ''
+    // The task leaves the form only once Alma took it.
+    $('project-task-text').value = ''
+    $('project-task-title').value = ''
+    renderProjectTask()
+  } catch (error) {
+    // The conversation exists but the turn is unconfirmed. Keep the thread and the typed task, never
+    // retry by itself, and make opening the conversation one click away.
+    task.busy = false
+    task.phase = ''
+    task.error = `会话已创建，但任务发送未确认：${errorText(error)}。先打开它确认；不会自动重试。`
+    renderProjectTask()
+  }
+}
+
 // Drop the steer form and everything typed into it; the caller decides what to render next.
 function resetSteer() {
   const dialogState = state.orchestrationDialog
@@ -6990,6 +7247,7 @@ function renderOrchestration() {
   // redraw on that read too; their signature keeps this poll from rebuilding identical rows.
   renderRoutines()
   renderAgentsOverview()
+  renderProjectTask()
   $('orchestration-error').textContent = dialogState.error
   $('orchestration-error').hidden = !dialogState.error
   $('dispatch-error').textContent = dialogState.dispatchError
@@ -7281,7 +7539,7 @@ function openOrchestrationDialog() {
 }
 
 function closeOrchestrationDialog() {
-  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) return false
+  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving || state.orchestrationDialog.projectTask.busy) return false
   stopOrchestrationPoll()
   clearTimeout(confirmStopTimer)
   clearTimeout(boardConfirmTimer)
@@ -9197,6 +9455,9 @@ function applyCatalog(catalog) {
   renderNavigation()
   renderApprovals()
   renderQuestions()
+  // The 项目任务 form draws its project choices from this catalog; a push while the dialog is open
+  // must refresh them without waiting for the poll.
+  if (orchestrationDialog.open) renderProjectTask()
   // The header names the project the dialog button opens, and a catalog push can be what first tells
   // this frame which project that is (a panel opened with no thread selected).
   renderHeader()
@@ -9222,6 +9483,7 @@ async function refreshModels() {
   }
   if (!$('model-picker').hidden) renderModels()
   $('config-models').replaceChildren(...state.models.map(model => new Option(model.key)))
+  if (orchestrationDialog.open) renderProjectTask()
   renderComposer()
 }
 
@@ -9771,6 +10033,13 @@ herdrScreenDialog.addEventListener('close', () => {
   state.herdrScreen.runError = ''
 })
 $('dispatch-form').onsubmit = event => { event.preventDefault(); void dispatchTask() }
+$('project-task-form').onsubmit = event => { event.preventDefault(); void startProjectTask() }
+$('project-task-text').onkeydown = event => {
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault()
+    void startProjectTask()
+  }
+}
 $('dispatch-task').onkeydown = event => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault()
@@ -9778,7 +10047,7 @@ $('dispatch-task').onkeydown = event => {
   }
 }
 orchestrationDialog.addEventListener('cancel', event => {
-  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving) {
+  if (state.orchestrationDialog.sending || state.orchestrationDialog.herdrSaving || state.orchestrationDialog.projectTask.busy) {
     event.preventDefault()
     return
   }

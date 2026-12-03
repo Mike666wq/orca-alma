@@ -576,6 +576,22 @@
       <button type="button" id="close-orchestration" class="icon" aria-label="关闭" title="关闭">×</button>
     </header>
     <div id="overview-strip" class="overview-strip" role="group" aria-label="总览"></div>
+    <form id="project-task-form" class="dispatch-form project-task-form">
+      <h3 class="usage-heading">项目任务</h3>
+      <label class="project-field"><span>任务</span><textarea id="project-task-text" rows="3" maxlength="20000" placeholder="交给 Alma 在这个项目里执行的任务；会新建一段项目会话并立即开始"></textarea></label>
+      <div class="dispatch-row">
+        <label class="project-field"><span>项目</span><select id="project-task-project"></select></label>
+        <label class="project-field"><span>模型（可选）</span><select id="project-task-model"></select></label>
+      </div>
+      <label class="project-field"><span>名称（可选）</span><input id="project-task-title" type="text" maxlength="80" autocomplete="off" placeholder="不给就取任务开头"></label>
+      <div class="dispatch-actions">
+        <span class="dispatch-hint">新建项目会话并立即开始；不受后台派发的每日预算限制</span>
+        <button type="submit" id="project-task-submit">开始项目任务</button>
+      </div>
+    </form>
+    <div id="project-task-error" class="dialog-error" role="alert" hidden></div>
+    <div id="project-task-receipt" class="project-task-receipt" role="status" aria-live="polite" hidden></div>
+    <h3 class="usage-heading">后台派发</h3>
     <form id="dispatch-form" class="dispatch-form">
       <label class="project-field"><span>任务</span><textarea id="dispatch-task" rows="3" placeholder="交给 Alma 在后台执行的任务；结果会回到它的个人会话"></textarea></label>
       <div class="dispatch-row">
