@@ -23,6 +23,7 @@ import type {
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
@@ -1930,13 +1931,48 @@ function mapPersonalApproval(item: any): AlmaPersonalApproval | null {
   }
 }
 
+// One row of Alma's own ledger for today. Its `at` is the completion moment, which Alma reports
+// either as an ISO string or as epoch milliseconds; both land as one millisecond number.
+function mapTodayEntry(item: any): AlmaTodayEntry | null {
+  if (!item || typeof item !== 'object') return null
+  const id = text(item.id).trim()
+  if (!id) return null
+  const parsed = Date.parse(text(item.at))
+  const at = Number.isFinite(parsed) ? parsed : stamp(item.at)
+  const threadId = text(item.threadId).trim() || text(item.runThreadId).trim()
+  return {
+    id,
+    kind: text(item.kind).trim().toLowerCase().slice(0, 40) || 'routine',
+    title: text(item.title).trim().slice(0, 120) || '后台任务',
+    status: text(item.status).trim().toLowerCase().slice(0, 40) || 'unknown',
+    at,
+    threadId: threadId.slice(0, 80),
+    failure: activityText(item.failure, 60),
+    retries: count(item.retries),
+    summary: activityText(item.summary, 400)
+  }
+}
+
+// Each of Alma's three lists is drawn as sent (newest first) and capped here so a chattier server
+// cannot flood the dialog. Anything that is not an array reads as empty.
+function mapTodayRows(rows: unknown): AlmaTodayEntry[] {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .map(mapTodayEntry)
+    .filter((row: AlmaTodayEntry | null): row is AlmaTodayEntry => row !== null)
+    .slice(0, 50)
+}
+
 async function getOrchestration(base: string): Promise<AlmaOrchestration> {
-  const [overview, listed, pending] = await Promise.all([
+  const [overview, listed, pending, todayReply] = await Promise.all([
     api<any>(base, '/api/personal'),
     api<any>(base, '/api/personal/runs?limit=20'),
     // The dedicated approvals read is not capped by the runs limit; the embedded copy is the fallback
     // for an Alma that does not serve it.
-    api<any>(base, '/api/personal/approvals').catch(() => null)
+    api<any>(base, '/api/personal/approvals').catch(() => null),
+    // Alma's own day is the extra, not the spine: a missing or garbled answer leaves the runs and
+    // approvals intact and draws an empty 今日.
+    api<any>(base, '/api/personal/today?days=7').catch(() => null)
   ])
   const runs: AlmaPersonalRun[] = (Array.isArray(listed?.runs) ? listed.runs : [])
     .map(mapPersonalRun)
@@ -1947,16 +1983,24 @@ async function getOrchestration(base: string): Promise<AlmaOrchestration> {
   const approvals: AlmaPersonalApproval[] = approvalRows
     .map(mapPersonalApproval)
     .filter((approval: AlmaPersonalApproval | null): approval is AlmaPersonalApproval => approval !== null)
-  const today = overview?.today && typeof overview.today === 'object' ? overview.today : {}
+  const budgetToday = overview?.today && typeof overview.today === 'object' ? overview.today : {}
   // A server `0` is an answer, not a missing field: only an absent counter falls back to the list.
   const counter = (value: unknown, fallback: number) => value === undefined || value === null ? fallback : count(value)
   return {
     threadId: text(overview?.threadId).trim(),
-    budget: { spentUsd: money(today.spentUsd), budgetUsd: money(today.budgetUsd), over: today.over === true },
+    budget: { spentUsd: money(budgetToday.spentUsd), budgetUsd: money(budgetToday.budgetUsd), over: budgetToday.over === true },
     running: counter(overview?.running, runs.filter(run => run.status === 'running').length),
     pendingApprovals: counter(overview?.pendingApprovals, approvals.length),
     approvals,
-    runs
+    runs,
+    today: {
+      date: activityText(todayReply?.date, 20),
+      days: count(todayReply?.days),
+      running: count(todayReply?.running),
+      attention: mapTodayRows(todayReply?.attention),
+      items: mapTodayRows(todayReply?.items),
+      quiet: mapTodayRows(todayReply?.quiet)
+    }
   }
 }
 

@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.57.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.58.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -877,6 +877,16 @@ seconds while it is open; nothing is cached after it closes.
 - A dispatch or stop is shown immediately and then confirmed by a quiet refresh, because the
   four-second poll may be in flight when the write lands.
 
+**今日** sits at the top of the dialog and answers what Alma did on its own. `alma.orchestration`
+now also reads `GET /api/personal/today?days=7`, so it is as fresh as the runs beside it: the
+**attention** list is what needs the person (a failed run with its retry count and Alma's readable
+reason), **items** is what finished worth telling about, and **quiet** is what finished saying
+`Nothing to report`, drawn collapsed under a count. **打开** reuses `alma.thread.open` to open that
+row's conversation, with no confirmation because it only opens one. The worker caps each list at 50
+rows in Alma's newest-first order and carries only the readable summary — never Alma's prompt,
+output, message or job ids — and a missing or failed today read leaves the runs and approvals
+intact with an empty 今日.
+
 ### Routines
 
 The same **编排** dialog lists Alma's cron jobs above the background runs, under **例行**. One
@@ -1556,6 +1566,20 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.58.0 — Alma's own day
+
+- The **编排** dialog gains **今日** at its top: what Alma's personal runtime finished on its own
+  and what needs the person. The existing `alma.orchestration` read gains one best-effort request,
+  `GET /api/personal/today?days=7`; a failed read leaves the runs and approvals untouched and draws
+  an empty 今日.
+- The answer carries Alma's three disjoint lists: **attention** (failed runs, with the machine word,
+  the retry count and Alma's readable summary), **items** (finished runs worth telling about) and
+  **quiet** (finished runs that said `Nothing to report`, collapsed under a count). Each is capped
+  at 50 rows in Alma's own order; the worker maps only id, kind, title, status, completion moment,
+  thread id, failure, retries and summary.
+- **打开** on a row reuses `alma.thread.open`, so a run's conversation opens in Alma's own window
+  like any other row in the dialog.
 
 ### 0.57.0 — AI titles for a conversation
 
@@ -3377,7 +3401,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0` and `v0.56.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0` and `v0.58.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

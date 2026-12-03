@@ -2899,6 +2899,92 @@ test('alma.orchestration reads the overview, recent runs and approvals into one 
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test("alma.orchestration carries Alma's own day, bounded and best-effort", async () => {
+  const many = Array.from({ length: 60 }, (_, index) => ({
+    id: `item-${index}`, kind: 'routine', title: ` Item ${index} `, status: 'Done',
+    at: '2026-12-03T08:00:00Z', threadId: `th-${index}`, summary: 'finished'
+  }))
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({ threadId: 'personal' })],
+    [/^GET \/api\/personal\/runs$/, () => ok({
+      runs: [{ id: 'r1', kind: 'routine', status: 'done', title: 'Run', startedAt: '2026-12-02T10:00:00Z' }]
+    })],
+    [/^GET \/api\/personal\/approvals$/, () => ok({ approvals: [] })],
+    [/^GET \/api\/personal\/today$/, (body, url) => {
+      // The worker asks for a week and caps the lists itself.
+      assert.equal(url.searchParams.get('days'), '7')
+      return ok({
+        date: '2026-12-03',
+        days: 7,
+        running: 2,
+        attention: [
+          {
+            id: 'a1', kind: 'Routine', title: ' 夜间摘要 ', status: 'Failed', at: '2026-12-03T08:00:00Z',
+            threadId: 'th-a1', failure: 'overloaded', retries: 3, summary: 'Alma\nwas busy',
+            messageId: 'SECRET-message', jobId: 'SECRET-job', startedAt: '2026-12-03T07:00:00Z'
+          },
+          { kind: 'routine', title: 'no id' },
+          {
+            id: 'a2', kind: 'K'.repeat(60), title: 't'.repeat(200), status: 'S'.repeat(60),
+            at: 1764740000000, runThreadId: 'run-th-a2', failure: 'f'.repeat(100), retries: -1, summary: 's'.repeat(500)
+          }
+        ],
+        items: many,
+        quiet: [{ id: 'q1', kind: 'routine', title: 'Quiet', status: 'done', at: '2026-12-03T06:00:00Z', threadId: 'th-q1', summary: 'Nothing to report' }]
+      })
+    }]
+  ])
+  const data = await entry.worker.request('alma.orchestration', {})
+  // The runs stay the spine; today rides along with them.
+  assert.deepEqual(data.runs.map(run => run.id), ['r1'])
+  assert.equal(data.today.date, '2026-12-03')
+  assert.equal(data.today.days, 7)
+  assert.equal(data.today.running, 2)
+  // Bounds, defaults and the runThreadId fallback; the row without an id is dropped, and neither
+  // messageId nor jobId nor startedAt crosses.
+  assert.deepEqual(data.today.attention, [
+    {
+      id: 'a1', kind: 'routine', title: '夜间摘要', status: 'failed',
+      at: Date.parse('2026-12-03T08:00:00Z'), threadId: 'th-a1',
+      failure: 'overloaded', retries: 3, summary: 'Alma was busy'
+    },
+    {
+      id: 'a2', kind: 'k'.repeat(40), title: 't'.repeat(120), status: 's'.repeat(40),
+      at: 1764740000000, threadId: 'run-th-a2',
+      failure: 'f'.repeat(60), retries: 0, summary: 's'.repeat(400)
+    }
+  ])
+  assert.deepEqual(data.today.quiet, [{
+    id: 'q1', kind: 'routine', title: 'Quiet', status: 'done',
+    at: Date.parse('2026-12-03T06:00:00Z'), threadId: 'th-q1',
+    failure: '', retries: 0, summary: 'Nothing to report'
+  }])
+  // Each list keeps Alma's newest-first order and stops at 50.
+  assert.equal(data.today.items.length, 50)
+  assert.deepEqual(data.today.items.map(row => row.id), many.slice(0, 50).map(row => row.id))
+  assert.ok(!JSON.stringify(data).includes('SECRET'))
+  assert.deepEqual(entry.worker.refusals, [])
+
+  // A failed today read never fails the dialog: runs and approvals still answer, today is empty.
+  const failed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/personal$/, () => ok({ threadId: 'personal', running: 0, pendingApprovals: 0 })],
+    [/^GET \/api\/personal\/runs$/, () => ok({
+      runs: [{ id: 'r1', kind: 'routine', status: 'done', title: 'Run', startedAt: '2026-12-02T10:00:00Z' }]
+    })],
+    [/^GET \/api\/personal\/approvals$/, () => ok({
+      approvals: [{ id: 'a1', threadId: 't1', category: 'files', action: 'write', summary: 'Write report.md' }]
+    })],
+    [/^GET \/api\/personal\/today$/, () => ({ status: 500, body: { error: 'boom' } })]
+  ])
+  const fallback = await failed.worker.request('alma.orchestration', {})
+  assert.deepEqual(fallback.today, { date: '', days: 0, running: 0, attention: [], items: [], quiet: [] })
+  assert.deepEqual(fallback.runs.map(run => run.id), ['r1'])
+  assert.deepEqual(fallback.approvals.map(approval => approval.id), ['a1'])
+  assert.deepEqual(failed.worker.refusals, [])
+})
+
 test('dispatch, stop and approval decisions write only the fields Alma reads', async () => {
   const entry = await mount([
     ...catalogRoutes(),
@@ -2925,7 +3011,8 @@ test('dispatch, stop and approval decisions write only the fields Alma reads', a
   // An overview with nothing in it still reads as a usable (empty) orchestration.
   assert.deepEqual(await entry.worker.request('alma.orchestration', {}), {
     threadId: '', budget: { spentUsd: 0, budgetUsd: 0, over: false },
-    running: 0, pendingApprovals: 0, approvals: [], runs: []
+    running: 0, pendingApprovals: 0, approvals: [], runs: [],
+    today: { date: '', days: 0, running: 0, attention: [], items: [], quiet: [] }
   })
   const dispatched = await entry.worker.request('alma.personal.dispatch', { task: ' Ship it ', title: ' Docs ', model: 'p:m1' })
   assert.equal(dispatched.id, 'r9')

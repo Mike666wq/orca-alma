@@ -1196,7 +1196,21 @@ const shim = (mode, config = {}) => `(() => {
           runs: [
             { id: 'r1', kind: 'dispatch', status: 'running', title: '写文档', startedAt: 1700000000000, completedAt: null, threadId: 't1', costUsd: 0.02, steps: 2, error: '', lastStep: '整理章节', summary: '' },
             { id: 'r2', kind: 'routine', status: 'done', title: '每日摘要', startedAt: 1699990000000, completedAt: 1699990600000, threadId: 't2', costUsd: 0.03, steps: 4, error: '', lastStep: '', summary: '完成' }
-          ]
+          ],
+          today: {
+            date: '2026-12-03',
+            days: 7,
+            running: 0,
+            attention: [
+              { id: 'ta1', kind: 'routine', title: '夜间摘要', status: 'failed', at: 1700000200000, threadId: 'ta-t1', failure: 'overloaded', retries: 3, summary: '模型过载，稍后重试' }
+            ],
+            items: [
+              { id: 'ti1', kind: 'dispatch', title: '整理邮件', status: 'done', at: 1700000100000, threadId: 'ti-t1', failure: '', retries: 0, summary: '完成 12 封' }
+            ],
+            quiet: [
+              { id: 'tq1', kind: 'routine', title: '巡检', status: 'done', at: 1700000000000, threadId: 'tq-t1', failure: '', retries: 0, summary: 'Nothing to report' }
+            ]
+          }
         }
         if (name === 'alma.orchestration') return window.__smoke.orchestration
         window.__smoke.routines ||= [
@@ -3437,6 +3451,31 @@ async function checkOrchestration() {
     // A run's row opens its conversation in Alma's own window.
     await page.locator('#runs-list .run-row', { hasText: '每日摘要' }).locator('.run-main').click()
     if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 't2') return fail('the run did not open its thread')
+    // 今日 draws Alma's own day beside the runs: the summary, the attention row with its retries and
+    // reason, and the quiet list collapsed until it is opened.
+    const todaySummary = await page.textContent('#today-summary')
+    if (!todaySummary.includes('2026-12-03') || !todaySummary.includes('近 7 天')
+      || !todaySummary.includes('1 条需要你') || !todaySummary.includes('1 条已完成')) return fail(`the today summary is ${todaySummary}`)
+    if ((await page.textContent('#today-attention .today-badge')) !== '失败') return fail('the attention badge is not 失败')
+    if (!(await page.textContent('#today-attention .today-meta')).includes('失败 3 次')) return fail('the attention row does not show its retries')
+    if (!(await page.textContent('#today-attention .today-summary')).includes('模型过载')) return fail('the attention row does not show its reason')
+    if ((await page.textContent('#today-quiet-summary')) !== '安静完成 1 条（Nothing to report）') return fail('the quiet summary does not state its count')
+    if (await page.locator('#today-quiet-block').evaluate(details => details.open)) return fail('the quiet list is not collapsed')
+    await page.click('#today-quiet-summary')
+    const quietOpen = await page.waitForFunction(() => document.querySelector('#today-quiet-block')?.open === true
+      && document.querySelectorAll('#today-quiet .today-row').length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!quietOpen) return fail('the quiet list did not expand')
+    // 打开 reuses the same request the runs use, with this row's own thread.
+    await page.click('#today-attention .today-open')
+    if ((await asked('alma.thread.open')).at(-1)?.[1]?.threadId !== 'ta-t1') return fail('the today row did not open its thread')
+    // A read with nothing in it hides the block again.
+    await page.evaluate(() => {
+      window.__smoke.orchestration.today = { date: '2026-12-03', days: 7, running: 0, attention: [], items: [], quiet: [] }
+    })
+    await page.click('#orchestration-refresh')
+    const todayHidden = await page.waitForFunction(() => document.querySelector('#today-block')?.hidden === true
+      || document.querySelector('#today-empty')?.hidden === false, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!todayHidden) return fail('the empty today block stayed visible')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
     console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker`)

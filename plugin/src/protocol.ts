@@ -195,7 +195,30 @@ export type AlmaPersonalApproval = {
   summary: string
   createdAt: number | null
 }
-// Alma's background orchestration as one read: budget for today, the recent runs, and approvals.
+// One row of Alma's own daily ledger: what its personal runtime finished, and — in the attention
+// list — what failed and why. The summary is Alma's readable sentence, never a prompt or output.
+export type AlmaTodayEntry = {
+  id: string
+  kind: string
+  title: string
+  status: string
+  at: number | null
+  threadId: string
+  failure: string
+  retries: number
+  summary: string
+}
+// Alma's own day: the window it answered for, its counters, and the three disjoint lists.
+export type AlmaToday = {
+  date: string
+  days: number
+  running: number
+  attention: AlmaTodayEntry[]
+  items: AlmaTodayEntry[]
+  quiet: AlmaTodayEntry[]
+}
+// Alma's background orchestration as one read: budget for today, the recent runs, approvals, and
+// what Alma's own runtime did today (the 今日 section).
 export type AlmaOrchestration = {
   threadId: string
   budget: { spentUsd: number; budgetUsd: number; over: boolean }
@@ -203,6 +226,7 @@ export type AlmaOrchestration = {
   pendingApprovals: number
   approvals: AlmaPersonalApproval[]
   runs: AlmaPersonalRun[]
+  today: AlmaToday
 }
 // One of Alma's cron jobs (a scheduled agent). Only an isolated job's prompt (`payload.agentTurn`)
 // travels with it, because the edit form prefills it; a main-mode job's payload holds the check-in's

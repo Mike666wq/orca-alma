@@ -508,6 +508,17 @@
     <div id="dispatch-error" class="dialog-error" role="alert" hidden></div>
     <div id="orchestration-error" class="dialog-error" role="alert" hidden></div>
     <div class="orchestration-body">
+      <section id="today-block" hidden>
+        <h3 class="usage-heading">今日</h3>
+        <p id="today-summary" class="project-path"></p>
+        <div id="today-attention" class="today-list" role="list" aria-live="polite"></div>
+        <div id="today-items" class="today-list" role="list" aria-live="polite"></div>
+        <details id="today-quiet-block" hidden>
+          <summary id="today-quiet-summary" class="today-quiet-summary"></summary>
+          <div id="today-quiet" class="today-list" role="list"></div>
+        </details>
+        <div id="today-empty" class="nav-empty" hidden>Alma 今天还没有自己运行过任务。</div>
+      </section>
       <section id="personal-approvals-block" hidden>
         <h3 class="usage-heading">等待批准</h3>
         <div id="personal-approvals" class="personal-approvals" role="list" aria-live="polite"></div>

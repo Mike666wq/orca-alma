@@ -3312,6 +3312,9 @@ function insertPrompt(prompt) {
 // approvals those runs are waiting on. Alma's own runtime does the work and reports to its thread.
 const runKindLabels = { routine: '例行', dispatch: '派发', inbound: '来信' }
 const runStatusLabels = { running: '运行中', done: '完成', failed: '失败', stopped: '已停止', waiting: '等待批准' }
+// Alma's own day labels the same way; an unfamiliar kind keeps Alma's word.
+const todayKindLabels = { routine: '例行', dispatch: '派发' }
+const todayStatusLabels = { failed: '失败', done: '完成', running: '运行中' }
 const approvalCategoryLabels = { web: '网页', browser: '浏览器', files: '文件', send: '发送', spend: '花费' }
 // A read that started before a write must not overwrite the write's optimistic state; a write that
 // arrives while a read is in flight queues one more read so the last answer on screen is fresh.
@@ -3349,6 +3352,73 @@ const formatDuration = run => {
   return `${hours} 时 ${minutes % 60} 分`
 }
 const runDetail = run => run.error || run.lastStep || run.summary
+
+// One row of Alma's own day. The badge reuses the run vocabulary; an unknown status keeps Alma's
+// word in the muted default. Only a failed attention row carries its retry count.
+function todayRow(entry, tone) {
+  const row = make('div', '', 'today-row')
+  row.setAttribute('role', 'listitem')
+  const head = make('div', '', 'today-head')
+  const badge = make('span', todayStatusLabels[entry.status] || entry.status, 'today-badge')
+  badge.dataset.state = entry.status
+  head.append(badge, make('span', entry.title, 'today-title'))
+  row.append(head)
+  const meta = [todayKindLabels[entry.kind] || entry.kind, formatMoment(entry.at)].filter(Boolean)
+  if (tone === 'attention' && entry.retries > 0) meta.push(`失败 ${entry.retries} 次`)
+  row.append(make('span', meta.join(' · '), 'today-meta'))
+  if (entry.summary) row.append(make('span', entry.summary, 'today-summary'))
+  if (entry.threadId) {
+    const open = button('打开', 'today-open', () => void openTodayThread(entry))
+    open.dataset.focusKey = `today-open:${entry.id}`
+    open.setAttribute('aria-label', `打开：${entry.title}`)
+    row.append(open)
+  }
+  return row
+}
+
+async function openTodayThread(entry) {
+  try {
+    await call('alma.thread.open', { threadId: entry.threadId })
+  } catch (error) {
+    state.orchestrationDialog.error = errorText(error)
+    renderOrchestration()
+  }
+}
+
+// 今日: what Alma's own runtime finished today and what needs the person. The block is hidden when
+// there is nothing at all to say, so an idle Alma leaves the dialog exactly as it was.
+function renderToday(data) {
+  const block = $('today-block')
+  const today = data?.today
+  const attention = today?.attention || []
+  const items = today?.items || []
+  const quiet = today?.quiet || []
+  const running = today?.running || 0
+  block.hidden = !data || (!attention.length && !items.length && !quiet.length && running === 0)
+  if (block.hidden) {
+    $('today-summary').textContent = ''
+    $('today-attention').replaceChildren()
+    $('today-items').replaceChildren()
+    $('today-quiet-block').hidden = true
+    $('today-quiet').replaceChildren()
+    $('today-empty').hidden = true
+    return
+  }
+  const summary = []
+  if (today.date) summary.push(today.date)
+  if (today.days > 1) summary.push(`近 ${today.days} 天`)
+  summary.push(`${attention.length} 条需要你`, `${items.length} 条已完成`)
+  if (running > 0) summary.push(`${running} 个运行中`)
+  $('today-summary').textContent = summary.join(' · ')
+  $('today-attention').replaceChildren(...attention.map(entry => todayRow(entry, 'attention')))
+  $('today-items').replaceChildren(...items.map(entry => todayRow(entry, 'item')))
+  $('today-quiet-block').hidden = !quiet.length
+  $('today-quiet-summary').textContent = quiet.length ? `安静完成 ${quiet.length} 条（Nothing to report）` : ''
+  $('today-quiet').replaceChildren(...quiet.map(entry => todayRow(entry, 'quiet')))
+  // The block is visible only because something else has content; an empty ledger with a running
+  // task still says so rather than drawing a bare heading.
+  $('today-empty').hidden = !!(attention.length || items.length || quiet.length)
+}
 
 function populateDispatchModels() {
   const select = $('dispatch-model')
@@ -5984,6 +6054,8 @@ function renderOrchestration() {
   document.querySelector('#dispatch-form .dispatch-hint').textContent = over
     ? '今日预算已用完，明天再派发'
     : '后台运行花费计入 Alma 的每日预算'
+  // 今日 draws on every render, including the empty one, so it hides itself when there is no read.
+  renderToday(data)
   if (!data) {
     $('orchestration-summary').textContent = dialogState.loading ? '正在读取…' : ''
     $('personal-approvals-block').hidden = true
