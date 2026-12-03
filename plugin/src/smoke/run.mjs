@@ -209,6 +209,21 @@ try {
     return `${(await text('#connection')).trim()}`
   })
 
+  await step('extensions dialog reads both Alma catalogs', async () => {
+    const before = await mark()
+    await page.click('#open-extensions')
+    const read = await settled('alma.extensions', before)
+    assert(read?.ok, `alma.extensions failed: ${read?.error}`)
+    const { plugins, promptApps } = read.result
+    assert(plugins.available && promptApps.available, 'an Alma catalog was unavailable')
+    const summary = `${plugins.items.length} 个插件 · ${promptApps.items.length} 个提示词应用`
+    await waitText('#extensions-summary', summary)
+    const rows = await page.locator('#extensions-dialog .extension-row').count()
+    assert(rows === plugins.items.length + promptApps.items.length, `rendered ${rows} extension rows`)
+    await page.click('#close-extensions')
+    return summary
+  })
+
   await step('a pushed bash approval offers 记住此命令，以后自动通过 without approving anything', async () => {
     // The approval is synthetic, broadcast only inside this host: no real pending request is read,
     // clicked or answered. The step never clicks the remember button either.
