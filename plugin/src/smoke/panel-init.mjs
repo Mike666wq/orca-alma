@@ -4061,11 +4061,11 @@ async function checkProjectTask() {
     await page.click('#open-orchestration')
     const loaded = await page.waitForFunction(() => document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!loaded) return fail('the orchestration dialog did not load')
-    // An explicit project choice from the catalog, defaulting to the current/default project, and
-    // Alma's models with the default first. Archived workspaces are not offered.
+    // The workbench is on 全部会话, so the catalog does not supply an implicit dispatch target.
     const projects = await page.$$eval('#project-task-project option', nodes => nodes.map(node => [node.value, node.textContent]))
-    if (JSON.stringify(projects) !== JSON.stringify([['w1', '项目甲'], ['w2', '项目乙']])) return fail(`the project choices are ${JSON.stringify(projects)}`)
-    if ((await page.inputValue('#project-task-project')) !== 'w1') return fail('the project did not default to the current project')
+    if (JSON.stringify(projects) !== JSON.stringify([['', '选择项目'], ['w1', '项目甲'], ['w2', '项目乙']])) return fail(`the project choices are ${JSON.stringify(projects)}`)
+    if ((await page.inputValue('#project-task-project')) !== '') return fail('a project was selected from the catalog without a current project')
+    await page.selectOption('#project-task-project', 'w1')
     const models = await page.locator('#project-task-model option').allTextContents()
     if (models.join(',') !== 'Alma 默认,模型一') return fail(`the project model options are ${models.join(',')}`)
     // The personal runtime's budget gates 后台派发 only: the project task stays available.
@@ -4210,9 +4210,18 @@ async function checkProjectTask() {
     if (!(await page.locator('#project-task-receipt .project-task-open').count())) return fail('a mismatched create kept no conversation reference')
     const mismatchedNav = await page.evaluate(() => [...document.querySelectorAll('nav .nav-item .label')].map(node => node.textContent))
     if (!mismatchedNav.includes('走错项目')) return fail('a mismatched conversation was not added to the directory')
-    await page.evaluate(() => { window.__smoke.projectCreateWorkspace = '' })
+    await page.click('#project-task-receipt .project-task-new')
+    await page.selectOption('#project-task-project', 'w2')
+    await page.evaluate(() => window.__smoke.pushCatalog([], [
+      { id: 'w1', name: '项目甲', path: '/tmp/alpha', default: true, extra: false }
+    ]))
+    await page.waitForFunction(() => document.querySelector('#project-task-project').value === '')
+    await page.click('#project-task-submit')
+    if (!(await page.textContent('#project-task-error')).includes('请选择一个可用的项目')) return fail('the removed project did not require a new selection')
+    if ((await asked('alma.thread.create')).length !== afterMismatch.creates) return fail('the task was silently rerouted to another project')
+    if ((await page.inputValue('#project-task-text')) !== '不要发到别的项目') return fail('refreshing the project choices lost the draft')
     await page.click('#close-orchestration')
-    console.log(`ok    ${label}: project/model routing reaches create and send, the personal budget does not gate it, the receipt opens the conversation, a real fallback is named, and an ambiguous create or unknown send keeps the draft without a duplicate`)
+    console.log(`ok    ${label}: project/model routing, budget independence, receipt navigation, model reporting, and recovery without duplicate or misrouted tasks`)
   } finally {
     if (errors.length) {
       failed = true

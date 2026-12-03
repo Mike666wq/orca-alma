@@ -1425,6 +1425,41 @@ try {
     return stored
   })
 
+  await step('project task dispatch opens the conversation it started with the selected model', async () => {
+    const dispatchMark = await mark()
+    const model = report.sends[0].requested
+    const marker = 'ORCA-SMOKE-PROJECT-TASK'
+    const prompt = `Reply with exactly ${marker}. Do not use tools.`
+    await page.click('#open-orchestration')
+    await page.selectOption('#project-task-project', report.projectId)
+    await page.selectOption('#project-task-model', model)
+    await page.fill('#project-task-title', 'Orca smoke project task')
+    await page.fill('#project-task-text', prompt)
+    await page.click('#project-task-submit')
+    const created = await settled('alma.thread.create', dispatchMark)
+    assert(created?.ok, `project task conversation failed: ${created?.error}`)
+    const id = created.result.id
+    report.threads.projectTask = id
+    assert(created.input.workspaceId === report.projectId && created.result.workspaceId === report.projectId, 'project task used a different project')
+    assert(created.input.model === model, 'project task did not create with the selected model')
+    const sent = await settled('alma.send', dispatchMark)
+    const record = await sendRecord(sent, id)
+    assert(sent.input.prompt === prompt && record.requested === model, 'project task did not send its prompt with the selected model')
+    assert((await since('alma.thread.create', dispatchMark)).length === 1, 'project dispatch created more than one conversation')
+    assert((await since('alma.personal.dispatch', dispatchMark)).length === 0, 'project dispatch used the personal runtime')
+    const openMark = await mark()
+    await page.click('#project-task-receipt .project-task-open')
+    const opened = await settled('alma.history', openMark)
+    assert(opened?.ok && opened.input.threadId === id, 'the receipt did not open the created conversation')
+    await waitReply(marker)
+    const response = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(id)}`)
+    assert(response.ok, `Alma conversation read-back failed with HTTP ${response.status}`)
+    const thread = await response.json()
+    assert(thread.workspaceId === report.projectId, 'Alma stored the task in a different project')
+    assert(thread.model === record.accepted && record.accepted === model, 'Alma routed the task to a different model')
+    return { requested: record.requested, accepted: record.accepted }
+  })
+
   await step('no request was refused for carrying undefined, and nothing unsafe was posted', async () => {
     const final = await state()
     report.refusals = final.refusals.length

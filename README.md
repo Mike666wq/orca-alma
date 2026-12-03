@@ -907,13 +907,18 @@ templates, with a name and the first two lines of their text, searchable by both
 
 ### Orchestration
 
-**编排** in the rail's footer treats Alma's own background runtime as an agent: hand it a task,
-then watch what it runs and answer what blocks it. One read — `GET /api/personal` and
-`GET /api/personal/runs?limit=20` — becomes a single `alma.orchestration` answer: today's
-budget, the recent runs, and the approvals waiting on them. The dialog re-reads it every four
-seconds while it is open; nothing is cached after it closes.
+Open **编排 → 项目任务** to select an Alma project, enter a task and optionally pick a title and
+model. **开始项目任务** creates a project conversation and sends the first message. The receipt
+shows the model Alma reports. Use **在 Orca 中打开** to follow the conversation, handle approvals,
+or read the reply. If the first send cannot be confirmed, the form keeps the task and links to
+that conversation so you can check it before sending again.
 
-- **派发** hands one task to Alma's personal runtime (`POST /api/personal/dispatch`). The
+**后台派发** runs under Alma's personal daily budget. The dialog reads `GET /api/personal` and
+`GET /api/personal/runs?limit=20` through `alma.orchestration` and refreshes that budget, run list,
+and approval queue every four seconds while open. Project tasks use the regular project conversation
+workflow and bypass the personal runtime budget.
+
+- **后台派发** hands one task to Alma's personal runtime (`POST /api/personal/dispatch`). The
   name is optional (Alma uses the task's first 60 characters) and so is the model (Alma uses
   its personal default, or the one picked here). The run starts immediately in the background
   and spends against Alma's daily budget; when the overview says the budget is over, the
@@ -949,8 +954,8 @@ The tiles move keyboard focus to the matching section or open the relevant detai
 to inspect servers. A `—` indicates that the count is loading or unavailable. The lightweight
 loop, subagent and MCP reads run on open and refresh, separately from the four-second runtime poll.
 
-**今日** sits at the top of the dialog and answers what Alma did on its own. `alma.orchestration`
-now also reads `GET /api/personal/today?days=7`, so it is as fresh as the runs beside it: the
+**今日** lists what Alma did on its own. `alma.orchestration` reads
+`GET /api/personal/today?days=7` when it refreshes the runs beside it. The
 **attention** list is what needs the person (a failed run with its retry count and Alma's readable
 reason), **items** is what finished worth telling about, and **quiet** is what finished saying
 `Nothing to report`, drawn collapsed under a count. **打开** reuses `alma.thread.open` to open that
@@ -1657,6 +1662,14 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.68.0 — project task dispatch
+
+- **编排 → 项目任务** creates a conversation in the selected Alma project and starts it with the
+  task and optional model.
+- **在 Orca 中打开** goes to that conversation with its usual run controls, approvals, and transcript.
+- If Alma cannot confirm the send, the form keeps the task and offers the created conversation for
+  inspection before another dispatch.
 
 ### 0.67.0 — orchestration overview
 
@@ -3585,7 +3598,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0` and `v0.67.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0` and `v0.68.0`. For a new version, run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

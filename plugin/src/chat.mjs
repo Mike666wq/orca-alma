@@ -4276,39 +4276,35 @@ function projectTaskProjects() {
   return projects.length ? projects : state.catalog.workspaces
 }
 
-// The 项目任务 selects, filled on open and whenever Alma's projects or models change. An option set
-// that did not change is left alone, and an explicit choice survives a refresh; otherwise the
-// current visible project is the default, then Alma's default project, then the first one.
-function populateProjectTask() {
+// Keep explicit project and model choices across catalog refreshes. If an option disappears, leave
+// the project unselected or mark the model unavailable so the next submit cannot silently reroute.
+function populateProjectTask(projects) {
   const projectSelect = $('project-task-project')
-  const projects = projectTaskProjects()
-  const ids = projects.map(project => project.id)
-  const signature = ids.join('\u0000')
-  const previous = projectSelect.value
+  const options = projects.map(project => [project.id, project.name || project.path || project.id])
+  const signature = JSON.stringify(options)
   if (projectSelect.dataset.signature !== signature) {
-    projectSelect.replaceChildren(...projects.map(project => {
-      const option = make('option', project.name || project.path || project.id)
-      option.value = project.id
-      return option
-    }))
+    const previous = projectSelect.value
+    const preferred = projectSelect.dataset.signature === undefined ? state.project : previous
+    projectSelect.replaceChildren(new Option('选择项目', ''), ...options.map(([id, label]) => new Option(label, id)))
+    projectSelect.value = options.some(([id]) => id === preferred) ? preferred : ''
     projectSelect.dataset.signature = signature
   }
-  const fallback = [state.project, projects.find(project => project.default)?.id, ids[0]]
-    .find(id => id && ids.includes(id)) || ''
-  projectSelect.value = ids.includes(previous) ? previous : fallback
   const modelSelect = $('project-task-model')
-  const modelIds = state.models.map(model => model.key)
-  const modelSignature = modelIds.join('\u0000')
-  const previousModel = modelSelect.value
+  const models = state.models.map(model => [model.key, model.name || model.key])
+  const modelSignature = JSON.stringify(models)
   if (modelSelect.dataset.signature !== modelSignature) {
-    modelSelect.replaceChildren(...[['', 'Alma 默认'], ...state.models.map(model => [model.key, model.name || model.key])].map(([value, label]) => {
-      const option = make('option', label)
-      option.value = value
-      return option
-    }))
+    const previous = modelSelect.value
+    const missing = previous && !models.some(([key]) => key === previous)
+    const options = [new Option('Alma 默认', ''), ...models.map(([key, label]) => new Option(label, key))]
+    if (missing) {
+      const unavailable = new Option(`${previous}（不可用）`, previous)
+      unavailable.disabled = true
+      options.push(unavailable)
+    }
+    modelSelect.replaceChildren(...options)
+    modelSelect.value = previous
     modelSelect.dataset.signature = modelSignature
   }
-  modelSelect.value = modelIds.includes(previousModel) ? previousModel : ''
 }
 
 // Alma may answer with or without the provider prefix (`p:m1` vs `m1`). Only one of the two values
@@ -4340,6 +4336,7 @@ function projectTaskModelLine(receipt) {
   return `请求 ${modelName(receipt.requested)}，Alma 实际使用 ${modelName(receipt.accepted)}`
 }
 
+let projectTaskReceiptSignature = ''
 function renderProjectTaskReceipt() {
   const task = state.orchestrationDialog.projectTask
   const box = $('project-task-receipt')
@@ -4352,7 +4349,7 @@ function renderProjectTaskReceipt() {
     const modelLine = projectTaskModelLine(receipt)
     if (modelLine) rows.push(make('div', modelLine, 'project-task-receipt-meta'))
     rows.push(projectTaskActions(receipt.thread, false))
-  } else if (task.thread) {
+  } else if (task.thread && !task.busy) {
     const thread = task.thread
     if (task.phase === 'mismatch') {
       rows.push(make('div', `会话「${thread.title}」已创建，任务未发送`, 'project-task-receipt-title'))
@@ -4363,8 +4360,13 @@ function renderProjectTaskReceipt() {
     }
     rows.push(projectTaskActions(thread, true))
   }
+  const signature = JSON.stringify([task.receipt?.thread.id ?? task.thread?.id, rows.map(row => row.textContent)])
+  if (signature === projectTaskReceiptSignature) return
+  projectTaskReceiptSignature = signature
+  const focusedKey = focusKeyNow()
   box.hidden = !rows.length
   box.replaceChildren(...rows)
+  restoreFocusKey(focusedKey)
 }
 
 function projectTaskActions(thread, allowReset) {
@@ -4380,8 +4382,8 @@ function projectTaskActions(thread, allowReset) {
 
 function renderProjectTask() {
   const task = state.orchestrationDialog.projectTask
-  populateProjectTask()
   const projects = projectTaskProjects()
+  populateProjectTask(projects)
   const busy = task.busy
   const blocked = Boolean(task.thread) || !projects.length
   const submit = $('project-task-submit')
@@ -4447,10 +4449,16 @@ async function startProjectTask() {
   const project = $('project-task-project').value
   const model = $('project-task-model').value
   task.error = ''
-  if (!project) {
-    task.error = '先选择一个项目'
+  if (!projectTaskProjects().some(item => item.id === project)) {
+    task.error = '请选择一个可用的项目'
     renderProjectTask()
     $('project-task-project').focus()
+    return
+  }
+  if (model && !state.models.some(item => item.key === model)) {
+    task.error = '所选模型已不可用，请重新选择'
+    renderProjectTask()
+    $('project-task-model').focus()
     return
   }
   if (!text) {
@@ -7535,7 +7543,7 @@ function openOrchestrationDialog() {
   void loadHerdr()
   void loadHerdrSleeping()
   startOrchestrationPoll()
-  $('dispatch-task').focus()
+  $('orchestration-refresh').focus()
 }
 
 function closeOrchestrationDialog() {
