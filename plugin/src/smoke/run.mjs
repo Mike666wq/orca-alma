@@ -1425,11 +1425,11 @@ try {
     return stored
   })
 
-  await step('project task dispatch opens the conversation it started with the selected model', async () => {
+  await step('a new project task appears in orchestration, opens in Orca, and leaves the queue when done', async () => {
     const dispatchMark = await mark()
     const model = report.sends[0].requested
     const marker = 'ORCA-SMOKE-PROJECT-TASK'
-    const prompt = `Reply with exactly ${marker}. Do not use tools.`
+    const prompt = `Without using tools, write a plain text numbered list from 1 through 120. Write ${marker} on its own line at the end.`
     await page.click('#open-orchestration')
     await page.selectOption('#project-task-project', report.projectId)
     await page.selectOption('#project-task-model', model)
@@ -1447,11 +1447,26 @@ try {
     assert(sent.input.prompt === prompt && record.requested === model, 'project task did not send its prompt with the selected model')
     assert((await since('alma.thread.create', dispatchMark)).length === 1, 'project dispatch created more than one conversation')
     assert((await since('alma.personal.dispatch', dispatchMark)).length === 0, 'project dispatch used the personal runtime')
+    await page.locator('#project-task-receipt .project-task-open').waitFor()
+    const queueTile = page.locator('[data-focus-key="overview:project-threads"]')
+    const queued = page.locator('.project-thread-row').filter({ has: page.locator(`[data-focus-key="project-thread:${id}"]`) })
+    await page.waitForFunction(({ key, project }) => {
+      const open = document.querySelector(`[data-focus-key="${CSS.escape(key)}"]`)
+      const row = open?.closest('.project-thread-row')
+      return row?.querySelector('.project-thread-state')?.textContent === '运行中'
+        && row.querySelector('.agent-meta')?.textContent === project
+    }, { key: `project-thread:${id}`, project: report.projectName }, { timeout: 15000 })
+    await queueTile.press('Enter')
+    assert(await page.evaluate(() => document.activeElement?.id === 'project-threads-heading'), 'the project tile did not focus its section')
     const openMark = await mark()
-    await page.click('#project-task-receipt .project-task-open')
+    await queued.locator('.project-thread-open').press('Enter')
     const opened = await settled('alma.history', openMark)
-    assert(opened?.ok && opened.input.threadId === id, 'the receipt did not open the created conversation')
+    assert(opened?.ok && opened.input.threadId === id, 'the queue opened a different conversation')
+    assert((await since('alma.thread.open', openMark)).length === 0, 'the queue asked to open native Alma')
     await waitReply(marker)
+    await page.click('#open-orchestration')
+    await queued.waitFor({ state: 'detached', timeout: 15000 })
+    await page.click('#close-orchestration')
     const response = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(id)}`)
     assert(response.ok, `Alma conversation read-back failed with HTTP ${response.status}`)
     const thread = await response.json()

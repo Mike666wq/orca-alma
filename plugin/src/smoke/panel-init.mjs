@@ -3691,11 +3691,11 @@ async function checkOrchestration() {
     if (!opened) return fail('the runs did not load into the dialog')
     // 总览 draws one tile per section or detail entry, in a fixed order, from the state each read
     // already holds.
-    const overviewReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 11
+    const overviewReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 12
       && document.querySelector('#overview-strip .overview-tile[data-section="loops-dialog"] .overview-count')?.textContent === '2'
-      && !document.querySelector('#overview-strip .overview-tile:nth-child(11)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
-    if (!overviewReady) return fail('the overview strip did not draw eleven tiles')
-    const tiles = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => ({
+      && document.querySelector('#overview-strip .overview-tile[data-section="heartbeat-block"]')?.disabled === false, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!overviewReady) return fail('the overview strip did not draw twelve tiles')
+    const tiles = await page.$$eval('#overview-strip .overview-tile:not([data-focus-key="overview:project-threads"])', nodes => nodes.map(node => ({
       section: node.dataset.section,
       count: node.querySelector('.overview-count')?.textContent,
       label: node.querySelector('.overview-label')?.textContent,
@@ -3962,7 +3962,7 @@ async function checkOrchestration() {
     const reopen = async () => {
       await page.evaluate(() => document.getElementById('open-orchestration').click())
       return page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open
-        && document.querySelectorAll('#overview-strip .overview-tile').length === 11
+        && document.querySelectorAll('#overview-strip .overview-tile').length === 12
         && document.querySelector('#overview-strip .overview-tile[data-section="loops-dialog"] .overview-count')?.textContent === '2', null, { timeout: 5000 }).then(() => true, () => false)
     }
     if (!(await reopen())) return fail('编排 did not reopen for the detail jump')
@@ -4008,21 +4008,25 @@ async function checkOrchestration() {
     await page.evaluate(() => { window.__smoke.overviewFails = { loops: true, subagents: true, mcp: true } })
     await page.click('#show-explorer')
     await page.click('#open-orchestration')
-    const emptyReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 11
-      && !document.querySelector('#overview-strip .overview-tile:nth-child(11)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
+    const emptyReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 12
+      && document.querySelector('#overview-strip .overview-tile[data-section="heartbeat-block"]')?.disabled === false, null, { timeout: 5000 }).then(() => true, () => false)
     if (!emptyReady) return fail('the overview strip did not draw without an orchestration read')
-    const emptyCounts = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => [node.querySelector('.overview-count')?.textContent, node.disabled]))
-    if (emptyCounts[0][0] !== '—' || !emptyCounts[0][1] || emptyCounts[1][0] !== '—' || !emptyCounts[1][1] || emptyCounts[2][0] !== '—' || !emptyCounts[2][1]) return fail(`an unread tile does not read — and disable: ${JSON.stringify(emptyCounts)}`)
+    const emptyCounts = await page.$$eval('#overview-strip .overview-tile[data-section]', nodes => Object.fromEntries(nodes.map(node => [node.dataset.section, {
+      count: node.querySelector('.overview-count')?.textContent,
+      disabled: node.disabled
+    }])))
+    const readsUnknown = (sections, disabled) => sections.every(section => emptyCounts[section]?.count === '—' && emptyCounts[section]?.disabled === disabled)
+    if (!readsUnknown(['runs-block', 'personal-approvals-block', 'today-block'], true)) return fail(`an unread tile does not read — and disable: ${JSON.stringify(emptyCounts)}`)
     // The detail entry points stay enabled even when their count is unknown, and the MCP tile still
     // opens its dialog.
-    if (emptyCounts[3][0] !== '—' || emptyCounts[3][1] || emptyCounts[4][0] !== '—' || emptyCounts[4][1] || emptyCounts[5][0] !== '—' || emptyCounts[5][1]) return fail(`an unknown detail tile was disabled: ${JSON.stringify(emptyCounts.slice(3, 6))}`)
+    if (!readsUnknown(['loops-dialog', 'agents-block', 'mcp-dialog'], false)) return fail(`an unknown detail tile was disabled: ${JSON.stringify(emptyCounts)}`)
     await page.click('#overview-strip .overview-tile[data-section="mcp-dialog"]')
     const unknownMcpJump = await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open
       && document.querySelector('#mcp-dialog')?.open
       && document.querySelectorAll('#mcp-list .mcp-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!unknownMcpJump) return fail('an unknown MCP count blocked its detail dialog')
     await page.click('#close-mcp')
-    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker; 总览 draws eleven tiles, keeps focus across a refresh, jumps to 子代理 and hands 循环/MCP off to their dialogs, and reads — without disabling those entry points`)
+    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker; 总览 draws twelve tiles, keeps focus across a refresh, jumps to 子代理 and hands 循环/MCP off to their dialogs, and reads — without disabling those entry points`)
   } finally {
     if (errors.length) {
       failed = true
@@ -4222,6 +4226,156 @@ async function checkProjectTask() {
     if ((await page.inputValue('#project-task-text')) !== '不要发到别的项目') return fail('refreshing the project choices lost the draft')
     await page.click('#close-orchestration')
     console.log(`ok    ${label}: project/model routing, budget independence, receipt navigation, model reporting, and recovery without duplicate or misrouted tasks`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
+// 编排 follows the catalog and pending requests across projects without a manual refresh.
+async function checkProjectThreads() {
+  const label = 'projectThreads'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const list = page.locator('#project-threads-list')
+  const rows = list.locator('.project-thread-row')
+  const status = page.locator('#project-threads-status')
+  const tile = page.locator('#overview-strip [data-focus-key="overview:project-threads"]')
+  const headingFocused = () => page.evaluate(() => document.activeElement?.id === 'project-threads-heading')
+  const plainTile = () => tile.evaluate(node => node.querySelector('.overview-count')?.textContent === '0'
+    && (node.matches(':disabled') || (node.tabIndex < 0 && !node.matches('button, a, [role="button"]'))))
+  const push = (name, payload) => page.evaluate(([event, data]) => window.__smoke.pushEvent(event, data), [name, payload])
+  const pushCatalog = (threads, projects) => page.evaluate(([catalogThreads, workspaces]) => {
+    // The same orchestration shim that reads a dispatched project task's history serves these rows.
+    window.__smoke.projectThreads = catalogThreads
+    window.__smoke.pushCatalog(catalogThreads, workspaces)
+  }, [threads, projects])
+  const expectRows = async (...expected) => {
+    const actual = await rows.allTextContents()
+    if (actual.length === expected.length && expected.every(([title, project, ...badges], index) => {
+      const text = actual[index]
+      const shownBadges = (text.match(/等待审批|等待回答|运行中/g) || []).sort()
+      return text.includes(title) && text.includes(project) && JSON.stringify(shownBadges) === JSON.stringify(badges.sort())
+    })) return true
+    fail(`expected queue rows ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+    return false
+  }
+  const projects = [
+    { id: 'w1', name: '项目甲', path: '/tmp/alpha', default: true, extra: false },
+    { id: 'w2', name: '项目乙', path: '/tmp/beta', default: false, extra: false }
+  ]
+  const thread = (id, title, workspaceId, busy, updatedAt = 1700000000000) => ({
+    id, title, workspaceId, busy, updatedAt, model: null,
+    favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+  })
+  const running = thread('queue-running', `发布检查 ${'long-component-name'.repeat(8)}`, 'w1', true, 1700000000010)
+  const waiting = thread('queue-waiting', '选择发布范围', 'w2', false)
+  const idle = thread('queue-idle', '尚未开始的会话', 'w2', false)
+  const threads = [running, waiting, idle,
+    thread('queue-unfiled', '未分组的会话', null, true),
+    thread('queue-unassigned', '无项目的会话', '', true),
+    thread('queue-unknown', '未知项目的会话', 'missing', true)
+  ]
+  const approval = {
+    requestId: 'queue-approval', threadId: waiting.id, source: 'bash', title: '批准项目检查',
+    message: '检查项目', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning', tool: 'ls', rememberCommand: null
+  }
+  const secondApproval = { ...approval, requestId: 'queue-approval-2' }
+  const question = {
+    requestId: 'queue-question', threadId: waiting.id, source: 'tool', title: '发布范围',
+    questions: [{ header: '范围', question: '选择范围？', multiSelect: false, allowCustom: true, secret: false, options: [{ label: '测试环境' }] }]
+  }
+  const runningRow = [running.title, '项目甲', '运行中']
+  const waitingOpen = rows.filter({ hasText: waiting.title }).locator('.project-thread-open')
+    .and(page.getByRole('button', { name: /^在 Orca 中打开/ }))
+  try {
+    await page.goto(`${origin}/chat.html?mode=orchestration`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    if (!(await page.getByRole('heading').and(page.locator('#project-threads-heading')).isVisible())) return fail('the queue heading did not appear')
+    if (!/正在|连接/.test(await status.textContent())) return fail('the queue did not report that its catalog was loading')
+    await pushCatalog([], projects)
+    if (!(await expectRows())) return
+    if (!/暂无|没有/.test(await status.textContent()) || !(await plainTile())) return fail('the empty queue did not show an empty status and a plain tile')
+    await pushCatalog(threads, projects)
+    if (!(await expectRows(runningRow))) return
+    const renamedProjects = [projects[0], { ...projects[1], name: '项目乙改名' }]
+    await push('alma.approval.show', approval)
+    if (!(await expectRows([waiting.title, '项目乙', '等待审批'], runningRow))) return
+    await pushCatalog(threads, renamedProjects)
+    await push('alma.approval.show', secondApproval)
+    await push('alma.question.show', question)
+    if (!(await expectRows([waiting.title, '项目乙改名', '等待审批', '等待回答'], runningRow))) return
+    if (!/2\s*[个条]/.test(await status.textContent()) || (await tile.locator('.overview-count').textContent()) !== '2') return fail('the list status and overview tile did not count two unique conversations')
+    for (const width of [420, 320]) {
+      await page.setViewportSize({ width, height: 760 })
+      const fits = await list.evaluate(node => {
+        const { left, right } = node.getBoundingClientRect()
+        return document.documentElement.scrollWidth <= document.documentElement.clientWidth
+          && left >= 0 && right <= document.documentElement.clientWidth && node.scrollWidth <= node.clientWidth + 1
+          && [...node.querySelectorAll('.project-thread-row, .project-thread-open')].every(element => {
+            const box = element.getBoundingClientRect()
+            return box.width > 0 && box.left >= left - 1 && box.right <= right + 1 && element.scrollWidth <= element.clientWidth + 1
+          })
+      })
+      if (!fits) return fail(`the conversation queue overflowed at ${width}px`)
+    }
+    await page.setViewportSize({ width: 420, height: 760 })
+    await tile.press('Enter')
+    if (!(await headingFocused())) return fail('Enter on the queue tile did not focus the heading')
+    await page.keyboard.press('Tab')
+    if (!(await waitingOpen.evaluate(node => node === document.activeElement))) return fail('Tab from the queue heading did not reach the waiting conversation')
+    await push('alma.approval.resolved', { requestId: approval.requestId, approved: true, action: 'allow_once' })
+    if (!(await expectRows([waiting.title, '项目乙改名', '等待审批', '等待回答'], runningRow))) return
+    await push('alma.approval.resolved', { requestId: secondApproval.requestId, approved: true, action: 'allow_once' })
+    if (!(await expectRows([waiting.title, '项目乙改名', '等待回答'], runningRow))) return
+    if (!(await waitingOpen.evaluate(node => node === document.activeElement))) return fail('resolving approvals moved focus away from the waiting conversation')
+    const bothBusy = threads.map(item => item.id === waiting.id ? { ...item, busy: true } : item)
+    await pushCatalog(bothBusy, renamedProjects)
+    if (!(await expectRows([waiting.title, '项目乙改名', '等待回答'], runningRow))) return
+    await push('alma.question.resolved', { requestId: question.requestId, action: 'accept' })
+    if (!(await expectRows(runningRow, [waiting.title, '项目乙改名', '运行中']))) return
+    if (!(await waitingOpen.evaluate(node => node === document.activeElement))) return fail('moving the resumed conversation down the queue dropped its focus')
+    await pushCatalog(threads, renamedProjects)
+    if (!(await expectRows(runningRow))) return
+    if (!(await headingFocused())) return fail('removing the focused conversation did not return focus to the queue heading')
+    // A snapshot can introduce a new blocker and clear it. A request with no catalog thread adds no row.
+    await push('alma.approval.list', [{ ...approval, threadId: idle.id }, { ...secondApproval, threadId: 'not-in-catalog' }])
+    if (!(await expectRows([idle.title, '项目乙改名', '等待审批'], runningRow))) return
+    await push('alma.approval.list', [])
+    if (!(await expectRows(runningRow))) return
+    await push('alma.question.list', [{ ...question, threadId: idle.id }])
+    if (!(await expectRows([idle.title, '项目乙改名', '等待回答'], runningRow))) return
+    await push('alma.question.resolved', { requestId: question.requestId, action: 'accept' })
+    if (!(await expectRows(runningRow))) return
+    await push('alma.question.list', [{ ...question, threadId: idle.id }])
+    if (!(await expectRows([idle.title, '项目乙改名', '等待回答'], runningRow))) return
+    await pushCatalog(threads, [projects[0]])
+    if (!(await expectRows(runningRow))) return
+    // The worker publishes a fresh catalog with busy=false after generation completes.
+    const completed = threads.map(item => item.id === running.id ? { ...item, busy: false } : item)
+    await tile.focus()
+    await pushCatalog(completed, [projects[0]])
+    if (!(await expectRows())) return
+    if (!(await plainTile()) || !(await headingFocused())) return fail('completion did not turn the focused tile plain and move focus to the queue heading')
+    await push('alma.connection', { online: false, error: '烟雾测试：连接中断' })
+    if (!/离线|连接中断|无法连接/.test(await status.textContent())) return fail('the queue did not report a lost connection')
+    // Reconnect with the second project and use Space to open a waiting thread from that project.
+    await pushCatalog(completed, renamedProjects)
+    await push('alma.question.list', [question])
+    if (!(await expectRows([waiting.title, '项目乙改名', '等待回答']))) return
+    await waitingOpen.press('Space')
+    const opened = await page.waitForFunction(threadId => !document.querySelector('#orchestration-dialog').open
+      && document.activeElement?.id === 'draft'
+      && window.__smoke.requests().some(([name, input]) => name === 'alma.history' && input?.threadId === threadId), waiting.id, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened || (await page.textContent('#title')) !== waiting.title) return fail('Space on the queue row did not load the conversation in Orca and focus its composer')
+    if (await page.evaluate(() => window.__smoke.requests().some(([name]) => name === 'alma.thread.open'))) return fail('a queue row opened Alma’s native window')
+    console.log(`ok    ${label}: catalog filtering and removal, waiting requests and snapshots, completion, keyboard navigation and focus, and layout at 320px and 420px`)
   } finally {
     if (errors.length) {
       failed = true
@@ -6400,6 +6554,7 @@ try {
   await checkPrompts()
   await checkOrchestration()
   await checkProjectTask()
+  await checkProjectThreads()
   await checkRoutines()
   await checkSwarms()
   await checkSwarmDetail()

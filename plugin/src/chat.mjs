@@ -36,7 +36,7 @@ const legacyKey = 'alma.chat.view.v1'
 const draftPrefix = 'alma.chat.draft.v1:'
 const draftLimit = 150000
 const state = {
-  catalog: { threads: [], workspaces: [] }, models: [], modelError: '', online: null,
+  catalog: { threads: [], workspaces: [] }, catalogReady: false, models: [], modelError: '', online: null,
   project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
   // Threads this frame created and Alma has not yet listed in a catalog: a catalog computed just
   // before the creation can arrive without them, and that must not look like an archived thread.
@@ -310,7 +310,9 @@ function showFeedback(text = '', error = false) {
 }
 
 function setOnline(online) {
+  const changed = state.online !== online
   state.online = online
+  if (changed) updateProjectThreads()
   const count = state.catalog.threads.filter(thread => thread.busy).length
   $('connection-dot').dataset.state = online ? 'online' : online === false ? 'offline' : 'connecting'
   $('connection').textContent = online ? (count ? `Alma 已连接 · ${count} 个运行中` : 'Alma 已连接') : online === false ? 'Alma 连接中断' : '正在连接 Alma'
@@ -3987,7 +3989,15 @@ async function openTodayThread(entry) {
 // not know.
 const overviewSourceCount = (source, field) => source && source.known ? source[field] : null
 
+let projectThreadsCount = null
+let projectThreadsSignature = ''
 const overviewTiles = [
+  {
+    label: '项目会话', section: 'project-threads',
+    count: () => projectThreadsCount,
+    available: () => projectThreadsCount > 0,
+    note: () => state.online === false ? '离线' : ''
+  },
   { label: '运行中', section: 'runs-block', count: data => data?.running, note: () => '' },
   { label: '等待批准', section: 'personal-approvals-block', count: data => data?.pendingApprovals, note: () => '' },
   {
@@ -4111,6 +4121,71 @@ function renderOverview(data, dialogState) {
     if (heading && !heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
   }
   restoreFocusKey(focusedKey)
+  if (focusedKey === 'overview:project-threads' && !projectThreadsCount) $('project-threads-heading').focus()
+}
+
+// The catalog and the two pending-request maps already follow Alma across all projects.
+// A waiting thread can be idle in the catalog, so keep it visible until its request clears.
+function renderProjectThreads() {
+  const workspaces = new Map(state.catalog.workspaces.map(project => [project.id, project.name]))
+  const approvals = new Set([...state.approvals.values()].map(approval => approval.threadId))
+  const questions = new Set([...state.questions.values()].map(({ request }) => request.threadId))
+  const waiting = []
+  const running = []
+  for (const thread of state.catalog.threads) {
+    if (!thread.id || !thread.workspaceId || !workspaces.has(thread.workspaceId)) continue
+    const pending = [approvals.has(thread.id) && '等待审批', questions.has(thread.id) && '等待回答'].filter(Boolean)
+    if (!pending.length && !thread.busy) continue
+    const project = workspaces.get(thread.workspaceId)
+    const group = pending.length ? waiting : running
+    group.push({ id: thread.id, title: thread.title, project, status: pending.join(' · ') || '运行中' })
+  }
+  const rows = [...waiting, ...running]
+  const count = state.catalogReady ? rows.length : null
+  const status = !state.catalogReady
+    ? (state.online === false ? 'Alma 离线，无法读取项目会话' : '正在读取项目会话…')
+    : [
+        state.online === false ? 'Alma 离线 · 上次读取' : '',
+        rows.length ? `${rows.length} 个活跃会话` : '暂无活跃项目会话',
+        state.approvalsError || state.questionsError ? '部分待处理状态读取失败' : ''
+      ].filter(Boolean).join(' · ')
+  const signature = JSON.stringify([count, status, rows])
+  if (signature === projectThreadsSignature) return false
+  projectThreadsSignature = signature
+  projectThreadsCount = count
+  const list = $('project-threads-list')
+  const focusedKey = list.contains(document.activeElement) ? focusKeyNow() : ''
+  const statusNode = $('project-threads-status')
+  if (statusNode.textContent !== status) statusNode.textContent = status
+  list.replaceChildren(...rows.map(({ id, title, project, status }) => {
+    const row = make('div', '', 'agent-row project-thread-row')
+    row.setAttribute('role', 'listitem')
+    const body = make('div', '', 'agent-body')
+    const name = title || '未命名会话'
+    const label = make('span', name, 'agent-name')
+    const projectLabel = make('span', project, 'agent-meta')
+    label.title = name
+    projectLabel.title = project
+    body.append(label, projectLabel, make('span', status, 'agent-meta project-thread-state'))
+    const open = button('在 Orca 中打开', 'project-thread-open', () => {
+      const thread = state.catalog.threads.find(item => item.id === id)
+      if (thread) openOrchestrationThread(thread)
+    })
+    open.dataset.focusKey = `project-thread:${id}`
+    open.setAttribute('aria-label', `在 Orca 中打开：${name}（${project}）`)
+    row.append(body, open)
+    return row
+  }))
+  restoreFocusKey(focusedKey)
+  if (focusedKey && !list.contains(document.activeElement)) $('project-threads-heading').focus()
+  return true
+}
+
+function updateProjectThreads() {
+  if (orchestrationDialog.open && renderProjectThreads()) {
+    const dialogState = state.orchestrationDialog
+    renderOverview(dialogState.data, dialogState)
+  }
 }
 
 // The bounded running-subagent list inside 编排. Its rows come from `alma.overview`, which maps them
@@ -4372,7 +4447,7 @@ function renderProjectTaskReceipt() {
 function projectTaskActions(thread, allowReset) {
   const actions = make('div', '', 'project-task-receipt-actions')
   if (thread) {
-    const open = button('在 Orca 中打开', 'project-task-open', () => openProjectTaskThread(thread))
+    const open = button('在 Orca 中打开', 'project-task-open', () => openOrchestrationThread(thread))
     open.dataset.focusKey = 'project-task-open'
     actions.append(open)
   }
@@ -4405,15 +4480,10 @@ function renderProjectTask() {
   renderProjectTaskReceipt()
 }
 
-// The receipt's 在 Orca 中打开 goes through the same navigation the directory uses, so the
-// conversation comes with its status, approvals and transcript. The dialog closes first: it is
-// modal, and the chosen conversation has to be visible behind it.
-function openProjectTaskThread(thread) {
-  if (state.orchestrationDialog.projectTask.busy) return
-  const known = state.catalog.threads.find(item => item.id === thread.id) || thread
-  closeOrchestrationDialog()
-  if (orchestrationDialog.open) return
-  chooseThread(known)
+// Both orchestration links use the directory's navigation, including the run controls and transcript.
+function openOrchestrationThread(thread) {
+  if (!closeOrchestrationDialog()) return
+  chooseThread(state.catalog.threads.find(item => item.id === thread.id) || thread)
 }
 
 // The explicit way out of an unconfirmed send: the receipt goes, the typed task stays so nothing is
@@ -7270,8 +7340,6 @@ function renderOrchestration() {
   document.querySelector('#dispatch-form .dispatch-hint').textContent = over
     ? '今日预算已用完，明天再派发'
     : '后台运行花费计入 Alma 的每日预算'
-  // 今日 draws on every render, including the empty one, so it hides itself when there is no read.
-  // The overview sits above both and is rebuilt from the same state, so it follows the poll too.
   renderOverview(data, dialogState)
   renderToday(data)
   if (!data) {
@@ -7532,6 +7600,7 @@ function openOrchestrationDialog() {
   dialogState.herdrWaking = ''
   resetOverviewSources()
   populateDispatchModels()
+  renderProjectThreads()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
@@ -8699,6 +8768,7 @@ function approvalThread(approval) {
 }
 
 function renderApprovals() {
+  updateProjectThreads()
   const container = $('approvals')
   // An armed "remember" belongs to a request; once that request is settled (here or elsewhere) the
   // confirmation disappears with its card. The same holds for an armed denial reason.
@@ -8941,6 +9011,7 @@ function questionThread(request) {
 }
 
 function renderQuestions() {
+  updateProjectThreads()
   const container = $('questions')
   const list = [...state.questions.values()]
   if (!list.length && !state.questionsError) {
@@ -9433,6 +9504,7 @@ function replaceThread(thread) {
 function applyCatalog(catalog) {
   const previous = selectedThread()
   state.catalog = catalog
+  state.catalogReady = true
   setOnline(true)
   $('connection').title = ''
   // The chosen project no longer exists: a send would be refused, so keep typing under all threads.
@@ -9968,7 +10040,12 @@ for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 
   })
 }
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadOverviewSources(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr(); void loadHerdrSleeping() }
+$('orchestration-refresh').onclick = () => {
+  void Promise.all([
+    refreshCatalog(), refreshApprovals(), refreshQuestions(), loadOrchestration(), loadOverviewSources(),
+    loadRoutines(), loadHeartbeat(), loadBoards(), loadSwarms(), loadHerdr(), loadHerdrSleeping()
+  ])
+}
 $('herdr-new').onclick = openHerdrForm
 $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }
