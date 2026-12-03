@@ -2840,6 +2840,89 @@ test('alma.prompts lists the library, and save/delete write only the fields Alma
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.gallery reads one bounded page of drawable images, and drops rows it cannot key or draw', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/gallery\/images$/, (body, url) => {
+      assert.equal(url.searchParams.get('limit'), '40')
+      assert.equal(url.searchParams.get('offset'), '0')
+      return ok({
+        images: [
+          {
+            id: 'g1', messageId: 'm1', threadId: 't1', threadTitle: '  第一行\n第二行  ', partIndex: 2,
+            mediaType: 'image/png', filename: 'shot.png', width: 1280, height: '720',
+            aspectRatio: 1.777, filePath: '/Users/someone/Pictures/shot.png',
+            createdAt: '2026-12-01T00:00:00.000Z', url: 'http://127.0.0.1:23001/api/gallery/cache/abc123.png'
+          },
+          // No id, no drawable url, or a foreign url: none of them can be drawn.
+          { threadId: 't1', url: 'http://127.0.0.1:23001/api/gallery/cache/no-id.png' },
+          { id: 'g2', url: '' },
+          { id: 'g3', url: 'https://example.com/elsewhere.png' },
+          { id: 'g4', threadId: 't2', threadTitle: 'Second', mediaType: 'image/jpeg', filename: 'b.jpg', width: -3, height: null, createdAt: 1700000000000, url: '/api/gallery/cache/b.jpg' }
+        ],
+        total: 5,
+        hasMore: true
+      })
+    }]
+  ])
+  const page = await entry.worker.request('alma.gallery', {})
+  assert.equal(page.offset, 0)
+  assert.equal(page.total, 5)
+  assert.equal(page.hasMore, true)
+  assert.deepEqual(page.images.map(image => image.id), ['g1', 'g4'])
+  // Only the drawable path and bounded text cross; no absolute path, message id or part index does.
+  assert.deepEqual(page.images[0], {
+    id: 'g1', threadId: 't1', threadTitle: '第一行 第二行', mediaType: 'image/png', filename: 'shot.png',
+    width: 1280, height: 720, createdAt: Date.parse('2026-12-01T00:00:00.000Z'), image: '/api/gallery/cache/abc123.png'
+  })
+  assert.equal(JSON.stringify(page).includes('/Users/someone'), false)
+  assert.equal(JSON.stringify(page).includes('messageId'), false)
+  assert.equal(JSON.stringify(page).includes('partIndex'), false)
+  assert.equal(JSON.stringify(page).includes('filePath'), false)
+  // A missing or unreadable number reads as zero, never as undefined.
+  assert.equal(page.images[1].width, 0)
+  assert.equal(page.images[1].height, 0)
+  assert.equal(page.images[1].createdAt, 1700000000000)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.gallery clamps its page, pages an older Alma without hasMore, and accepts a bare array', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/gallery\/images$/, (body, url) => {
+      const limit = Number(url.searchParams.get('limit'))
+      const offset = Number(url.searchParams.get('offset'))
+      if (limit === 60 && offset === 0) {
+        // An older Alma: no hasMore at all, and a total larger than the page.
+        return ok({ images: Array.from({ length: 60 }, (_, index) => ({ id: `c${index}`, url: `/api/gallery/cache/c${index}.png` })), total: 90 })
+      }
+      if (limit === 60 && offset === 60) {
+        return ok({ images: Array.from({ length: 30 }, (_, index) => ({ id: `c${60 + index}`, url: `/api/gallery/cache/c${60 + index}.png` })), total: 90 })
+      }
+      if (limit === 40 && offset === 0) return ok([{ id: 'a1', url: '/api/gallery/cache/a.png' }])
+      if (limit === 40 && offset === 7) return ok(42)
+      return { status: 500, body: { error: 'unexpected page' } }
+    }]
+  ])
+  // A limit over the cap reads as 60, and a negative offset as 0.
+  const full = await entry.worker.request('alma.gallery', { limit: 999, offset: -5 })
+  assert.equal(full.offset, 0)
+  assert.equal(full.images.length, 60)
+  assert.equal(full.hasMore, true)
+  const rest = await entry.worker.request('alma.gallery', { limit: 60, offset: 60 })
+  assert.equal(rest.images.length, 30)
+  assert.equal(rest.hasMore, false)
+  // A bare array is the whole reply: the rows still map, and the total is what arrived.
+  const bare = await entry.worker.request('alma.gallery', {})
+  assert.deepEqual(bare.images.map(image => image.id), ['a1'])
+  assert.equal(bare.total, 1)
+  assert.equal(bare.hasMore, false)
+  // Anything else is an empty page, not a crash.
+  const unreadable = await entry.worker.request('alma.gallery', { offset: 7 })
+  assert.deepEqual(unreadable, { images: [], total: 0, hasMore: false, offset: 7 })
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.orchestration reads the overview, recent runs and approvals into one timeline', async () => {
   const entry = await mount([
     ...catalogRoutes(),

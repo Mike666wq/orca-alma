@@ -32,6 +32,7 @@
         <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
         <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
         <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
+        <button type="button" id="open-gallery" class="usage-link" aria-label="图片库" title="浏览 Alma 缓存的图片">图片</button>
         <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
       </footer>
     </aside>
@@ -405,6 +406,23 @@
     <div id="rearview-stats" class="rearview-stats"></div>
     <div id="rearview-list" class="rearview-list" role="list"></div>
     <p class="project-hint">回顾来自 Alma 的倒后镜：只记录预设的环节和结果，不含提示词、输出或身份。</p>
+  </dialog>
+  <dialog id="gallery-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>图片库</h2>
+        <span id="gallery-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="gallery-refresh" class="icon" aria-label="刷新图片库" title="刷新图片库">↻</button>
+      <button type="button" id="gallery-close" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="gallery-error" class="dialog-error" role="alert" hidden></div>
+    <div id="gallery-grid" class="gallery-grid" role="list" aria-live="polite"></div>
+    <div class="dialog-actions gallery-actions">
+      <button type="button" id="gallery-more" hidden>加载更多</button>
+      <span id="gallery-hint" class="gallery-hint"></span>
+    </div>
+    <p class="project-hint">这些是 Alma 缓存过的图片；这里只读取缩略图和文件名，可以打开图片所属的会话。</p>
   </dialog>
   <dialog id="traces-dialog">
     <header class="project-dialog-head">

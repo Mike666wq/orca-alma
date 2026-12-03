@@ -22,7 +22,7 @@ import type {
   AlmaRearviewEntry, AlmaRearviewStats, AlmaRearviewStatus, AlmaRearviewStep,
   AlmaPlanClaim, AlmaPlanSubmit, AlmaPlanReview, AlmaPlanResolve, AlmaPlanArchive,
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
-  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
+  AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaGallery, AlmaGalleryImage, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
@@ -1791,6 +1791,45 @@ async function deletePrompt(base: string, id: string): Promise<void> {
   await api<unknown>(base, `/api/prompts/${encodeURIComponent(id)}`, 'DELETE').catch((error: unknown) => {
     throw missing(error) ? new Error('提示词不存在或已被删除') : error
   })
+}
+
+// Alma's gallery cache, one page at a time. The endpoint answers a bare array without `limit`, so a
+// page always carries both numbers; the reply may still be an object or an array, and both read the
+// same. A row without an id cannot be keyed, and one without a drawable gallery URL cannot be drawn.
+const galleryPageMax = 60
+const galleryPageDefault = 40
+
+function mapGalleryImage(row: any): AlmaGalleryImage | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const id = text(row.id).trim()
+  if (!id) return null
+  const image = galleryPath(text(row.url))
+  if (!image) return null
+  return {
+    id: id.slice(0, 160),
+    threadId: text(row.threadId).trim().slice(0, 80),
+    threadTitle: activityText(row.threadTitle, 160),
+    mediaType: activityText(row.mediaType, 60),
+    filename: activityText(row.filename, 160),
+    width: count(row.width),
+    height: count(row.height),
+    createdAt: stamp(row.createdAt),
+    image
+  }
+}
+
+async function getGallery(base: string, input: { limit?: number; offset?: number }): Promise<AlmaGallery> {
+  const requested = Number(input?.limit)
+  const limit = Number.isFinite(requested) ? Math.min(galleryPageMax, Math.max(1, Math.trunc(requested))) : galleryPageDefault
+  const requestedOffset = Number(input?.offset)
+  const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.trunc(requestedOffset)) : 0
+  const reply = await api<any>(base, `/api/gallery/images?limit=${limit}&offset=${offset}`)
+  const rows: any[] = Array.isArray(reply?.images) ? reply.images : Array.isArray(reply) ? reply : []
+  const images = rows.map(mapGalleryImage).filter((image): image is AlmaGalleryImage => image !== null)
+  const total = count(Array.isArray(reply) ? reply.length : reply?.total)
+  // An older Alma sends no `hasMore`; a full page with room left behind it still pages.
+  const hasMore = (Array.isArray(reply) ? undefined : reply?.hasMore) === true || offset + images.length < total
+  return { images, total, hasMore, offset }
 }
 
 // Alma's usage screen totals, narrowed to what the panel draws. Every number is coerced: the endpoint
@@ -4925,6 +4964,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     await deletePrompt(base, required(id, '提示词 ID '))
     return { deleted: true as const }
   })
+  // Alma's gallery cache: one page of thumbnails, read-only. The bytes come separately through
+  // alma.attachment.image, so no absolute path ever reaches the panel.
+  orca.panels.handle('alma.gallery', async input => getGallery(await baseUrl(orca), input))
   // Alma as a background agent: read what it runs and what it waits on, dispatch new work, stop a
   // run, and settle the approvals it raised.
   orca.panels.handle('alma.orchestration', async () => {
