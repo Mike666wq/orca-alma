@@ -151,7 +151,11 @@ const state = {
     // expanded; a workspace's chats stay cached when it collapses. `herdrTargets` is the small list
     // of Alma conversations that may follow a chat; it is read lazily, not on every poll.
     herdr: null, herdrLoading: false, herdrError: '', herdrOpen: {}, herdrSaving: false,
-    herdrTargets: null, herdrTargetsLoading: false, herdrTargetsError: ''
+    herdrTargets: null, herdrTargetsLoading: false, herdrTargetsError: '',
+    // Sleeping panes, read beside the roster but never from the poll. `herdrWakeConfirm` is the pane
+    // whose 唤醒 button is armed, and `herdrWaking` the one whose wake is in flight.
+    herdrSleeping: null, herdrSleepingError: '', herdrSleepingLoading: false,
+    herdrWakeConfirm: '', herdrWaking: ''
   },
   // The selected thread's context usage (null until read), the request it belongs to, and whether a
   // compaction is in flight.
@@ -5609,6 +5613,7 @@ function renderHerdr() {
   }
   $('herdr-workspaces').replaceChildren(...children)
   $('herdr-new').disabled = !data || data.workspaces.length === 0
+  renderHerdrSleeping()
   renderOverview(dialogState.data, dialogState)
 }
 
@@ -5633,6 +5638,118 @@ async function loadHerdr() {
     return await herdrLoadPromise
   } finally {
     herdrLoadPromise = null
+  }
+}
+
+// Sleeping panes are parked agents, not a live roster: they are read when the dialog opens, on ↻ and
+// after a wake — never from the four-second poll. Waking one resumes a real agent and may spend its
+// quota, so the button takes two clicks and nothing is retried.
+let herdrSleepingLoadPromise = null
+let herdrWakeTimer = 0
+
+function renderHerdrSleeping() {
+  const dialogState = state.orchestrationDialog
+  const data = dialogState.herdrSleeping
+  const panes = data?.panes || []
+  const block = $('herdr-sleeping')
+  // Hidden until the read arrives, and when nothing is asleep; a failed read stays visible so its
+  // 重试 can be reached.
+  block.hidden = !panes.length && !dialogState.herdrSleepingError
+  $('herdr-sleeping-head').textContent = panes.length ? `休眠终端 · ${panes.length} 个（唤醒会继续消耗该 agent 的额度）` : ''
+  // A failed list read hides the rows and offers 重试 right in the error line; a failed wake keeps
+  // its rows and only explains itself, so the row's own 唤醒 is the way to try again.
+  const error = $('herdr-sleeping-error')
+  error.textContent = dialogState.herdrSleepingError
+  error.hidden = !dialogState.herdrSleepingError
+  if (!data && dialogState.herdrSleepingError && !dialogState.herdrSleepingLoading) {
+    error.append(' ', button('重试', 'herdr-sleeping-retry', () => { void loadHerdrSleeping() }))
+  }
+  $('herdr-sleeping-list').replaceChildren(...panes.map(herdrSleepingRow))
+}
+
+function herdrSleepingRow(pane) {
+  const dialogState = state.orchestrationDialog
+  const row = make('div', '', 'herdr-sleeping-row')
+  row.setAttribute('role', 'listitem')
+  const main = make('div', '', 'herdr-sleeping-main')
+  const head = make('div', '', 'herdr-sleeping-line')
+  head.append(make('span', pane.agent, 'herdr-sleeping-agent'))
+  head.append(make('span', pane.title, 'herdr-sleeping-title'))
+  main.append(head)
+  const meta = make('div', '', 'herdr-sleeping-meta')
+  if (pane.cwd) meta.append(make('span', pane.cwd, 'herdr-sleeping-cwd'))
+  if (pane.sleptAt) meta.append(make('span', `休眠于 ${formatMoment(pane.sleptAt)}`, 'herdr-sleeping-slept'))
+  main.append(meta)
+  row.append(main)
+  if (pane.cwd) row.title = pane.cwd
+  const waking = dialogState.herdrWaking === pane.paneId
+  const armed = dialogState.herdrWakeConfirm === pane.paneId
+  const wake = button(waking ? '唤醒中…' : armed ? '确认唤醒' : '唤醒', `herdr-sleeping-wake${armed ? ' confirm' : ''}`, () => wakeHerdrPane(pane))
+  wake.setAttribute('aria-label', `唤醒 ${pane.title}`)
+  wake.disabled = dialogState.herdrWaking !== ''
+  row.append(wake)
+  return row
+}
+
+function wakeHerdrPane(pane) {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.herdrWaking) return
+  dialogState.herdrSleepingError = ''
+  if (dialogState.herdrWakeConfirm !== pane.paneId) {
+    dialogState.herdrWakeConfirm = pane.paneId
+    renderHerdrSleeping()
+    clearTimeout(herdrWakeTimer)
+    herdrWakeTimer = setTimeout(() => {
+      if (state.orchestrationDialog.herdrWakeConfirm !== pane.paneId) return
+      state.orchestrationDialog.herdrWakeConfirm = ''
+      renderHerdrSleeping()
+    }, 6000)
+    return
+  }
+  clearTimeout(herdrWakeTimer)
+  dialogState.herdrWakeConfirm = ''
+  dialogState.herdrWaking = pane.paneId
+  renderHerdrSleeping()
+  call('alma.herdr.wake', { paneId: pane.paneId })
+    .then(result => {
+      if (result?.woken === false) throw new Error('Alma 没有唤醒这个终端')
+      showFeedback(`已唤醒「${pane.title}」`)
+      // A woken pane moves back into its workspace, so both lists are read again — but never the
+      // wake itself: a resumed agent is not woken twice. A quiet re-read keeps this receipt on
+      // screen instead of clearing it on the way in.
+      void loadHerdrSleeping({ quiet: true })
+      void loadHerdr()
+    })
+    .catch(error => { dialogState.herdrSleepingError = `唤醒失败：${errorText(error)}` })
+    .finally(() => {
+      dialogState.herdrWaking = ''
+      renderHerdrSleeping()
+    })
+}
+
+async function loadHerdrSleeping({ quiet = false } = {}) {
+  const dialogState = state.orchestrationDialog
+  if (herdrSleepingLoadPromise) return herdrSleepingLoadPromise
+  dialogState.herdrSleepingLoading = true
+  if (!quiet) dialogState.herdrSleepingError = ''
+  renderHerdrSleeping()
+  herdrSleepingLoadPromise = (async () => {
+    try {
+      dialogState.herdrSleeping = await call('alma.herdr.sleeping')
+    } catch (error) {
+      // A failed read keeps the section visible with its 重试, so the person can try again.
+      dialogState.herdrSleeping = null
+      dialogState.herdrSleepingError = `读取休眠终端失败：${errorText(error)}`
+    } finally {
+      dialogState.herdrSleepingLoading = false
+      renderHerdrSleeping()
+    }
+    return dialogState.herdrSleeping
+  })()
+  try {
+    return await herdrSleepingLoadPromise
+  } finally {
+    herdrSleepingLoadPromise = null
   }
 }
 
@@ -6658,6 +6775,11 @@ function openOrchestrationDialog() {
   dialogState.herdrTargets = null
   dialogState.herdrTargetsLoading = false
   dialogState.herdrTargetsError = ''
+  dialogState.herdrSleeping = null
+  dialogState.herdrSleepingError = ''
+  dialogState.herdrSleepingLoading = false
+  dialogState.herdrWakeConfirm = ''
+  dialogState.herdrWaking = ''
   populateDispatchModels()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
@@ -6667,6 +6789,7 @@ function openOrchestrationDialog() {
   void loadBoards()
   void loadSwarms()
   void loadHerdr()
+  void loadHerdrSleeping()
   startOrchestrationPoll()
   $('dispatch-task').focus()
 }
@@ -6700,6 +6823,12 @@ function closeOrchestrationDialog() {
   state.orchestrationDialog.herdrTargets = null
   state.orchestrationDialog.herdrTargetsLoading = false
   state.orchestrationDialog.herdrTargetsError = ''
+  state.orchestrationDialog.herdrSleeping = null
+  state.orchestrationDialog.herdrSleepingError = ''
+  state.orchestrationDialog.herdrSleepingLoading = false
+  state.orchestrationDialog.herdrWakeConfirm = ''
+  state.orchestrationDialog.herdrWaking = ''
+  clearTimeout(herdrWakeTimer)
   orchestrationDialog.close()
   $('open-orchestration').focus()
 }
@@ -9063,7 +9192,7 @@ for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 
   })
 }
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr(); void loadHerdrSleeping() }
 $('herdr-new').onclick = openHerdrForm
 $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }

@@ -4504,6 +4504,93 @@ test('alma.herdr.workspaces accepts an empty herdr and names an unreadable list'
   assert.deepEqual(broken.worker.refusals, [])
 })
 
+test('alma.herdr.sleeping maps sleeping panes, bounds them and never carries the session', async () => {
+  const many = Array.from({ length: 60 }, (_, index) => ({
+    pane_id: `hc:t${index}`, tab_id: 'tab', workspace_id: 'hc:w1', agent: 'claude',
+    agent_session: { agent: 'claude', kind: 'id', value: `session-${index}` }, args: ['--secret'], cwd: '/tmp/alma-work',
+    terminal_title: `pane ${index}`, slept_at: 1796018391482 + index, asleep: true
+  }))
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/herdr\/sleeping$/, () => ok({
+      panes: [
+        { pane_id: 'hc:t1', agent: ' Claude ', agent_session: { agent: 'claude', kind: 'id', value: 's1' }, args: ['--x'], cwd: ' /tmp/alma-work ', terminal_title: ' Claude\nCode ', slept_at: 1796018391482, asleep: true },
+        { pane_id: 'hc:t2', agent: '', cwd: null, terminal_title: '', slept_at: 'nonsense', asleep: false },
+        { pane_id: ' ' },
+        'nonsense',
+        ...many
+      ]
+    })]
+  ])
+  const data = await entry.worker.request('alma.herdr.sleeping', {})
+  assert.equal(data.panes.length, 50)
+  // Alma's order is kept, and the first row is mapped field by field.
+  assert.deepEqual(data.panes[0], { paneId: 'hc:t1', agent: 'claude', title: 'Claude Code', cwd: '/tmp/alma-work', sleptAt: 1796018391482 })
+  // A bare pane reads as a shell with a generic title and no sleep stamp.
+  assert.deepEqual(data.panes[1], { paneId: 'hc:t2', agent: 'shell', title: '终端', cwd: '', sleptAt: null })
+  assert.equal(data.panes[2].paneId, 'hc:t0')
+  // `agent_session`, `args` and `asleep` never cross the bridge.
+  const wire = JSON.stringify(data)
+  for (const hidden of ['agent_session', 'session-1', '--secret', 'asleep', 'terminal_title']) assert.ok(!wire.includes(hidden), `${hidden} crossed`)
+  assert.deepEqual(entry.worker.refusals, [])
+
+  // Bounds: the agent is lowercase and short, the title one line and short, the cwd capped.
+  const long = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/sleeping$/, () => ok({
+    panes: [{ pane_id: 'hc:t9', agent: 'A'.repeat(80), terminal_title: `${'标题'.repeat(100)}\nsecond`, cwd: `/tmp/${'x'.repeat(600)}`, slept_at: 1796018391482 }]
+  })]])
+  const [pane] = (await long.worker.request('alma.herdr.sleeping', {})).panes
+  assert.equal(pane.agent.length, 40)
+  assert.equal(pane.agent, pane.agent.toLowerCase())
+  assert.equal(pane.title.length, 120)
+  assert.ok(!pane.title.includes('\n'))
+  assert.equal(pane.cwd.length, 400)
+
+  // An empty list and a broken `panes` member are both a real empty answer.
+  const empty = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/sleeping$/, () => ok({ panes: [] })]])
+  assert.deepEqual(await empty.worker.request('alma.herdr.sleeping', {}), { panes: [] })
+  const odd = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/sleeping$/, () => ok({ panes: null })]])
+  assert.deepEqual(await odd.worker.request('alma.herdr.sleeping', {}), { panes: [] })
+
+  const broken = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/sleeping$/, () => ok(7)]])
+  assert.equal(await broken.worker.request('alma.herdr.sleeping', {}).catch((error: Error) => error.message), 'Alma 返回的休眠终端无法读取')
+  // A list that is not an object at all is the same unreadable answer, never a crash.
+  const list = await mount([...catalogRoutes(), [/^GET \/api\/herdr\/sleeping$/, () => ok([1, 2])]])
+  assert.equal(await list.worker.request('alma.herdr.sleeping', {}).catch((error: Error) => error.message), 'Alma 返回的休眠终端无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.herdr.wake sends one pane and keeps Alma\'s own refusal', async () => {
+  let count = 0
+  let seen: any = null
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/herdr\/wake$/, body => {
+      count += 1
+      seen = body
+      return ok({ ok: true })
+    }]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.herdr.wake', { paneId: '  hc:t1  ' }), { woken: true })
+  assert.deepEqual(seen, { pane: 'hc:t1' })
+  assert.equal(entry.calls.filter(call => call.path === '/api/herdr/wake').at(-1)!.method, 'POST')
+
+  // An empty or blank pane never reaches Alma.
+  const before = count
+  assert.equal(await entry.worker.request('alma.herdr.wake', bad<{ paneId: string }>({ paneId: '' })).catch((error: Error) => error.message), '终端 不能为空')
+  assert.equal(await entry.worker.request('alma.herdr.wake', bad<{ paneId: string }>({ paneId: '   ' })).catch((error: Error) => error.message), '终端 不能为空')
+  assert.equal(count, before)
+
+  const refused = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/wake$/, () => ok({ ok: false })]])
+  assert.deepEqual(await refused.worker.request('alma.herdr.wake', { paneId: 'hc:t1' }), { woken: false })
+
+  // A bad_request is Alma's message, and the worker asks once only.
+  const broken = await mount([...catalogRoutes(), [/^POST \/api\/herdr\/wake$/, () => ({ status: 400, body: { error: { code: 'bad_request', message: 'expected {pane}' } } })]])
+  assert.equal(await broken.worker.request('alma.herdr.wake', { paneId: 'hc:t1' }).catch((error: Error) => error.message), 'expected {pane}')
+  assert.equal(broken.calls.filter(call => call.path === '/api/herdr/wake').length, 1)
+  assert.deepEqual(entry.worker.refusals, [])
+  assert.deepEqual(broken.worker.refusals, [])
+})
+
 test('alma.herdr.followTargets offers the personal thread and only eligible personal runs', async () => {
   const rows = [
     { id: 'personal', title: '个人助手' },

@@ -824,6 +824,9 @@ const shim = (mode, config = {}) => `(() => {
         ]
         window.__smoke.workspaceRequests ||= 0
         if (name === 'alma.herdr.workspaces') { window.__smoke.workspaceRequests += 1; return { workspaces: window.__smoke.workspaces } }
+        // This mode is about the live roster; nothing is asleep, so the section stays hidden.
+        window.__smoke.herdrSleepingReads ||= 0
+        if (name === 'alma.herdr.sleeping') { window.__smoke.herdrSleepingReads += 1; return { panes: [] } }
         // Only these conversations may follow; the main assistant thread and one personal run.
         window.__smoke.herdrTargets ||= [
           { threadId: 'personal', title: 'Smoke 助手', kind: 'main' },
@@ -1297,6 +1300,23 @@ const shim = (mode, config = {}) => `(() => {
           ] }
         ] }
         if (name === 'alma.herdr.followTargets') return { threads: [{ threadId: 'personal', title: 'Smoke 助手', kind: 'main' }] }
+        // Sleeping panes, and the one wake write: it records what was sent, removes the pane and
+        // answers {woken:true}. A wakeFail flag makes the next wake fail once, with Alma's message.
+        window.__smoke.herdrSleeping ||= { panes: [
+          { paneId: 'p1', agent: 'claude', title: '修复登录', cwd: '/tmp/alma-work', sleptAt: 1796018391482 },
+          { paneId: 'p2', agent: 'codex', title: '写文档', cwd: '/tmp/alma-work/skate', sleptAt: null }
+        ] }
+        window.__smoke.herdrWakes ||= []
+        if (name === 'alma.herdr.sleeping') return { panes: window.__smoke.herdrSleeping.panes.slice() }
+        if (name === 'alma.herdr.wake') {
+          window.__smoke.herdrWakes.push(input)
+          if (window.__smoke.herdrWakeFail) {
+            window.__smoke.herdrWakeFail = false
+            throw new Error('烟雾测试：唤醒失败')
+          }
+          window.__smoke.herdrSleeping.panes = window.__smoke.herdrSleeping.panes.filter(pane => pane.paneId !== input?.paneId)
+          return { woken: true }
+        }
         // Alma's heartbeat: the last read, and the writes the panel posts (with a fail flag that
         // throws once so the refused-save path is exercised).
         window.__smoke.heartbeat ||= {
@@ -3534,6 +3554,52 @@ async function checkOrchestration() {
       return document.activeElement === heading && document.querySelector('#today-block').contains(heading)
     })
     if (!todayFocused) return fail('the 今日失败 tile did not focus the today heading')
+    // 休眠终端 sits under the roster: both rows name their agent, cwd and sleep time, the first click
+    // only arms, the second wakes exactly that pane, and the woken row goes with a fresh read.
+    const sleepingReady = await page.waitForFunction(() => document.querySelectorAll('#herdr-sleeping-list .herdr-sleeping-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!sleepingReady) return fail('the sleeping panes did not draw')
+    const sleepingHead = await page.textContent('#herdr-sleeping-head')
+    if (!sleepingHead.includes('休眠终端 · 2 个')) return fail(`the sleeping head is ${sleepingHead}`)
+    const sleepingRows = await page.$$eval('#herdr-sleeping-list .herdr-sleeping-row', nodes => nodes.map(node => ({
+      agent: node.querySelector('.herdr-sleeping-agent')?.textContent,
+      title: node.querySelector('.herdr-sleeping-title')?.textContent,
+      cwd: node.querySelector('.herdr-sleeping-cwd')?.textContent || '',
+      slept: node.querySelector('.herdr-sleeping-slept')?.textContent || '',
+      wake: node.querySelector('.herdr-sleeping-wake')?.textContent
+    })))
+    const moment = await page.evaluate(() => {
+      const date = new Date(1796018391482)
+      const pad = number => String(number).padStart(2, '0')
+      return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+    })
+    if (JSON.stringify(sleepingRows) !== JSON.stringify([
+      { agent: 'claude', title: '修复登录', cwd: '/tmp/alma-work', slept: `休眠于 ${moment}`, wake: '唤醒' },
+      { agent: 'codex', title: '写文档', cwd: '/tmp/alma-work/skate', slept: '', wake: '唤醒' }
+    ])) return fail(`the sleeping rows are ${JSON.stringify(sleepingRows)}`)
+    const wake = page.locator('#herdr-sleeping-list .herdr-sleeping-row').first().locator('.herdr-sleeping-wake')
+    await wake.click()
+    if (!(await wake.textContent()).includes('确认唤醒')) return fail('the first wake click did not ask to confirm')
+    if ((await page.evaluate(() => window.__smoke.herdrWakes.length)) !== 0) return fail('the first wake click already woke the pane')
+    await wake.click()
+    const woken = await page.waitForFunction(() => document.querySelectorAll('#herdr-sleeping-list .herdr-sleeping-row').length === 1, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!woken) return fail('the woken row stayed in the list')
+    const wakes = await page.evaluate(() => window.__smoke.herdrWakes)
+    if (JSON.stringify(wakes) !== JSON.stringify([{ paneId: 'p1' }])) return fail(`the wake sent ${JSON.stringify(wakes)}`)
+    if ((await page.textContent('#herdr-sleeping-head')).includes('2 个')) return fail('the sleeping head was not re-read after a wake')
+    // A refused wake keeps its row and draws Alma's message.
+    await page.evaluate(() => { window.__smoke.herdrWakeFail = true })
+    const second = page.locator('#herdr-sleeping-list .herdr-sleeping-row').first().locator('.herdr-sleeping-wake')
+    await second.click()
+    await second.click()
+    const wakeRefused = await page.waitForFunction(() => {
+      const error = document.querySelector('#herdr-sleeping-error')
+      return error && !error.hidden && (error.textContent || '').includes('烟雾测试：唤醒失败')
+        && document.querySelectorAll('#herdr-sleeping-list .herdr-sleeping-row').length === 1
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!wakeRefused) return fail('a refused wake was not explained or lost its row')
+    // The 终端 tile counts the live roster only; sleeping panes never change it.
+    const herdrTile = await page.textContent('#overview-strip .overview-tile[data-section="herdr-block"] .overview-count')
+    if (herdrTile !== '2') return fail(`the 终端 tile is ${herdrTile}`)
     // The row wraps at both widths instead of clipping or widening the page.
     for (const width of [420, 320]) {
       await page.setViewportSize({ width, height: 760 })
@@ -4942,10 +5008,11 @@ async function checkHerdr() {
     await page.click('#orchestration-refresh')
     const emptyAll = await page.waitForFunction(() => document.querySelector('#herdr-workspaces')?.textContent.includes('还没有终端会话'), null, { timeout: 5000 }).then(() => true, () => false)
     if (!emptyAll) return fail('an empty herdr did not explain itself')
-    // Only the workspace read and the one launch were sent; nothing else touched herdr.
+    // Only the workspace read and the one launch were sent; nothing else touched herdr. The sleeping
+    // read rides the same refresh but never writes: no wake was sent for an empty list.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.followTargets' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.keys' && name !== 'alma.herdr.run' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
+    const unexpectedHerdr = herdrRoutes.filter(name => name !== 'alma.herdr.workspaces' && name !== 'alma.herdr.sleeping' && name !== 'alma.herdr.followTargets' && name !== 'alma.herdr.new' && name !== 'alma.herdr.read' && name !== 'alma.herdr.keys' && name !== 'alma.herdr.run' && name !== 'alma.herdr.send' && name !== 'alma.herdr.answer' && name !== 'alma.herdr.close' && name !== 'alma.herdr.follow')
     if (unexpectedHerdr.length) return fail(`an unexpected herdr route was sent: ${unexpectedHerdr.join(',')}`)
     if (herdrRoutes.filter(name => name === 'alma.herdr.followTargets').length !== 1) return fail('the follow targets were not read exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.new').length !== 1) return fail('the launch was not sent exactly once')
@@ -4956,6 +5023,9 @@ async function checkHerdr() {
     if (herdrRoutes.filter(name => name === 'alma.herdr.answer').length !== 2) return fail('the choice was not answered twice')
     if (herdrRoutes.filter(name => name === 'alma.herdr.close').length !== 1) return fail('the chat was not closed exactly once')
     if (herdrRoutes.filter(name => name === 'alma.herdr.follow').length !== 2) return fail('the chat was not followed and unfollowed exactly once each')
+    // Nothing is asleep in this mode, so the section stays hidden and no wake is ever sent.
+    if (await page.locator('#herdr-sleeping').isVisible()) return fail('the sleeping section drew with nothing asleep')
+    if (herdrRoutes.includes('alma.herdr.wake')) return fail('a wake was sent with nothing asleep')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
     console.log(`ok    ${label}: workspace counts, expandable panes, statuses, cached collapse, one launch, clean screens, one continued task, one armed key, one armed bare-shell command, two answers, one follow and unfollow, a two-click close and the empty states`)
