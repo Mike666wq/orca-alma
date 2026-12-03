@@ -612,6 +612,22 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .connection-count { margin-left: auto; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 9.5px; }
 .connection-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
 .connection-retry:hover { border-color: var(--accent); color: var(--accent); }
+#extensions-dialog { width: min(520px, calc(100% - 26px)); }
+.extensions-body { display: grid; gap: 12px; max-height: min(60vh, 520px); overflow-y: auto; margin: 2px 0; }
+.extension-section { display: grid; gap: 6px; }
+.extension-section-head { display: flex; align-items: baseline; gap: 8px; }
+.extension-section-head h3 { margin: 0; font-size: 12px; font-weight: 600; }
+.extension-section-summary { margin-left: auto; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.extension-list { display: grid; gap: 6px; }
+.extension-row { display: grid; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.extension-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; }
+.extension-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.extension-badge { margin-left: auto; padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.extension-badge.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.extension-meta { color: var(--muted); font-size: 10.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.extension-version { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.extension-retry { margin-left: 6px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 10px; }
+.extension-retry:hover { border-color: var(--accent); color: var(--accent); }
 #rearview-dialog { width: min(520px, calc(100% - 26px)); }
 .rearview-stats { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .rearview-stats:empty { display: none; }

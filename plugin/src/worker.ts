@@ -26,6 +26,7 @@ import type {
   AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaConnection, AlmaConnections,
+  AlmaExtensionPlugin, AlmaExtensionPromptApp, AlmaExtensionSource, AlmaExtensions,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaStorage, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
@@ -1173,6 +1174,77 @@ async function getConnections(base: string): Promise<AlmaConnections> {
     return { ok: list.length > 0, state: list.length > 0 ? '已配对' : '未配对', detail: `${total} 台`, count: total }
   }))
   return { items }
+}
+
+// Alma's extensions, read-only: installed plugins and prompt apps, each its own GET. The two reads
+// are independent, so a failing one answers an unavailable source while the other still lists rows.
+// Both endpoints are bare arrays; anything else is a source that cannot be read, never an empty list.
+// Projections carry only display metadata: a plugin's manifest, source path, install URL, settings
+// and permissions and a prompt app's template, placeholders, tools, model and window configuration
+// never cross.
+const extensionLimits = { plugins: 100, promptApps: 100 }
+const extensionIdMax = 120
+const extensionNameMax = 200
+const extensionDescriptionMax = 400
+const extensionVersionMax = 40
+
+async function readExtensionSource<T>(
+  base: string,
+  path: string,
+  label: string,
+  limit: number,
+  project: (row: any) => T | null
+): Promise<AlmaExtensionSource<T>> {
+  const read = await readConnection(base, path)
+  // Alma's own error text can name a server message, a path, a credential or the configured URL, so a
+  // failed read answers a short source-specific message instead of echoing it.
+  if (!read.ok) return { available: false, error: `无法读取${label}列表`, items: [] }
+  if (!Array.isArray(read.value)) return { available: false, error: `Alma 返回的${label}列表无法读取`, items: [] }
+  const items: T[] = []
+  for (const row of read.value) {
+    const item = project(row)
+    if (item) items.push(item)
+    if (items.length === limit) break
+  }
+  return { available: true, error: '', items }
+}
+
+function extensionPlugin(row: any): AlmaExtensionPlugin | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const rawId = activityText(row.id, extensionIdMax)
+  const rawName = activityText(row.name, extensionNameMax)
+  if (!rawId && !rawName) return null
+  const id = rawId || rawName.slice(0, extensionIdMax)
+  return {
+    id,
+    name: rawName || rawId,
+    description: activityText(row.description, extensionDescriptionMax),
+    version: activityText(row.version, extensionVersionMax),
+    // Alma sets `enabled` on a loaded plugin and `status` alongside it; an explicit boolean wins.
+    enabled: typeof row.enabled === 'boolean' ? row.enabled : row.status === 'enabled'
+  }
+}
+
+function extensionPromptApp(row: any): AlmaExtensionPromptApp | null {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+  const rawId = activityText(row.id, extensionIdMax)
+  const rawName = activityText(row.name, extensionNameMax)
+  if (!rawId && !rawName) return null
+  const id = rawId || rawName.slice(0, extensionIdMax)
+  return {
+    id,
+    name: rawName || rawId,
+    description: activityText(row.description, extensionDescriptionMax),
+    enabled: typeof row.enabled === 'boolean' ? row.enabled : false
+  }
+}
+
+async function getExtensions(base: string): Promise<AlmaExtensions> {
+  const [plugins, promptApps] = await Promise.all([
+    readExtensionSource(base, '/api/plugins', '插件', extensionLimits.plugins, extensionPlugin),
+    readExtensionSource(base, '/api/prompt-apps', '提示词应用', extensionLimits.promptApps, extensionPromptApp)
+  ])
+  return { plugins, promptApps }
 }
 
 // Alma's rearview ledger, read-only. It records one row per turn: the fixed waypoints that turn
@@ -5198,6 +5270,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return setHeartbeat(base, input)
   })
   orca.panels.handle('alma.connections', async () => getConnections(await baseUrl(orca)))
+  // Alma's plugins and prompt apps, two independent read-only sources. One failing source answers
+  // an unavailable section rather than failing the request.
+  orca.panels.handle('alma.extensions', async () => getExtensions(await baseUrl(orca)))
   // Alma's task boards: the list with counts, one board's cards, and a card's own writes.
   orca.panels.handle('alma.boards', async () => {
     const base = await baseUrl(orca)

@@ -18,6 +18,7 @@ const loopsDialog = $('loops-dialog')
 const mcpDialog = $('mcp-dialog')
 const providersDialog = $('providers-dialog')
 const connectionsDialog = $('connections-dialog')
+const extensionsDialog = $('extensions-dialog')
 const rearviewDialog = $('rearview-dialog')
 const galleryDialog = $('gallery-dialog')
 const tracesDialog = $('traces-dialog')
@@ -92,6 +93,10 @@ const state = {
   // computers), read on every open and refresh, never cached. The rows carry a state word, a short
   // detail and a count only; no path, account id, token or address ever reached the panel.
   connections: { open: false, data: null, loading: false, error: '' },
+  // Alma's plugins and prompt apps, read on every open and refresh, never cached. The two sections
+  // are independent: one source can be unavailable while the other still lists rows. Nothing here
+  // can carry a prompt body, path, setting, permission or config; the worker projects those away.
+  extensions: { open: false, data: null, loading: false, error: '', request: 0 },
   // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
@@ -2703,6 +2708,132 @@ function closeConnectionsDialog() {
   state.connections.open = false
   connectionsDialog.close()
   $('open-connections').focus()
+}
+
+// Alma's extensions, read-only: native plugins and prompt apps as two independent sections. The
+// worker projects only display metadata, so a row draws its name, optional description, version
+// (plugins) and enabled state; no prompt body, path, setting, permission or config reaches here.
+function extensionRow(item, kind) {
+  const row = make('article', '', 'extension-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.extensionId = item.id
+  const head = make('div', '', 'extension-head')
+  const badge = make('span', item.enabled ? '已启用' : '未启用', item.enabled ? 'extension-badge on' : 'extension-badge')
+  head.append(make('b', item.name), badge)
+  row.append(head)
+  if (item.description) row.append(make('div', item.description, 'extension-meta'))
+  if (kind === 'plugin' && item.version) row.append(make('div', `v${item.version}`, 'extension-version'))
+  return row
+}
+
+const extensionSections = [
+  { key: 'plugins', kind: 'plugin', label: '插件', list: 'extensions-plugins-list', summary: 'extensions-plugins-summary', error: 'extensions-plugins-error', loading: '正在读取插件…', empty: 'Alma 还没有安装插件' },
+  { key: 'promptApps', kind: 'promptApp', label: '提示词应用', list: 'extensions-prompt-apps-list', summary: 'extensions-prompt-apps-summary', error: 'extensions-prompt-apps-error', loading: '正在读取提示词应用…', empty: 'Alma 还没有提示词应用' }
+]
+
+function renderExtensionSection(section, dialogState) {
+  const source = dialogState.data?.[section.key]
+  const summary = $(section.summary)
+  const error = $(section.error)
+  const list = $(section.list)
+  if (dialogState.loading) summary.textContent = '正在读取…'
+  else if (!source) summary.textContent = '读取失败'
+  else if (!source.available) summary.textContent = '不可用'
+  else if (!source.items.length) summary.textContent = section.empty
+  else summary.textContent = `${source.items.length} 个${section.label}`
+  // A request-level failure is drawn once above both sections; a source failure stays in its own.
+  const sourceError = source && !source.available
+  error.hidden = !sourceError
+  error.replaceChildren()
+  if (sourceError) {
+    error.append(make('span', source.error || `读取${section.label}失败`), button('重试', 'extension-retry', () => void refreshExtensionsDialog()))
+  }
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', section.loading, 'nav-empty'))
+    return
+  }
+  if (!source) {
+    list.replaceChildren(make('div', '读取失败', 'nav-empty'))
+    return
+  }
+  if (!source.available) {
+    list.replaceChildren()
+    return
+  }
+  if (!source.items.length) {
+    list.replaceChildren(make('div', section.empty, 'nav-empty'))
+    return
+  }
+  list.replaceChildren(...source.items.map(item => extensionRow(item, section.kind)))
+}
+
+function renderExtensions() {
+  const dialogState = state.extensions
+  const data = dialogState.data
+  $('extensions-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : !data || (!data.plugins.available && !data.promptApps.available)
+      ? '读取失败'
+      : !data.plugins.available || !data.promptApps.available
+        ? '部分不可用'
+        : `${data.plugins.items.length} 个插件 · ${data.promptApps.items.length} 个提示词应用`
+  const error = $('extensions-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'extension-retry', () => void refreshExtensionsDialog()))
+  }
+  for (const section of extensionSections) renderExtensionSection(section, dialogState)
+}
+
+async function refreshExtensionsDialog() {
+  const dialogState = state.extensions
+  // A read already in flight owns this refresh: a second click must not send another one.
+  if (dialogState.loading) return
+  const request = ++dialogState.request
+  dialogState.loading = true
+  dialogState.error = ''
+  renderExtensions()
+  try {
+    const result = await call('alma.extensions')
+    // A read that started before a close or a reopen is stale and must not replace the newer data.
+    if (request !== dialogState.request) return
+    const readable = result && typeof result === 'object' && ['plugins', 'promptApps'].every(key => {
+      const source = result[key]
+      return source && typeof source === 'object' && typeof source.available === 'boolean' && Array.isArray(source.items)
+    })
+    if (!readable) throw new Error('Alma 返回的扩展列表无法读取')
+    dialogState.data = result
+  } catch (error) {
+    if (request !== dialogState.request) return
+    dialogState.data = null
+    dialogState.error = `读取扩展失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  if (!extensionsDialog.open) return
+  renderExtensions()
+}
+
+function openExtensionsDialog() {
+  state.extensions.request += 1
+  state.extensions.data = null
+  state.extensions.loading = false
+  state.extensions.error = ''
+  state.extensions.open = true
+  renderExtensions()
+  if (!extensionsDialog.open) extensionsDialog.showModal()
+  $('close-extensions').focus()
+  void refreshExtensionsDialog()
+}
+
+function closeExtensionsDialog() {
+  state.extensions.request += 1
+  state.extensions.data = null
+  state.extensions.loading = false
+  state.extensions.error = ''
+  state.extensions.open = false
+  extensionsDialog.close()
+  $('open-extensions').focus()
 }
 
 // Alma's rearview ledger, read-only. The worker maps the fixed waypoint keys and mark characters,
@@ -9180,6 +9311,18 @@ $('open-connections').onclick = openConnectionsDialog
 $('close-connections').onclick = closeConnectionsDialog
 $('connections-refresh').onclick = () => void refreshConnections()
 connectionsDialog.addEventListener('close', () => $('open-connections').focus())
+$('open-extensions').onclick = openExtensionsDialog
+$('close-extensions').onclick = closeExtensionsDialog
+$('extensions-refresh').onclick = () => void refreshExtensionsDialog()
+extensionsDialog.addEventListener('close', () => {
+  // A close queued before an immediate reopen must not clobber the newer open's state.
+  if (extensionsDialog.open) return
+  // Escape closes the dialog without the button's handler: invalidate an in-flight read too.
+  state.extensions.request += 1
+  state.extensions.loading = false
+  state.extensions.open = false
+  $('open-extensions').focus()
+})
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()
@@ -9513,7 +9656,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open) return
+  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || extensionsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

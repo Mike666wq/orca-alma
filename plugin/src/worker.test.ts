@@ -3579,6 +3579,129 @@ test('alma.connections answers nine unavailable rows when every service refuses'
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.extensions projects plugins and prompt apps and keeps bodies, paths, settings and config out', async () => {
+  // The live shape GET /api/plugins answers: one row per loaded plugin, including everything the
+  // panel must not draw (manifest, source path, install URL, settings and permissions).
+  const plugins = [
+    {
+      id: 'plugin-a', name: 'Orca Bridge', version: '1.2.3', description: 'Bridges Orca and Alma',
+      author: { name: 'SECRET_author', url: 'https://SECRET_author.example' },
+      icon: 'https://SECRET_icon.example/i.png', type: 'ui', source: 'local',
+      sourcePath: '/Users/SECRET/plugins/bridge', installUrl: 'https://SECRET_install.example',
+      manifest: { main: 'index.js', secret: 'SECRET_manifest' }, status: 'enabled', enabled: true,
+      permissions: [{ pluginId: 'plugin-a', permission: 'fs:read', status: 'granted', grantedAt: '2026-12-03T00:00:00Z' }],
+      settings: { token: 'SECRET_SETTING' }, installedAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-02T00:00:00Z'
+    },
+    // Only `status` names the state; an empty description and version stay empty.
+    { id: 'plugin-b', name: '主题', status: 'disabled', enabled: false, settings: { secret: 'SECRET_SETTING_2' } },
+    // Only a name: it becomes the id too. A row with no id and no name, and a non-object, are dropped.
+    { name: '只有名字', version: '0.1.0', enabled: true },
+    // An explicit boolean wins over the status word beside it.
+    { id: 'plugin-c', name: '显式关闭', status: 'enabled', enabled: false },
+    { description: 'no name at all' },
+    'not an object',
+    null
+  ]
+  // The live shape GET /api/prompt-apps answers: the whole drizzle row, template and placeholders included.
+  const promptApps = [
+    {
+      id: 'pa-1', name: '周报', description: '生成周报', icon: 'https://SECRET_pa_icon.example/i.png',
+      promptTemplate: 'SECRET_TEMPLATE', placeholders: [{ name: 'topic', default: 'SECRET_DEFAULT' }],
+      model: 'SECRET_MODEL', tools: ['SECRET_TOOL'], reasoningEffort: 'high', expectsImageResult: false,
+      isIncognito: false, enabled: true, shortcut: 'SECRET_SHORTCUT', windowWidth: 800, windowHeight: 600,
+      fontSize: 14, sortOrder: 0, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-02T00:00:00Z'
+    },
+    { id: 'pa-2', name: '禁用应用', enabled: false, promptTemplate: 'SECRET_TEMPLATE_2' },
+    { id: '  ', name: '   ' }
+  ]
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/plugins$/, () => ok(plugins)],
+    [/^GET \/api\/prompt-apps$/, () => ok(promptApps)]
+  ])
+  const result = await entry.worker.request('alma.extensions', {}) as any
+  assert.deepEqual(entry.calls.filter(call => call.method === 'GET' && (call.path === '/api/plugins' || call.path === '/api/prompt-apps')).map(call => call.path), ['/api/plugins', '/api/prompt-apps'])
+  assert.deepEqual(result, {
+    plugins: {
+      available: true, error: '', items: [
+        { id: 'plugin-a', name: 'Orca Bridge', description: 'Bridges Orca and Alma', version: '1.2.3', enabled: true },
+        { id: 'plugin-b', name: '主题', description: '', version: '', enabled: false },
+        { id: '只有名字', name: '只有名字', description: '', version: '0.1.0', enabled: true },
+        { id: 'plugin-c', name: '显式关闭', description: '', version: '', enabled: false }
+      ]
+    },
+    promptApps: {
+      available: true, error: '', items: [
+        { id: 'pa-1', name: '周报', description: '生成周报', enabled: true },
+        { id: 'pa-2', name: '禁用应用', description: '', enabled: false }
+      ]
+    }
+  })
+  // No prompt body, placeholder/default, path, setting, permission, URL, manifest or model config crossed.
+  const wire = JSON.stringify(result)
+  for (const forbidden of ['SECRET', 'promptTemplate', 'placeholders', 'manifest', 'sourcePath', 'settings', 'permissions', 'installUrl', 'https://']) {
+    assert.ok(!wire.includes(forbidden), `the panel read leaked ${forbidden}`)
+  }
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.extensions keeps a failing source unavailable while the other answers, bounds rows, and treats a non-array as unreadable', async () => {
+  let pluginReply: Route | (() => Route) = () => ok([])
+  let promptReply: Route | (() => Route) = () => ok([])
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/plugins$/, () => typeof pluginReply === 'function' ? pluginReply() : pluginReply],
+    [/^GET \/api\/prompt-apps$/, () => typeof promptReply === 'function' ? promptReply() : promptReply]
+  ])
+  // Empty arrays are both sources available and empty, never a failure.
+  assert.deepEqual(await entry.worker.request('alma.extensions', {}), {
+    plugins: { available: true, error: '', items: [] },
+    promptApps: { available: true, error: '', items: [] }
+  })
+  // A refused plugins read leaves prompt apps usable and names only the failed source, with a short
+  // generic message rather than the connection or URL Alma's error carried.
+  pluginReply = () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }) }
+  promptReply = () => ok([{ id: 'pa-1', name: '周报', description: '', enabled: true }])
+  const partial = await entry.worker.request('alma.extensions', {}) as any
+  assert.equal(partial.plugins.available, false)
+  assert.equal(partial.plugins.error, '无法读取插件列表')
+  assert.ok(!JSON.stringify(partial.plugins).includes('http://alma.test'))
+  assert.deepEqual(partial.plugins.items, [])
+  assert.equal(partial.promptApps.available, true)
+  assert.deepEqual(partial.promptApps.items, [{ id: 'pa-1', name: '周报', description: '', enabled: true }])
+  // The other direction: a raw Alma error (here with a path) does not reach the panel or hide plugins.
+  pluginReply = () => ok([{ id: 'plugin-a', name: 'Bridge', version: '1.0.0', enabled: true }])
+  promptReply = () => ({ status: 500, body: { error: 'SECRET-PATH /tmp/secret prompt store is unavailable' } })
+  const partialOther = await entry.worker.request('alma.extensions', {}) as any
+  assert.equal(partialOther.plugins.available, true)
+  assert.equal(partialOther.promptApps.available, false)
+  assert.equal(partialOther.promptApps.error, '无法读取提示词应用列表')
+  assert.ok(!JSON.stringify(partialOther).includes('SECRET'))
+  // A reply that is not a bare array is unreadable for its own source, not an empty list.
+  pluginReply = () => ok({ plugins: [] })
+  promptReply = () => ok({ promptApps: [] })
+  const malformed = await entry.worker.request('alma.extensions', {}) as any
+  assert.equal(malformed.plugins.available, false)
+  assert.equal(malformed.plugins.error, 'Alma 返回的插件列表无法读取')
+  assert.equal(malformed.promptApps.available, false)
+  assert.equal(malformed.promptApps.error, 'Alma 返回的提示词应用列表无法读取')
+  // Both rows and every field are bounded.
+  pluginReply = () => ok(Array.from({ length: 150 }, (_, index) => ({
+    id: `p${index}`.padEnd(200, 'i'), name: 'n'.repeat(300), description: 'd'.repeat(600), version: 'v'.repeat(100), enabled: true
+  })))
+  promptReply = () => ok(Array.from({ length: 150 }, (_, index) => ({ id: `a${index}`, name: 'n'.repeat(300), description: 'd'.repeat(600), enabled: true })))
+  const bounded = await entry.worker.request('alma.extensions', {}) as any
+  assert.equal(bounded.plugins.items.length, 100)
+  assert.equal(bounded.promptApps.items.length, 100)
+  assert.equal(bounded.plugins.items[0].id.length, 120)
+  assert.equal(bounded.plugins.items[0].name.length, 200)
+  assert.equal(bounded.plugins.items[0].description.length, 400)
+  assert.equal(bounded.plugins.items[0].version.length, 40)
+  assert.equal(bounded.promptApps.items[0].name.length, 200)
+  assert.equal(bounded.promptApps.items[0].description.length, 400)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.boards maps counts, drops nameless rows and sorts by name then id', async () => {
   const entry = await mount([
     ...catalogRoutes(),

@@ -1154,6 +1154,36 @@ const shim = (mode, config = {}) => `(() => {
           return { items: connections.list.map(item => ({ ...item })) }
         }
         ` : ''}
+        ${mode === 'extensions' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: two independent sources of display metadata only.
+        window.__smoke.extensions ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          plugins: [
+            { id: 'plugin-a', name: 'Orca Bridge', description: '把 Orca 和 Alma 连起来', version: '1.2.3', enabled: true },
+            { id: 'plugin-b', name: '主题包', description: '', version: '0.4.0', enabled: false }
+          ],
+          promptApps: [
+            { id: 'pa-1', name: '周报', description: '按本周记录生成周报', enabled: true },
+            { id: 'pa-2', name: '复盘', description: '', enabled: false }
+          ],
+          reads: 0, pluginFails: false, promptFails: false
+        }
+        const extensions = window.__smoke.extensions
+        if (name === 'alma.catalog') return { threads: extensions.catalogThreads, workspaces: extensions.catalogWorkspaces }
+        if (name === 'alma.extensions') {
+          extensions.reads += 1
+          const source = (fails, items, error) => fails
+            ? { available: false, error, items: [] }
+            : { available: true, error: '', items: items.map(item => ({ ...item })) }
+          return {
+            plugins: source(extensions.pluginFails, extensions.plugins, '烟雾测试：插件读取失败'),
+            promptApps: source(extensions.promptFails, extensions.promptApps, '烟雾测试：提示词应用读取失败')
+          }
+        }
+        ` : ''}
         ${mode === 'rearview' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1437,7 +1467,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'extensions', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -5473,6 +5503,102 @@ async function checkConnections() {
   }
 }
 
+async function checkExtensions() {
+  const label = 'extensions'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  const pluginRows = () => page.locator('#extensions-plugins-list .extension-row')
+  const promptRows = () => page.locator('#extensions-prompt-apps-list .extension-row')
+  try {
+    await page.goto(`${origin}/chat.html?mode=extensions`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The ninth footer button must stay clickable at the narrowest panel width.
+    if (!(await page.locator('#open-extensions').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-extensions').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    await page.click('#open-extensions')
+    const opened = await page.waitForFunction(() => document.querySelector('#extensions-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#extensions-plugins-list .extension-row').length === 2 && document.querySelectorAll('#extensions-prompt-apps-list .extension-row').length === 2, null, { timeout: 5000 })
+    // Two named sections, each with its own heading, summary and rows.
+    const headings = await page.evaluate(() => [...document.querySelectorAll('#extensions-dialog .extension-section-head h3')].map(heading => heading.textContent))
+    if (headings.join(',') !== '插件,提示词应用') return fail(`the sections read ${JSON.stringify(headings)}`)
+    if ((await page.textContent('#extensions-summary')) !== '2 个插件 · 2 个提示词应用') return fail(`the summary reads ${await page.textContent('#extensions-summary')}`)
+    if ((await page.textContent('#extensions-plugins-summary')) !== '2 个插件') return fail(`the plugin summary reads ${await page.textContent('#extensions-plugins-summary')}`)
+    if ((await page.textContent('#extensions-prompt-apps-summary')) !== '2 个提示词应用') return fail(`the prompt-app summary reads ${await page.textContent('#extensions-prompt-apps-summary')}`)
+    // A plugin row draws name, description, version and its enabled badge.
+    const bridge = pluginRows().first()
+    const bridgeText = await bridge.innerText()
+    if (!bridgeText.includes('Orca Bridge') || !bridgeText.includes('把 Orca 和 Alma 连起来') || !bridgeText.includes('v1.2.3') || !bridgeText.includes('已启用')) return fail(`the first plugin row reads ${JSON.stringify(bridgeText)}`)
+    const theme = pluginRows().nth(1)
+    const themeText = await theme.innerText()
+    if (!themeText.includes('主题包') || !themeText.includes('v0.4.0') || !themeText.includes('未启用')) return fail(`the second plugin row reads ${JSON.stringify(themeText)}`)
+    if ((await theme.locator('.extension-meta').count()) !== 0) return fail('an empty description was still drawn')
+    // A prompt app row draws its name, description and badge, and has no version line.
+    const weekly = promptRows().first()
+    const weeklyText = await weekly.innerText()
+    if (!weeklyText.includes('周报') || !weeklyText.includes('按本周记录生成周报') || !weeklyText.includes('已启用')) return fail(`the first prompt-app row reads ${JSON.stringify(weeklyText)}`)
+    if (!(await promptRows().nth(1).innerText()).includes('未启用')) return fail('the second prompt-app row lost its disabled badge')
+    if ((await page.locator('#extensions-prompt-apps-list .extension-version').count()) !== 0) return fail('a prompt app drew a version')
+    if ((await page.evaluate(() => window.__smoke.extensions.reads)) !== 1) return fail('opening did not send exactly one read')
+    // One source failing leaves the other section intact and names only the failed section.
+    await page.evaluate(() => { window.__smoke.extensions.pluginFails = true })
+    await page.click('#extensions-refresh')
+    const partial = await page.waitForFunction(() => {
+      const error = document.querySelector('#extensions-plugins-error')
+      return error && !error.hidden && (error.textContent || '').includes('烟雾测试：插件读取失败') && document.querySelectorAll('#extensions-prompt-apps-list .extension-row').length === 2
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!partial) return fail('a failed plugin source did not leave prompt apps usable')
+    if ((await page.textContent('#extensions-summary')) !== '部分不可用') return fail(`the partial summary reads ${await page.textContent('#extensions-summary')}`)
+    if ((await page.textContent('#extensions-plugins-summary')) !== '不可用') return fail(`the failed section summary reads ${await page.textContent('#extensions-plugins-summary')}`)
+    if ((await page.locator('#extensions-prompt-apps-error').isVisible())) return fail('the working section showed an error')
+    // The section's retry re-reads both sources and restores the rows.
+    await page.evaluate(() => { window.__smoke.extensions.pluginFails = false })
+    await page.click('#extensions-plugins-error .extension-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#extensions-plugins-list .extension-row').length === 2 && document.querySelector('#extensions-plugins-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the plugins again')
+    if ((await page.textContent('#extensions-summary')) !== '2 个插件 · 2 个提示词应用') return fail('the summary did not recover after a retry')
+    // Both empty lists say so in their own section.
+    await page.evaluate(() => { window.__smoke.extensions.plugins = []; window.__smoke.extensions.promptApps = [] })
+    await page.click('#extensions-refresh')
+    const empty = await page.waitForFunction(() => {
+      const plugin = document.querySelector('#extensions-plugins-list .nav-empty')
+      const prompt = document.querySelector('#extensions-prompt-apps-list .nav-empty')
+      return plugin?.textContent === 'Alma 还没有安装插件' && prompt?.textContent === 'Alma 还没有提示词应用'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!empty) return fail('empty lists were not explained in both sections')
+    if ((await page.textContent('#extensions-plugins-summary')) !== 'Alma 还没有安装插件') return fail('the empty plugin summary is wrong')
+    // Both sources unavailable: each section explains itself and the summary says the read failed.
+    await page.evaluate(() => { window.__smoke.extensions.pluginFails = true; window.__smoke.extensions.promptFails = true })
+    await page.click('#extensions-refresh')
+    const bothFailed = await page.waitForFunction(() => {
+      const plugin = document.querySelector('#extensions-plugins-error')
+      const prompt = document.querySelector('#extensions-prompt-apps-error')
+      return plugin && !plugin.hidden && prompt && !prompt.hidden &&
+        (plugin.textContent || '').includes('烟雾测试：插件读取失败') &&
+        (prompt.textContent || '').includes('烟雾测试：提示词应用读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!bothFailed) return fail('both unavailable sections were not explained')
+    if ((await page.textContent('#extensions-summary')) !== '读取失败') return fail(`the failed summary reads ${await page.textContent('#extensions-summary')}`)
+    await page.click('#close-extensions')
+    await page.waitForFunction(() => !document.querySelector('#extensions-dialog')?.open, null, { timeout: 5000 })
+    const reads = await page.evaluate(() => window.__smoke.extensions.reads)
+    if (reads !== 5) return fail(`the request was not sent once per open, refresh and retry (${reads})`)
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    const unexpected = requests.filter(name => !/^alma\.(extensions|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (unexpected.length) return fail(`unexpected requests were sent: ${JSON.stringify(unexpected)}`)
+    console.log(`ok    ${label}: the footer opens two named sections, each row draws name, description, version and badge, one failing source keeps the other usable, empty and unavailable states are explained, and retry recovers`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkRearview() {
   const label = 'rearview'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -5766,6 +5892,7 @@ try {
   await checkMcp()
   await checkProviders()
   await checkConnections()
+  await checkExtensions()
   await checkRearview()
   await checkGallery()
   await checkTraces()
