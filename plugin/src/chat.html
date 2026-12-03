@@ -33,6 +33,7 @@
         <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
         <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
         <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
+        <button type="button" id="open-connections" class="usage-link" aria-label="连接" title="查看 Alma 的集成连接状态">连接</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -391,6 +392,19 @@
     <div id="providers-error" class="dialog-error" role="alert" hidden></div>
     <div id="providers-list" class="provider-list" role="list" aria-live="polite"></div>
     <p class="project-hint">这些是 Alma 配置的模型供应商；这里只读取名称、类型、模型和是否配置了密钥，不显示密钥、地址或请求头。</p>
+  </dialog>
+  <dialog id="connections-dialog">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2>连接</h2>
+        <span id="connections-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="connections-refresh" class="icon" aria-label="刷新连接" title="刷新连接">↻</button>
+      <button type="button" id="close-connections" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="connections-error" class="dialog-error" role="alert" hidden></div>
+    <div id="connections-list" class="connections-list" role="list" aria-live="polite"></div>
+    <p class="project-hint">这些是 Alma 的集成连接；这里只读取状态、简短说明和数量，不显示路径、账号、令牌或地址。</p>
   </dialog>
   <dialog id="rearview-dialog">
     <header class="project-dialog-head">

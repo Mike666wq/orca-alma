@@ -1117,6 +1117,34 @@ const shim = (mode, config = {}) => `(() => {
           return { providers: providers.list.map(item => ({ ...item, models: item.models.map(model => ({ ...model })) })) }
         }
         ` : ''}
+        ${mode === 'connections' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: nine rows, no path, token, account id or address.
+        window.__smoke.connections ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          list: [
+            { key: 'github', label: 'GitHub', available: true, ok: true, state: '已连接', detail: 'smoke-user', count: null },
+            { key: 'feishu', label: '飞书', available: true, ok: true, state: '运行中', detail: '已启动', count: null },
+            { key: 'telegram', label: 'Telegram', available: true, ok: true, state: '已配置', detail: '1 个频道', count: 1 },
+            { key: 'discord', label: 'Discord', available: true, ok: false, state: '未连接', detail: '0 个服务器', count: 0 },
+            { key: 'email', label: '邮件', available: true, ok: true, state: '已配置', detail: '2 个账号', count: 2 },
+            { key: 'cloudSync', label: '云同步', available: true, ok: true, state: '已启用', detail: '最近快照', count: null },
+            { key: 'claude', label: 'Claude 订阅', available: true, ok: true, state: '已登录', detail: '令牌有效', count: null },
+            { key: 'copilot', label: 'Copilot', available: true, ok: true, state: '已登录', detail: '1 个账号', count: 1 },
+            { key: 'computers', label: '远程电脑', available: true, ok: false, state: '未配对', detail: '0 台', count: 0 }
+          ],
+          reads: 0, fails: false
+        }
+        const connections = window.__smoke.connections
+        if (name === 'alma.catalog') return { threads: connections.catalogThreads, workspaces: connections.catalogWorkspaces }
+        if (name === 'alma.connections') {
+          connections.reads += 1
+          if (connections.fails) throw new Error('烟雾测试：连接状态读取失败')
+          return { items: connections.list.map(item => ({ ...item })) }
+        }
+        ` : ''}
         ${mode === 'rearview' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1351,7 +1379,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'rearview', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -5257,6 +5285,65 @@ async function checkProviders() {
   }
 }
 
+async function checkConnections() {
+  const label = 'connections'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=connections`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The eighth footer button must stay clickable at the narrowest panel width.
+    if (!(await page.locator('#open-connections').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-connections').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    await page.click('#open-connections')
+    const opened = await page.waitForFunction(() => document.querySelector('#connections-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    await page.waitForFunction(() => document.querySelectorAll('#connections-list .connection-row').length === 9, null, { timeout: 5000 })
+    const keys = await page.evaluate(() => [...document.querySelectorAll('#connections-list .connection-row')].map(row => row.dataset.connectionKey))
+    if (keys.join(',') !== 'github,feishu,telegram,discord,email,cloudSync,claude,copilot,computers') return fail(`the rows are out of order: ${keys.join(',')}`)
+    // GitHub's badge comes from `state`, its detail is the username; no token or address is drawn.
+    const github = page.locator('#connections-list .connection-row', { hasText: 'GitHub' })
+    const githubText = await github.innerText()
+    if (!githubText.includes('已连接') || !githubText.includes('smoke-user')) return fail(`the GitHub row reads ${JSON.stringify(githubText)}`)
+    // The email row carries both its Chinese detail and its raw count.
+    const email = page.locator('#connections-list .connection-row[data-connection-key="email"]')
+    const emailText = await email.innerText()
+    if (!emailText.includes('2 个账号')) return fail(`the email row reads ${JSON.stringify(emailText)}`)
+    if ((await email.locator('.connection-count').textContent()) !== '2') return fail(`the email count reads ${await email.locator('.connection-count').textContent()}`)
+    const discord = page.locator('#connections-list .connection-row[data-connection-key="discord"]')
+    const discordText = await discord.innerText()
+    if (!discordText.includes('未连接') || !discordText.includes('0 个服务器')) return fail(`the Discord row reads ${JSON.stringify(discordText)}`)
+    // A failed refresh keeps the dialog open and offers a 重试 that re-reads.
+    await page.evaluate(() => { window.__smoke.connections.fails = true })
+    await page.click('#connections-refresh')
+    const errored = await page.waitForFunction(() => {
+      const error = document.querySelector('#connections-error')
+      return !!error && !error.hidden && error.textContent.includes('烟雾测试：连接状态读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!errored) return fail('the failed refresh did not show the error')
+    await page.evaluate(() => { window.__smoke.connections.fails = false })
+    await page.click('.connection-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#connections-list .connection-row').length === 9 && document.querySelector('#connections-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the rows')
+    await page.click('#close-connections')
+    await page.waitForFunction(() => !document.querySelector('#connections-dialog')?.open, null, { timeout: 5000 })
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.connections').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
+    const writes = requests.filter(name => !/^alma\.(connections|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the eighth footer button opens the dialog, all nine rows draw in order with badges, details and counts, and a failed read retries`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkRearview() {
   const label = 'rearview'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -5461,6 +5548,7 @@ try {
   await checkLoops()
   await checkMcp()
   await checkProviders()
+  await checkConnections()
   await checkRearview()
   await checkTraces()
 } finally {

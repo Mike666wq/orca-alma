@@ -266,6 +266,18 @@ export type AlmaHeartbeat = {
   activeHoursEnd: number
   patrol: { enabled: boolean; cooldownMinutes: number; quietMinutes: number; maxGroupsPerTick: number }
 }
+// One row of Alma's integrations: whether it is configured, a short state word, a bounded detail
+// line and a count when the surface has a list. No path, token, address or account id ever crosses.
+export type AlmaConnection = {
+  key: string
+  label: string
+  available: boolean
+  ok: boolean | null
+  state: string
+  detail: string
+  count: number | null
+}
+export type AlmaConnections = { items: AlmaConnection[] }
 // One block of a project's task graph: what Alma's plan mode would claim, work and review. The panel
 // draws it and offers the same writes, so the worker maps only what it shows and clamps the counters.
 export type AlmaPlanBlock = {
@@ -1063,6 +1075,9 @@ export type AlmaRequests = {
   // fields the person changed and never `groupPatrol`, which is Alma's own knob.
   'alma.heartbeat': { input: Record<string, never>; output: AlmaHeartbeat }
   'alma.heartbeat.set': { input: { enabled?: boolean; intervalMinutes?: number; activeHoursStart?: number; activeHoursEnd?: number }; output: AlmaHeartbeat }
+
+  // Alma's integrations, one best-effort fan-out: a missing service never fails the whole read.
+  'alma.connections': { input: Record<string, never>; output: AlmaConnections }
 
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
   // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.
