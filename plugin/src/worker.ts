@@ -26,7 +26,7 @@ import type {
   AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaConnection, AlmaConnections,
-  AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
+  AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaStorage, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
 
@@ -2023,6 +2023,23 @@ async function getSavings(base: string): Promise<{ prompt: AlmaPromptSavings; ru
     api<any>(base, '/api/rtk/stats').catch(() => null)
   ])
   return { prompt: mapPromptSavings(promptReply), runtime: mapRuntimeSavings(runtimeReply) }
+}
+
+// Alma's local data footprint and cloud-sync state, drawn under the usage dialog. The storage total
+// is required: a failure throws so the panel hides the section. The sync read is an extra, and its
+// directory is a machine path that never crosses; only the switch and the last snapshot moment do.
+async function getStorage(base: string): Promise<AlmaStorage> {
+  const [storageReply, syncReply] = await Promise.all([
+    api<any>(base, '/api/data/storage', 'GET', undefined, 15000),
+    api<any>(base, '/api/cloud-sync/state').catch(() => null)
+  ])
+  const sync = syncReply && typeof syncReply === 'object' && !Array.isArray(syncReply) ? syncReply : null
+  return {
+    bytes: activityBytes(storageReply?.bytes) ?? 0,
+    sync: sync
+      ? { available: true, enabled: sync.enabled === true, lastSnapshotAt: stamp(sync.lastSnapshotAt) }
+      : { available: false, enabled: false, lastSnapshotAt: null }
+  }
 }
 
 // Alma's background orchestration: its personal runtime's runs and the actions waiting for approval.
@@ -5388,6 +5405,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Alma's lifetime compression savings for the usage dialog's 节省 section. Both reads are
   // best-effort, so this request resolves even when Alma's stats stores are not running.
   orca.panels.handle('alma.savings', async () => getSavings(await baseUrl(orca)))
+  // Alma's local data footprint and cloud-sync state for the usage dialog's 存储 section. The
+  // storage total is required; the sync state degrades to unavailable instead of failing the read.
+  orca.panels.handle('alma.storage', async () => getStorage(await baseUrl(orca)))
 
   orca.panels.handle('alma.approvals', async () => {
     const base = await baseUrl(orca)

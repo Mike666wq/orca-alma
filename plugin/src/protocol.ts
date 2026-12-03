@@ -786,6 +786,13 @@ export type AlmaRuntimeSavings = {
   available: boolean; savedTokens: number; commands: number; averagePercent: number
 }
 
+// Alma's local data footprint and whether its cloud sync is on. The sync directory is a machine
+// path and never crosses; only the byte count, the switch and the last snapshot moment do.
+export type AlmaStorage = {
+  bytes: number
+  sync: { available: boolean; enabled: boolean; lastSnapshotAt: number | null }
+}
+
 export type AlmaModel = { key: string; name: string; provider: string }
 export type AlmaRun = {
   busy: boolean
@@ -1221,6 +1228,8 @@ export type AlmaRequests = {
   // Alma's lifetime compression savings: prompt compression and command-output compression, each
   // best-effort and unavailable when its stats store is not running.
   'alma.savings': { input: Record<string, never>; output: { prompt: AlmaPromptSavings; runtime: AlmaRuntimeSavings } }
+  // Alma's storage total and cloud-sync state; read once per usage open, not per period.
+  'alma.storage': { input: Record<string, never>; output: AlmaStorage }
   'alma.approvals': { input: Record<string, never>; output: AlmaApproval[] }
   'alma.approval.respond': {
     input: { requestId: string; action: AlmaApprovalAction; reason?: string }

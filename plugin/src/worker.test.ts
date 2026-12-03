@@ -6345,3 +6345,60 @@ test('alma.savings degrades one side at a time and never fails on a bad reply', 
   })
   assert.deepEqual(bothFailed.worker.refusals, [])
 })
+
+test('alma.storage reads the footprint and the sync state, and never carries the sync directory', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/data\/storage$/, () => ok({ bytes: 254691840 })],
+    [/^GET \/api\/cloud-sync\/state$/, () => ok({
+      enabled: true,
+      syncDir: '/Users/somebody/Alma',
+      lastSnapshotAt: 1700000000000
+    })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.storage', {}), {
+    bytes: 254691840,
+    // The epoch stamp stays milliseconds; the machine path never crosses.
+    sync: { available: true, enabled: true, lastSnapshotAt: 1700000000000 }
+  })
+  const paths = entry.calls.map(call => call.path)
+  assert.equal(paths.filter(path => path === '/api/data/storage').length, 1)
+  assert.equal(paths.filter(path => path === '/api/cloud-sync/state').length, 1)
+  for (const call of entry.calls) {
+    if (call.path === '/api/data/storage' || call.path === '/api/cloud-sync/state') assert.equal(call.method, 'GET')
+  }
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.storage zeroes a missing total, trusts only an exact true, and keeps bytes when sync fails', async () => {
+  // No `bytes`, a truthy-but-not-true switch, and a missing snapshot: the total reads 0, sync is off.
+  const partial = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/data\/storage$/, () => ok({})],
+    [/^GET \/api\/cloud-sync\/state$/, () => ok({ enabled: 'yes' })]
+  ])
+  assert.deepEqual(await partial.worker.request('alma.storage', {}), {
+    bytes: 0,
+    sync: { available: true, enabled: false, lastSnapshotAt: null }
+  })
+  assert.deepEqual(partial.worker.refusals, [])
+  // A failed sync read still answers the footprint, with the sync side marked unavailable.
+  const syncFailed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/data\/storage$/, () => ok({ bytes: '2048' })],
+    [/^GET \/api\/cloud-sync\/state$/, () => ok({ error: 'sync not running' }, 500)]
+  ])
+  assert.deepEqual(await syncFailed.worker.request('alma.storage', {}), {
+    bytes: 2048,
+    sync: { available: false, enabled: false, lastSnapshotAt: null }
+  })
+  assert.deepEqual(syncFailed.worker.refusals, [])
+  // The footprint is required: its failure throws so the panel can hide the section.
+  const storageFailed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/data\/storage$/, () => ok({ error: 'no data store' }, 500)],
+    [/^GET \/api\/cloud-sync\/state$/, () => ok({ enabled: false })]
+  ])
+  assert.equal(await storageFailed.worker.request('alma.storage', {}).catch((error: Error) => error.message), 'no data store')
+  assert.deepEqual(storageFailed.worker.refusals, [])
+})
