@@ -57,6 +57,7 @@ const shim = (mode, config = {}) => `(() => {
     planWrites: () => calls.filter(([kind, name]) => kind === 'request' && name.startsWith('alma.plan.')).map(([, name, input]) => [name, input])
   }
   ${config.historyHold ? 'window.__smoke.historyHold = true' : ''}
+  ${config.emptyOrchestration ? 'window.__smoke.orchestrationEmpty = true' : ''}
   ${mode === 'project' ? `
   // The project's approval rules as the worker stores them: one service, one project, one verified
   // absolute path. The two commands are the fixed catalog rendered for that path.
@@ -1212,7 +1213,30 @@ const shim = (mode, config = {}) => `(() => {
             ]
           }
         }
-        if (name === 'alma.orchestration') return window.__smoke.orchestration
+        // An empty orchestration read is what a first paint or a failed read looks like; the 总览
+        // strip must draw every tile as — rather than claim a zero it does not know.
+        if (name === 'alma.orchestration') return window.__smoke.orchestrationEmpty ? null : window.__smoke.orchestration
+        // The 总览 strip reads each section's own state, so this mode answers those reads too. The
+        // numbers here are the ones the orchestration dialog's tests already assert.
+        window.__smoke.swarms ||= {
+          online: true,
+          agents: ['claude'],
+          swarms: [
+            { id: 's1', title: '发布 0.60.0', done: false, updatedAt: '2026-12-03T09:00:00Z', counts: { members: 2, workers: 1, working: 1, waiting: 0, blocked: 2, starting: 0, stopped: 0, done: 0 } }
+          ]
+        }
+        if (name === 'alma.swarms') return window.__smoke.swarms
+        window.__smoke.boards ||= [
+          { id: 'b1', name: '发布看板', parallel: 5, follow: false, agent: 'claude', workspace: 'w1', updatedAt: '2026-12-03T09:00:00Z', counts: { todo: 2, doing: 1, review: 0, done: 3, needsYou: 2 } }
+        ]
+        if (name === 'alma.boards') return { boards: window.__smoke.boards }
+        if (name === 'alma.herdr.workspaces') return { workspaces: [
+          { id: 'hc:w1', label: 'Alma-work', folder: '/tmp/alma-work', chats: [
+            { paneId: 'p1', tab: '修复登录', agent: 'claude', status: 'working', title: '修复登录', cwd: '/tmp/alma-work', followed: false },
+            { paneId: 'p2', tab: '写文档', agent: 'claude', status: 'idle', title: '写文档', cwd: '/tmp/alma-work', followed: false }
+          ] }
+        ] }
+        if (name === 'alma.herdr.followTargets') return { threads: [{ threadId: 'personal', title: 'Smoke 助手', kind: 'main' }] }
         // Alma's heartbeat: the last read, and the writes the panel posts (with a fail flag that
         // throws once so the refused-save path is exercised).
         window.__smoke.heartbeat ||= {
@@ -1342,7 +1366,7 @@ const server = createServer(async (request, response) => {
         }
       }
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
-      const body = html.replace('</head>', `<script>${shim(mode, { seed, historyHold: url.searchParams.get('holdHistory') === '1', planEmpty: url.searchParams.get('planEmpty') === '1', planError: url.searchParams.get('planError') === '1' })}</script>\n</head>`)
+      const body = html.replace('</head>', `<script>${shim(mode, { seed, historyHold: url.searchParams.get('holdHistory') === '1', planEmpty: url.searchParams.get('planEmpty') === '1', planError: url.searchParams.get('planError') === '1', emptyOrchestration: url.searchParams.get('emptyOrchestration') === '1' })}</script>\n</head>`)
       response.writeHead(200, { 'content-type': mime['.html'] })
       response.end(body)
       return
@@ -3417,6 +3441,52 @@ async function checkOrchestration() {
     const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open
       && document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the runs did not load into the dialog')
+    // 总览 draws one tile per section, in a fixed order, from the state each section already holds.
+    const overviewReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 8
+      && !document.querySelector('#overview-strip .overview-tile:nth-child(8)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!overviewReady) return fail('the overview strip did not draw eight tiles')
+    const tiles = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => ({
+      section: node.dataset.section,
+      count: node.querySelector('.overview-count')?.textContent,
+      label: node.querySelector('.overview-label')?.textContent,
+      note: node.querySelector('.overview-note')?.textContent || ''
+    })))
+    const expectedTiles = [
+      { section: 'runs-block', count: '1', label: '运行中', note: '' },
+      { section: 'personal-approvals-block', count: '1', label: '等待批准', note: '' },
+      { section: 'today-block', count: '1', label: '今日失败', note: '' },
+      { section: 'routine-block', count: '1', label: '例程', note: '共 2 条' },
+      { section: 'swarm-block', count: '2', label: '蜂群', note: '在线' },
+      { section: 'boards-block', count: '2', label: '看板', note: '' },
+      { section: 'herdr-block', count: '2', label: '终端', note: '1 个工作区' },
+      { section: 'heartbeat-block', count: '已暂停', label: '心跳', note: '服务运行中' }
+    ]
+    if (JSON.stringify(tiles) !== JSON.stringify(expectedTiles)) return fail(`the overview tiles are ${JSON.stringify(tiles)}`)
+    // A tile scrolls to its section and leaves focus on that section's heading.
+    await page.click('#overview-strip .overview-tile[data-section="runs-block"]')
+    const runsFocused = await page.evaluate(() => document.activeElement === document.querySelector('#runs-block h3.usage-heading'))
+    if (!runsFocused) return fail('the 运行中 tile did not focus the runs heading')
+    if (!(await page.locator('#orchestration-dialog[open]').count())) return fail('the dialog closed when a tile was clicked')
+    await page.click('#overview-strip .overview-tile[data-section="today-block"]')
+    const todayFocused = await page.evaluate(() => {
+      const heading = document.querySelector('#today-block h3.usage-heading')
+      return document.activeElement === heading && document.querySelector('#today-block').contains(heading)
+    })
+    if (!todayFocused) return fail('the 今日失败 tile did not focus the today heading')
+    // The row wraps at both widths instead of clipping or widening the page.
+    for (const width of [420, 320]) {
+      await page.setViewportSize({ width, height: 760 })
+      const fits = await page.evaluate(() => {
+        const strip = document.querySelector('#overview-strip')
+        const stripBox = strip.getBoundingClientRect()
+        const rows = new Set([...strip.querySelectorAll('.overview-tile')].map(node => Math.round(node.getBoundingClientRect().top)))
+        return document.documentElement.scrollWidth <= document.documentElement.clientWidth
+          && stripBox.right <= document.documentElement.clientWidth && rows.size > 1
+          && [...strip.querySelectorAll('.overview-tile')].every(node => node.getBoundingClientRect().right <= stripBox.right + 0.5)
+      })
+      if (!fits) return fail(`the overview strip does not wrap cleanly at ${width}px`)
+    }
+    await page.setViewportSize({ width: 420, height: 760 })
     // The summary states the budget, what is running, and what blocks.
     const summary = await page.textContent('#orchestration-summary')
     if (!summary.includes('今日 $0.500 / $5.00') || !summary.includes('1 个运行中') || !summary.includes('1 条等待批准')) return fail(`the summary is ${summary}`)
@@ -3529,7 +3599,19 @@ async function checkOrchestration() {
     if ((await page.evaluate(() => window.__smoke.heartbeatWrites.length)) !== heartbeatWritesBefore) return fail('an out-of-range interval reached the worker')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
-    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker`)
+    // A reload whose orchestration read is empty still draws the strip: the counts it does not know
+    // read —, those tiles are disabled, and the page throws nothing.
+    await page.goto(`${origin}/chat.html?mode=orchestration&emptyOrchestration=1`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.click('#show-explorer')
+    await page.click('#open-orchestration')
+    const emptyReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 8
+      && !document.querySelector('#overview-strip .overview-tile:nth-child(8)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!emptyReady) return fail('the overview strip did not draw without an orchestration read')
+    const emptyCounts = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => [node.querySelector('.overview-count')?.textContent, node.disabled]))
+    if (emptyCounts[0][0] !== '—' || !emptyCounts[0][1] || emptyCounts[1][0] !== '—' || !emptyCounts[1][1] || emptyCounts[2][0] !== '—' || !emptyCounts[2][1]) return fail(`an unread tile does not read — and disable: ${JSON.stringify(emptyCounts)}`)
+    await page.click('#close-orchestration')
+    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker; 总览 draws eight tiles, jumps to a section and reads — when a read is missing`)
   } finally {
     if (errors.length) {
       failed = true

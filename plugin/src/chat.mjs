@@ -3389,6 +3389,85 @@ async function openTodayThread(entry) {
   }
 }
 
+// 总览: one row of tiles that turns every section of the dialog into a jump target. Every count comes
+// from state the dialog already holds — the orchestration read for the runs, approvals and today, and
+// each section's own read for routines, swarms, boards, terminals and the heartbeat. A source that is
+// still loading or failed reads `—` and its tile is disabled, so a tile never claims a zero it does
+// not know.
+const overviewTiles = [
+  { label: '运行中', section: 'runs-block', count: data => data?.running, note: () => '' },
+  { label: '等待批准', section: 'personal-approvals-block', count: data => data?.pendingApprovals, note: () => '' },
+  { label: '今日失败', section: 'today-block', count: data => data?.today?.attention?.length, note: () => '' },
+  {
+    label: '例程', section: 'routine-block',
+    count: (data, dialogState) => dialogState.routines ? dialogState.routines.jobs.filter(job => job.enabled).length : null,
+    note: (data, dialogState) => dialogState.routines ? `共 ${dialogState.routines.jobs.length} 条` : ''
+  },
+  {
+    label: '蜂群', section: 'swarm-block',
+    count: (data, dialogState) => dialogState.swarms
+      ? dialogState.swarms.swarms.reduce((total, swarm) => total + (swarm.counts?.blocked || 0), 0)
+      : null,
+    note: (data, dialogState) => dialogState.swarms ? (dialogState.swarms.online ? '在线' : '离线') : ''
+  },
+  {
+    label: '看板', section: 'boards-block',
+    count: (data, dialogState) => dialogState.boards
+      ? dialogState.boards.boards.reduce((total, board) => total + (board.counts?.needsYou || 0), 0)
+      : null,
+    note: () => ''
+  },
+  {
+    label: '终端', section: 'herdr-block',
+    count: (data, dialogState) => dialogState.herdr
+      ? dialogState.herdr.workspaces.reduce((total, workspace) => total + workspace.chats.length, 0)
+      : null,
+    note: (data, dialogState) => dialogState.herdr ? `${dialogState.herdr.workspaces.length} 个工作区` : ''
+  },
+  {
+    label: '心跳', section: 'heartbeat-block',
+    count: (data, dialogState) => dialogState.heartbeat ? (dialogState.heartbeat.enabled ? '已启用' : '已暂停') : null,
+    note: (data, dialogState) => dialogState.heartbeat ? (dialogState.heartbeat.running ? '服务运行中' : '服务未运行') : ''
+  }
+]
+
+// Scroll the section into view and move focus to its heading. The heading carries `tabindex="-1"` from
+// the render pass, so the move is visible and the next Tab continues from there.
+function focusOverviewSection(section) {
+  const block = $(section)
+  if (!block) return
+  block.scrollIntoView({ block: 'start' })
+  const heading = block.querySelector('h3.usage-heading')
+  if (heading) heading.focus()
+}
+
+function renderOverview(data, dialogState) {
+  const strip = $('overview-strip')
+  // Replacing a tile drops focus to <body>; keep the focused control's key across the rebuild, so a
+  // poll that lands while a tile has focus does not move the person's place.
+  const focusedKey = focusKeyNow()
+  strip.replaceChildren(...overviewTiles.map(tile => {
+    const node = button('', 'overview-tile', () => focusOverviewSection(tile.section))
+    node.dataset.section = tile.section
+    node.dataset.focusKey = `overview:${tile.section}`
+    const count = tile.count(data, dialogState)
+    const note = tile.note(data, dialogState)
+    const known = count !== null && count !== undefined
+    node.disabled = !known
+    node.append(make('span', known ? String(count) : '—', 'overview-count'))
+    node.append(make('span', tile.label, 'overview-label'))
+    if (note) node.append(make('span', note, 'overview-note'))
+    node.setAttribute('aria-label', note ? `${tile.label}：${known ? count : '—'}，${note}` : `${tile.label}：${known ? count : '—'}`)
+    return node
+  }))
+  // A section heading is a jump target, never a tab stop: it is focused programmatically only.
+  for (const tile of overviewTiles) {
+    const heading = $(tile.section)?.querySelector('h3.usage-heading')
+    if (heading && !heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
+  }
+  restoreFocusKey(focusedKey)
+}
+
 // 今日: what Alma's own runtime finished today and what needs the person. The block is hidden when
 // there is nothing at all to say, so an idle Alma leaves the dialog exactly as it was.
 function renderToday(data) {
@@ -3927,6 +4006,7 @@ function renderRoutines() {
     children.push(...data.jobs.map(routineRow))
   }
   $('routines-list').replaceChildren(...children)
+  renderOverview(dialogState.data, dialogState)
   restoreFocusKey(focusedKey)
 }
 
@@ -4779,6 +4859,7 @@ function renderBoards() {
     children.push(...data.boards.map(boardRow))
   }
   $('boards-list').replaceChildren(...children)
+  renderOverview(dialogState.data, dialogState)
   restoreFocusKey(focusedKey)
 }
 
@@ -5132,6 +5213,7 @@ function renderSwarms() {
   else if (!data.swarms.length) children.push(make('div', '还没有蜂群。在 Alma 的 herdr 会话里创建后会显示。', 'nav-empty'))
   else children.push(...data.swarms.map(swarmRow))
   $('swarms-list').replaceChildren(...children)
+  renderOverview(dialogState.data, dialogState)
   restoreFocusKey(focusedKey)
 }
 
@@ -5265,6 +5347,7 @@ function renderHerdr() {
   }
   $('herdr-workspaces').replaceChildren(...children)
   $('herdr-new').disabled = !data || data.workspaces.length === 0
+  renderOverview(dialogState.data, dialogState)
 }
 
 async function loadHerdr() {
@@ -6059,6 +6142,8 @@ function renderOrchestration() {
     ? '今日预算已用完，明天再派发'
     : '后台运行花费计入 Alma 的每日预算'
   // 今日 draws on every render, including the empty one, so it hides itself when there is no read.
+  // The overview sits above both and is rebuilt from the same state, so it follows the poll too.
+  renderOverview(data, dialogState)
   renderToday(data)
   if (!data) {
     $('orchestration-summary').textContent = dialogState.loading ? '正在读取…' : ''
@@ -6187,6 +6272,7 @@ function renderHeartbeat() {
   const save = $('heartbeat-save')
   save.disabled = !ready || dialogState.heartbeatSaving
   save.textContent = dialogState.heartbeatSaving ? '保存中…' : '保存心跳'
+  renderOverview(dialogState.data, dialogState)
   if (!heartbeat || dialogState.heartbeatDirty) return
   const fields = [
     ['heartbeat-enabled', heartbeat.enabled],

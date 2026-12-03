@@ -494,6 +494,7 @@
       <button type="button" id="orchestration-refresh" class="icon" aria-label="刷新" title="刷新">↻</button>
       <button type="button" id="close-orchestration" class="icon" aria-label="关闭" title="关闭">×</button>
     </header>
+    <div id="overview-strip" class="overview-strip" role="group" aria-label="总览"></div>
     <form id="dispatch-form" class="dispatch-form">
       <label class="project-field"><span>任务</span><textarea id="dispatch-task" rows="3" placeholder="交给 Alma 在后台执行的任务；结果会回到它的个人会话"></textarea></label>
       <div class="dispatch-row">
@@ -523,13 +524,13 @@
         <h3 class="usage-heading">等待批准</h3>
         <div id="personal-approvals" class="personal-approvals" role="list" aria-live="polite"></div>
       </section>
-      <section>
+      <section id="swarm-block">
         <h3 class="usage-heading" id="swarms-heading">蜂群</h3>
         <div id="herdr-status" class="herdr-status"></div>
         <div id="swarms-list" class="swarms-list" role="list" aria-live="polite"></div>
         <div id="swarms-error" class="dialog-error" role="alert" hidden></div>
       </section>
-      <section>
+      <section id="herdr-block">
         <div class="herdr-head">
           <h3 class="usage-heading" id="herdr-heading">终端会话</h3>
           <button type="button" id="herdr-new">新建会话</button>
@@ -555,20 +556,20 @@
         <div id="herdr-workspaces" class="herdr-workspaces" role="list" aria-live="polite"></div>
         <div id="herdr-workspaces-error" class="dialog-error" role="alert" hidden></div>
       </section>
-      <section>
+      <section id="boards-block">
         <h3 class="usage-heading" id="boards-heading">看板</h3>
         <div id="boards-create" class="boards-create"></div>
         <div id="boards-list" class="boards-list" role="list" aria-live="polite"></div>
         <div id="boards-error" class="dialog-error" role="alert" hidden></div>
       </section>
-      <section>
+      <section id="routine-block">
         <div class="herdr-head">
           <h3 class="usage-heading" id="routines-heading">例行</h3>
           <button type="button" id="routine-new">新建例程</button>
         </div>
         <div id="routines-list" class="routines-list" role="list"></div>
       </section>
-      <section>
+      <section id="heartbeat-block">
         <div class="herdr-head">
           <h3 class="usage-heading" id="heartbeat-heading">心跳</h3>
           <span id="heartbeat-state" class="heartbeat-state"></span>
@@ -588,7 +589,7 @@
           <p id="heartbeat-hint" class="project-hint">心跳让 Alma 在后台按间隔自己检查一次；生效小时之外不触发。群巡逻只读展示，面板不会改动它。</p>
         </form>
       </section>
-      <section>
+      <section id="runs-block">
         <h3 class="usage-heading">后台运行</h3>
         <div id="runs-list" class="runs-list" role="list" aria-live="polite"></div>
       </section>
