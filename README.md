@@ -939,17 +939,15 @@ seconds while it is open; nothing is cached after it closes.
 - A dispatch or stop is shown immediately and then confirmed by a quiet refresh, because the
   four-second poll may be in flight when the write lands.
 
-**总览** sits at the very top of the dialog, above the dispatch form: one row of eight compact tiles
-— **运行中**, **等待批准**, **今日失败**, **例程**, **蜂群**, **看板**, **终端**, **心跳** — that
-summarises every section below at a glance. Each tile is a button: clicking it scrolls that section
-into view and moves focus to its heading, so the same dialog works from the keyboard, and the dialog
-stays open. The counts come only from state the dialog already holds — the orchestration read for
-the first three, and each section's own read for routines (enabled count plus `共 N 条`), swarms
-(blocked total plus `在线` / `离线`), boards (needs-you total), terminals (chat total plus
-`N 个工作区`) and the heartbeat (a word, `已启用` / `已暂停`, plus `服务运行中` / `服务未运行`). A
-source still loading or failed reads `—` and its tile is disabled rather than showing a zero it does
-not know. It is UI only: no new request, no protocol change, and it redraws with the four-second poll
-and every section render.
+**总览** sits above the dispatch form. It shows running work, pending approvals, enabled routines,
+blocked swarms, boards that need you, terminal chats and heartbeat status. It also shows active
+loops, running subagents and MCP connections. **需处理** uses the same seven-day window as the
+activity ledger.
+
+The tiles move keyboard focus to the matching section or open the relevant detail dialog. Open
+**循环** to inspect timers, **子代理** to see running tasks and open the task inspector, or **MCP**
+to inspect servers. A `—` indicates that the count is loading or unavailable. The lightweight
+loop, subagent and MCP reads run on open and refresh, separately from the four-second runtime poll.
 
 **今日** sits at the top of the dialog and answers what Alma did on its own. `alma.orchestration`
 now also reads `GET /api/personal/today?days=7`, so it is as fresh as the runs beside it: the
@@ -1659,6 +1657,13 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.67.0 — orchestration overview
+
+- **总览** adds quick access to active loops, running subagents and MCP connections.
+- The attention tile uses the same seven-day window as Alma's activity ledger.
+- The new counts load independently on open and refresh. The personal runtime keeps its existing
+  four-second refresh.
 
 ### 0.66.0 — Alma status
 
@@ -3580,7 +3585,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0` and `v0.66.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0` and `v0.67.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

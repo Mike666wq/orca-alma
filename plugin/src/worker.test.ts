@@ -5880,6 +5880,11 @@ test('alma.overview reads its four lightweight routes independently and leaves e
   assert.equal(partialResult.subagents.running, 1)
   assert.deepEqual(partialResult.mcp, { known: false })
 
+  agents.running.push(...Array.from({ length: 25 }, (_, index) => ({ id: `extra-${index}`, description: 'More work' })))
+  const crowded = await entry.worker.request('alma.overview', {}) as { subagents: { running: number; tasks: unknown[] } }
+  assert.equal(crowded.subagents.running, 26)
+  assert.equal(crowded.subagents.tasks.length, 20)
+
   // A malformed shape is unknown too: a bare number is never drawn as a zero.
   const malformed = await mount([
     ...catalogRoutes(),

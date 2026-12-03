@@ -975,50 +975,33 @@ async function getMcpServers(base: string): Promise<{ servers: AlmaMcpServer[]; 
 // that source unknown. The subagent list is the same bounded mapping the Agents view uses. Loops are
 // counted with the same usability rule as `getLoops`, without carrying a prompt; MCP counts configured
 // servers and how many of them the status read says are initialized, without carrying any config.
-const overviewSourceUnknown = <T>(): T => ({ known: false }) as T
-
 async function getOverview(base: string): Promise<AlmaOverview> {
+  const unknown = { known: false } as const
   const [loopsReply, agentsReply, serversReply, statusReply] = await Promise.all([
     api<any>(base, '/api/loops').catch(() => null),
     api<any>(base, '/api/agents').catch(() => null),
     api<any>(base, '/api/mcp-servers').catch(() => null),
     api<any>(base, '/api/mcp-client/status').catch(() => null)
   ])
-  let loops: AlmaOverview['loops'] = overviewSourceUnknown()
+  let loops: AlmaOverview['loops'] = unknown
   if (Array.isArray(loopsReply?.loops)) {
-    let count = 0
-    for (const row of loopsReply.loops) {
-      if (!row || typeof row !== 'object' || Array.isArray(row)) continue
-      if (!text(row.threadId).trim()) continue
-      if (!text(row.prompt).trim()) continue
-      count += 1
-      if (count === loopListLimit) break
-    }
+    const count = loopsReply.loops.filter((row: any) => text(row?.threadId).trim() && text(row?.prompt).trim()).length
     loops = { known: true, count }
   }
-  let subagents: AlmaOverview['subagents'] = overviewSourceUnknown()
-  if (agentsReply && typeof agentsReply === 'object' && !Array.isArray(agentsReply) && Array.isArray(agentsReply.running)) {
-    const tasks = mapAgentTasks(agentsReply.running)
-    subagents = { known: true, running: tasks.length, tasks }
+  let subagents: AlmaOverview['subagents'] = unknown
+  if (Array.isArray(agentsReply?.running)) {
+    const tasks = mapAgentTasks(agentsReply.running, agentsReply.running.length)
+    subagents = { known: true, running: tasks.length, tasks: tasks.slice(0, agentTaskMax) }
   }
-  let mcp: AlmaOverview['mcp'] = overviewSourceUnknown()
+  let mcp: AlmaOverview['mcp'] = unknown
   if (Array.isArray(serversReply) && Array.isArray(statusReply?.servers)) {
-    const statusRows = statusReply.servers
-    let configured = 0
-    let connected = 0
-    for (const row of serversReply) {
-      if (!row || typeof row !== 'object' || Array.isArray(row)) continue
-      const rawId = activityText(row.id, mcpIdMax)
-      const rawName = activityText(row.name, mcpNameMax)
-      if (!rawId && !rawName) continue
-      const id = rawId || rawName.slice(0, mcpIdMax)
-      configured += 1
-      const status = statusRows.find((entry: any) => entry && typeof entry === 'object' && !Array.isArray(entry)
-        && (activityText(entry.name, mcpNameMax) === id || (rawName !== '' && activityText(entry.name, mcpNameMax) === rawName)))
-      if (status?.initialized === true) connected += 1
-      if (configured === mcpLimits.servers) break
-    }
-    mcp = { known: true, connected, configured }
+    const initialized = new Set<string>(statusReply.servers.flatMap((row: any) => {
+      const name = text(row?.name).trim()
+      return row?.initialized === true && name ? [name] : []
+    }))
+    const configured = new Set<string>(serversReply.map(row => text(row?.id).trim() || text(row?.name).trim()).filter(Boolean))
+    const connected = [...configured].filter(id => initialized.has(id)).length
+    mcp = { known: true, connected, configured: configured.size }
   }
   return { loops, subagents, mcp }
 }
@@ -1791,9 +1774,9 @@ function mapAgentTask(row: any): AlmaAgentTask | null {
   }
 }
 
-function mapAgentTasks(rows: unknown): AlmaAgentTask[] {
+function mapAgentTasks(rows: unknown, limit = agentTaskMax): AlmaAgentTask[] {
   return Array.isArray(rows)
-    ? rows.map(mapAgentTask).filter((task): task is AlmaAgentTask => task !== null).slice(0, agentTaskMax)
+    ? rows.map(mapAgentTask).filter((task): task is AlmaAgentTask => task !== null).slice(0, limit)
     : []
 }
 

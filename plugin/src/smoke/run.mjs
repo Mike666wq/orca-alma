@@ -776,6 +776,47 @@ try {
     return { runs: expectedRuns.length, approvals: (listed.approvals || []).length, running: overview.running }
   })
 
+  await step('orchestration overview shows live counts and opens the existing detail dialogs', async () => {
+    const openedMark = await mark()
+    await page.click('#open-orchestration')
+    const overview = await settled('alma.overview', openedMark)
+    assert(overview?.ok, `alma.overview failed: ${overview?.error}`)
+    const { loops, subagents, mcp } = overview.result
+    assert(loops.known && subagents.known && mcp.known, 'Alma did not return all three overview sources')
+    const tile = label => page.locator('#overview-strip .overview-tile').filter({ hasText: label })
+    const expected = [['循环', loops.count], ['子代理', subagents.running], ['MCP', mcp.connected]]
+    await page.waitForFunction(counts => {
+      const tiles = [...document.querySelectorAll('#overview-strip .overview-tile')]
+      return counts.every(([label, count]) => tiles.find(tile => tile.querySelector('.overview-label')?.textContent.includes(label))
+        ?.querySelector('.overview-count')?.textContent === String(count))
+    }, expected)
+    const initial = await settled('alma.orchestration', openedMark)
+    assert(initial?.ok, 'the initial orchestration read failed')
+    assert((await settled('alma.orchestration', initial.id))?.ok, 'the runtime poll failed')
+    assert((await since('alma.overview', openedMark)).length === 1, 'the runtime poll reread the overview sources')
+
+    await tile('子代理').press('Enter')
+    await page.waitForFunction(() => document.activeElement?.id === 'agents-heading')
+    assert(await page.locator('#agents-running [role="listitem"]').count() === subagents.tasks.length, 'the subagent list does not match Alma’s result')
+
+    const loopsMark = await mark()
+    await tile('循环').press('Enter')
+    await page.locator('#loops-dialog').waitFor({ state: 'visible' })
+    assert(!(await page.locator('#orchestration-dialog').isVisible()), 'the loop dialog left orchestration modal')
+    assert((await settled('alma.loops', loopsMark))?.ok, 'the loop shortcut did not load Alma’s list')
+    await page.click('#close-loops')
+    if (!(await page.locator('#orchestration-dialog').isVisible())) await page.click('#open-orchestration')
+
+    const mcpMark = await mark()
+    await tile('MCP').press('Enter')
+    await page.locator('#mcp-dialog').waitFor({ state: 'visible' })
+    assert(!(await page.locator('#orchestration-dialog').isVisible()), 'the MCP dialog left orchestration modal')
+    assert((await settled('alma.mcp.servers', mcpMark))?.ok, 'the MCP shortcut did not load Alma’s servers')
+    await page.click('#close-mcp')
+    if (await page.locator('#orchestration-dialog').isVisible()) await page.click('#close-orchestration')
+    return { loops: loops.count, subagents: subagents.running, connected: mcp.connected }
+  })
+
   await step("routines dialog lists Alma's cron jobs without touching them", async () => {
     const jobs = await (await fetch(`${baseUrl}/api/cron/jobs`)).json()
     // The panel's own order: enabled first, then by name (code units), then by id.
