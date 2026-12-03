@@ -1455,6 +1455,45 @@ const shim = (mode, config = {}) => `(() => {
           window.__smoke.orchestration.pendingApprovals = window.__smoke.orchestration.approvals.length
           return { ok: true }
         }
+        // 项目任务: one create and one send per task, with fail/hold switches so the smoke can drive an
+        // ambiguous create, an unknown send and a second press that must not create again. A created
+        // thread comes back in the worker's mapped shape.
+        window.__smoke.projectCreates ||= []
+        window.__smoke.projectSends ||= []
+        window.__smoke.projectThreads ||= []
+        if (name === 'alma.thread.create') {
+          window.__smoke.projectCreates.push(input)
+          if (window.__smoke.projectCreateFail) {
+            window.__smoke.projectCreateFail = false
+            throw new Error('烟雾测试：创建会话失败')
+          }
+          const thread = {
+            id: 'pt' + (window.__smoke.projectThreads.length + 1), title: input?.title || '新会话',
+            // The check can force Alma to answer with a workspace other than the one it was asked for.
+            workspaceId: window.__smoke.projectCreateWorkspace || input?.workspaceId || '',
+            busy: false, updatedAt: Date.now(), model: input?.model || null,
+            favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null
+          }
+          window.__smoke.projectThreads.push(thread)
+          return thread
+        }
+        if (name === 'alma.send') {
+          window.__smoke.projectSends.push(input)
+          if (window.__smoke.projectSendHold) await new Promise(resolve => { window.__smoke.releaseProjectSend = resolve })
+          if (window.__smoke.projectSendFail) {
+            window.__smoke.projectSendFail = false
+            throw new Error('烟雾测试：发送失败')
+          }
+          const accepted = window.__smoke.projectSendModel !== undefined ? window.__smoke.projectSendModel : (input?.model || null)
+          return { model: accepted, steered: false }
+        }
+        // Opening a created conversation is normal navigation: the history read answers with the
+        // thread so the header can settle without contacting Alma.
+        if (name === 'alma.history') {
+          const id = input?.threadId
+          const thread = window.__smoke.projectThreads.find(item => item.id === id)
+          return { thread: thread || { id, title: '新会话', workspaceId: '', busy: false, updatedAt: 0, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }, before: null, messages: [] }
+        }
         if (name === 'alma.thread.open') return { opened: true }
         ` : ''}
         return never()
@@ -1538,6 +1577,7 @@ const labels = {
   usage: 'usage totals, period switch and daily columns with a worker shim',
   prompts: 'prompt library with a worker shim',
   orchestration: 'background runs, dispatch, stop and approvals with a worker shim',
+  projectTask: 'a project task creating and starting a conversation in an explicitly chosen project',
   routines: 'scheduled routines, two-click run, history and open-thread with a worker shim',
   swarms: 'herdr status and the swarm roster with a worker shim',
   swarmDetail: 'one swarm expanding to its members and recent board messages with a worker shim',
@@ -3826,6 +3866,196 @@ async function checkOrchestration() {
   }
 }
 
+// 项目任务 sits beside 后台派发: it creates a conversation in an explicitly chosen project and starts
+// it there through alma.thread.create + alma.send. The personal budget must not gate it; a created
+// conversation joins the directory at once and its receipt opens it through normal navigation; a
+// provider-qualified answer is only folded into the request when it is unambiguous; an ambiguous
+// create and an unconfirmed send each keep the draft without a duplicate on the next press.
+async function checkProjectTask() {
+  const label = 'projectTask'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const asked = name => page.evaluate(needle => (window.__smoke.requests() || []).filter(([request]) => request === needle), name)
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  // At this width the open directory covers the toggle, so only press it when it is closed.
+  const revealExplorer = async () => {
+    if ((await page.getAttribute('#show-explorer', 'aria-expanded')) !== 'true') await page.click('#show-explorer')
+  }
+  try {
+    await page.goto(`${origin}/chat.html?mode=orchestration`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog([], [
+      { id: 'w1', name: '项目甲', path: '/tmp/alpha', default: true, extra: false },
+      { id: 'w2', name: '项目乙', path: '/tmp/beta', default: false, extra: false },
+      { id: 'wx', name: '已归档', path: '/tmp/archived', default: false, extra: true }
+    ]))
+    // A composer draft typed before the dialog must survive a project task.
+    await page.fill('#draft', '未发送的草稿')
+    await revealExplorer()
+    await page.click('#open-orchestration')
+    const loaded = await page.waitForFunction(() => document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loaded) return fail('the orchestration dialog did not load')
+    // An explicit project choice from the catalog, defaulting to the current/default project, and
+    // Alma's models with the default first. Archived workspaces are not offered.
+    const projects = await page.$$eval('#project-task-project option', nodes => nodes.map(node => [node.value, node.textContent]))
+    if (JSON.stringify(projects) !== JSON.stringify([['w1', '项目甲'], ['w2', '项目乙']])) return fail(`the project choices are ${JSON.stringify(projects)}`)
+    if ((await page.inputValue('#project-task-project')) !== 'w1') return fail('the project did not default to the current project')
+    const models = await page.locator('#project-task-model option').allTextContents()
+    if (models.join(',') !== 'Alma 默认,模型一') return fail(`the project model options are ${models.join(',')}`)
+    // The personal runtime's budget gates 后台派发 only: the project task stays available.
+    await page.evaluate(() => { window.__smoke.orchestration.budget = { spentUsd: 6, budgetUsd: 5, over: true } })
+    await page.click('#orchestration-refresh')
+    const gated = await page.waitForFunction(() => document.querySelector('#dispatch-submit')?.disabled === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!gated) return fail('the budget did not disable 后台派发')
+    if (await page.locator('#project-task-submit').isDisabled()) return fail('the personal budget gated the project task')
+    // An empty task never reaches the worker.
+    await page.click('#project-task-submit')
+    if (!(await page.textContent('#project-task-error')).includes('先写下')) return fail('an empty project task was accepted')
+    if ((await asked('alma.thread.create')).length) return fail('an empty project task reached the worker')
+    // One task creates exactly one conversation in the chosen project, sends the task there, and
+    // leaves a receipt. The send is held so a double press and a close attempt can be made while
+    // it is still loading; neither may create another conversation or close the dialog.
+    await page.evaluate(() => { window.__smoke.projectSendModel = 'm1'; window.__smoke.projectSendHold = true })
+    await page.selectOption('#project-task-project', 'w2')
+    await page.selectOption('#project-task-model', 'p:m1')
+    await page.fill('#project-task-title', '登录修复')
+    await page.fill('#project-task-text', '修好登录页的报错')
+    await page.click('#project-task-submit')
+    const held = await page.waitForFunction(() => (window.__smoke.projectSends || []).length === 1
+      && document.querySelector('#project-task-submit')?.textContent === '发送中…', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!held) return fail('the project task did not reach its send')
+    await page.evaluate(() => document.querySelector('#project-task-form').requestSubmit())
+    if ((await page.evaluate(() => window.__smoke.projectCreates.length)) !== 1) return fail('a double submit created a second conversation')
+    await page.click('#close-orchestration')
+    if (!(await page.locator('#orchestration-dialog[open]').count())) return fail('the dialog closed while the project task was sending')
+    await page.evaluate(() => window.__smoke.releaseProjectSend())
+    const receipt = await page.waitForFunction(() => document.querySelector('#project-task-receipt .project-task-receipt-title')?.textContent === '已开始「登录修复」', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!receipt) return fail('the project task left no receipt')
+    await page.evaluate(() => { window.__smoke.projectSendHold = false })
+    const createCall = (await asked('alma.thread.create')).at(-1)?.[1]
+    if (JSON.stringify(createCall) !== JSON.stringify({ title: '登录修复', workspaceId: 'w2', model: 'p:m1' })) return fail(`create sent ${JSON.stringify(createCall)}`)
+    const sendCall = (await asked('alma.send')).at(-1)?.[1]
+    if (JSON.stringify(sendCall) !== JSON.stringify({ threadId: 'pt1', prompt: '修好登录页的报错', model: 'p:m1' })) return fail(`send sent ${JSON.stringify(sendCall)}`)
+    if ((await page.inputValue('#project-task-text')) !== '' || (await page.inputValue('#project-task-title')) !== '') return fail('a delivered task stayed in the form')
+    if ((await page.inputValue('#draft')) !== '未发送的草稿') return fail('the project task overwrote the composer draft')
+    // A provider-qualified request answered with the bare key is the same model, not a fallback.
+    const receiptText = await page.textContent('#project-task-receipt')
+    if (receiptText.includes('实际使用')) return fail(`an equivalent model was reported as a fallback: ${receiptText}`)
+    // The created conversation joins the directory immediately.
+    const listed = await page.evaluate(() => [...document.querySelectorAll('nav .nav-item .label')].map(node => node.textContent))
+    if (!listed.includes('登录修复')) return fail(`the created conversation is not in the directory: ${JSON.stringify(listed)}`)
+    // The receipt opens it through the workbench's own navigation and closes the modal.
+    await page.click('#project-task-receipt .project-task-open')
+    const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open === false
+      && document.querySelector('#title')?.textContent === '登录修复', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the receipt did not open the conversation in the workbench')
+    // A different model Alma really used is named beside the request.
+    await revealExplorer()
+    await page.click('#open-orchestration')
+    await page.waitForFunction(() => document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 })
+    await page.evaluate(() => { window.__smoke.projectSendModel = 'q:m9' })
+    await page.selectOption('#project-task-model', 'p:m1')
+    await page.fill('#project-task-text', '第二件事')
+    await page.click('#project-task-submit')
+    const fallback = await page.waitForFunction(() => (document.querySelector('#project-task-receipt')?.textContent || '').includes('实际使用 q:m9'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!fallback) return fail(`a real fallback was not named: ${await page.textContent('#project-task-receipt')}`)
+    // Two provider-qualified keys with the same bare name are different models: `p:m1` answered with
+    // `q:m1` is a fallback, not an equivalent spelling, though `m1` alone would have matched.
+    await page.evaluate(() => { window.__smoke.projectSendModel = 'q:m1' })
+    await page.fill('#project-task-text', '同键不同供应商')
+    await page.click('#project-task-submit')
+    const qualified = await page.waitForFunction(() => (document.querySelector('#project-task-receipt')?.textContent || '').includes('实际使用 q:m1'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!qualified) return fail(`two provider-qualified models sharing a bare key were treated as the same: ${await page.textContent('#project-task-receipt')}`)
+    // Asking for Alma's default still names the model Alma reports it used.
+    await page.evaluate(() => { window.__smoke.projectSendModel = 'p:m1' })
+    await page.selectOption('#project-task-model', '')
+    await page.fill('#project-task-text', '默认模型的任务')
+    await page.click('#project-task-submit')
+    const defaulted = await page.waitForFunction(() => (document.querySelector('#project-task-receipt')?.textContent || '').includes('Alma 使用 模型一'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!defaulted) return fail(`a default-model request did not show the model Alma reported: ${await page.textContent('#project-task-receipt')}`)
+    if ((await page.textContent('#project-task-receipt')).includes('实际使用')) return fail('an answer to the default-model request was reported as a fallback')
+    // An unconfirmed send keeps the thread and the task, offers opening it, and a second press does
+    // not create another conversation or send again.
+    await page.evaluate(() => { window.__smoke.projectSendModel = undefined; window.__smoke.projectSendFail = true })
+    await page.fill('#project-task-title', '推送失败')
+    await page.fill('#project-task-text', '保留这段任务文字')
+    await page.click('#project-task-submit')
+    // The receipt belongs to the failed task, not to the previous success: its new conversation is
+    // what the box names and opens.
+    const pending = await page.waitForFunction(() => {
+      const title = document.querySelector('#project-task-receipt .project-task-receipt-title')?.textContent || ''
+      return title.includes('会话「推送失败」') && title.includes('任务发送未确认')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!pending) return fail(`an unconfirmed send did not expose its new conversation: ${await page.textContent('#project-task-receipt')}`)
+    if ((await page.inputValue('#project-task-text')) !== '保留这段任务文字') return fail('an unconfirmed send lost the task text')
+    if (!(await page.textContent('#project-task-form .dispatch-hint')).includes('不会自动重试')) return fail('the hint does not explain the unconfirmed send')
+    const beforeRetry = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, sends: window.__smoke.projectSends.length }))
+    await page.evaluate(() => document.querySelector('#project-task-form').requestSubmit())
+    const afterRetry = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, sends: window.__smoke.projectSends.length }))
+    if (afterRetry.creates !== beforeRetry.creates || afterRetry.sends !== beforeRetry.sends) return fail('a second press after an unconfirmed send created or sent again')
+    if (!(await page.textContent('#project-task-error')).includes('先打开它确认')) return fail('a second press after an unconfirmed send was not explained')
+    // Closing and reopening keeps the draft and the unresolved receipt.
+    await page.click('#close-orchestration')
+    await revealExplorer()
+    await page.click('#open-orchestration')
+    await page.waitForFunction(() => document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 })
+    if ((await page.inputValue('#project-task-text')) !== '保留这段任务文字') return fail('reopening lost the unconfirmed draft')
+    if (!(await page.locator('#project-task-receipt .project-task-new').count())) return fail('reopening lost the unresolved receipt')
+    // 开始新任务 is the explicit reset: the receipt goes, the task stays, and the next press creates.
+    await page.click('#project-task-receipt .project-task-new')
+    if (await page.locator('#project-task-receipt .project-task-receipt-title').count()) return fail('开始新任务 did not clear the receipt')
+    await page.click('#project-task-submit')
+    const restarted = await page.waitForFunction(() => (document.querySelector('#project-task-receipt .project-task-receipt-title')?.textContent || '').startsWith('已开始'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!restarted) return fail('a genuinely new task did not start after 开始新任务')
+    // A failed create is ambiguous: the draft stays, the error points at the project/catalog, and
+    // the button asks for a deliberate second press. A retry creates exactly one conversation.
+    await page.evaluate(() => { window.__smoke.projectCreateFail = true })
+    await page.fill('#project-task-text', '创建失败的任务')
+    const beforeCreate = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, threads: window.__smoke.projectThreads.length, sends: window.__smoke.projectSends.length }))
+    await page.click('#project-task-submit')
+    const ambiguous = await page.waitForFunction(() => (document.querySelector('#project-task-error')?.textContent || '').includes('创建会话未确认'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!ambiguous) return fail('an ambiguous create was not explained')
+    if ((await page.inputValue('#project-task-text')) !== '创建失败的任务') return fail('an ambiguous create lost the draft')
+    if ((await page.textContent('#project-task-submit')) !== '确认再建一次') return fail('an ambiguous create did not ask for a deliberate retry')
+    const failedCreate = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, threads: window.__smoke.projectThreads.length, sends: window.__smoke.projectSends.length }))
+    if (failedCreate.creates !== beforeCreate.creates + 1 || failedCreate.threads !== beforeCreate.threads || failedCreate.sends !== beforeCreate.sends) return fail(`an ambiguous create left ${JSON.stringify(failedCreate)}`)
+    await page.click('#project-task-submit')
+    const recovered = await page.waitForFunction(() => (document.querySelector('#project-task-receipt .project-task-receipt-title')?.textContent || '').startsWith('已开始'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!recovered) return fail('a deliberate retry after an ambiguous create did not start')
+    const afterCreate = await page.evaluate(() => ({ threads: window.__smoke.projectThreads.length, sends: window.__smoke.projectSends.length }))
+    if (afterCreate.threads !== beforeCreate.threads + 1 || afterCreate.sends !== beforeCreate.sends + 1) return fail(`the deliberate retry left ${JSON.stringify(afterCreate)}`)
+    // A conversation Alma created outside the chosen project is kept and openable, but the task is
+    // not sent there: the error names the mismatch and the receipt says nothing was sent.
+    await page.evaluate(() => {
+      window.__smoke.projectCreateWorkspace = 'wx'
+      window.__smoke.projectSendModel = undefined
+    })
+    const beforeMismatch = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, threads: window.__smoke.projectThreads.length, sends: window.__smoke.projectSends.length }))
+    await page.fill('#project-task-title', '走错项目')
+    await page.fill('#project-task-text', '不要发到别的项目')
+    await page.click('#project-task-submit')
+    const mismatch = await page.waitForFunction(() => (document.querySelector('#project-task-error')?.textContent || '').includes('另一个项目'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!mismatch) return fail('a conversation created outside the chosen project was not explained')
+    const afterMismatch = await page.evaluate(() => ({ creates: window.__smoke.projectCreates.length, threads: window.__smoke.projectThreads.length, sends: window.__smoke.projectSends.length }))
+    if (afterMismatch.creates !== beforeMismatch.creates + 1 || afterMismatch.threads !== beforeMismatch.threads + 1) return fail(`a mismatched create left ${JSON.stringify(afterMismatch)}`)
+    if (afterMismatch.sends !== beforeMismatch.sends) return fail('a conversation created outside the chosen project still received the task')
+    if ((await page.inputValue('#project-task-text')) !== '不要发到别的项目') return fail('a mismatched create lost the draft')
+    if (!(await page.textContent('#project-task-receipt')).includes('任务未发送')) return fail(`a mismatched create did not say nothing was sent: ${await page.textContent('#project-task-receipt')}`)
+    if (!(await page.locator('#project-task-receipt .project-task-open').count())) return fail('a mismatched create kept no conversation reference')
+    const mismatchedNav = await page.evaluate(() => [...document.querySelectorAll('nav .nav-item .label')].map(node => node.textContent))
+    if (!mismatchedNav.includes('走错项目')) return fail('a mismatched conversation was not added to the directory')
+    await page.evaluate(() => { window.__smoke.projectCreateWorkspace = '' })
+    await page.click('#close-orchestration')
+    console.log(`ok    ${label}: project/model routing reaches create and send, the personal budget does not gate it, the receipt opens the conversation, a real fallback is named, and an ambiguous create or unknown send keeps the draft without a duplicate`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 // Alma's scheduled agents sit in the same dialog: switch one off, start it with two clicks, read its
 // history in place, and open a run's own conversation from a history row.
 async function checkRoutines() {
@@ -5994,6 +6224,7 @@ try {
   await checkUsage()
   await checkPrompts()
   await checkOrchestration()
+  await checkProjectTask()
   await checkRoutines()
   await checkSwarms()
   await checkSwarmDetail()

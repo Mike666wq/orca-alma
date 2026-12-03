@@ -768,6 +768,18 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .dispatch-hint { color: var(--muted); font-size: 10px; }
 #dispatch-submit { flex: none; padding: 5px 14px; border-radius: 7px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; }
 #dispatch-submit:disabled { opacity: .55; }
+/* 项目任务: creates a conversation in one chosen project instead of a personal background run. */
+.project-task-form .usage-heading { margin-bottom: 0; }
+#project-task-submit { flex: none; padding: 5px 14px; border-radius: 7px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; }
+#project-task-submit:disabled { opacity: .55; }
+/* The receipt names the conversation a project task created; the buttons open it in the workbench
+   or drop it for a genuinely new task. */
+.project-task-receipt { display: grid; gap: 4px; margin: 0 0 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 45%, transparent); }
+.project-task-receipt-title { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.project-task-receipt-meta { color: var(--muted); font-size: 10.5px; overflow-wrap: anywhere; }
+.project-task-receipt-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.project-task-receipt-actions button { padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--ink); font-size: 11px; }
+.project-task-receipt-actions .project-task-open { border-color: transparent; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .orchestration-body { display: grid; gap: 12px; max-height: min(52vh, 460px); overflow-y: auto; padding-right: 2px; }
 .personal-approvals { display: grid; gap: 4px; }
 .approval-row { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 5%, transparent); }
