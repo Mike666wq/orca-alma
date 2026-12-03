@@ -62,7 +62,8 @@ const state = {
   skillsDialog: { skills: [], personalPath: '', loading: false, error: '', query: '', detailId: '', detail: null, detailError: '', savingId: '' },
   // The usage dialog: Alma's own totals for the chosen period. Read on every open, never persisted.
   // `savings` is Alma's lifetime compression totals, an extra read that never fails the dialog.
-  usageDialog: { period: 'week', usage: null, savings: null, loading: false, error: '' },
+  // `storage` is Alma's local footprint and cloud-sync state, read once per open, never per period.
+  usageDialog: { period: 'week', usage: null, savings: null, storage: null, storageError: '', storageLoading: false, loading: false, error: '' },
   // The prompt library: Alma's saved prompt templates, the search box, the row being edited (null when
   // the form is closed), and a delete that waits for a second click.
   promptsDialog: { prompts: [], loading: false, error: '', query: '', editing: null, saving: false, confirmId: '' },
@@ -3200,6 +3201,23 @@ const formatDay = date => {
   return `${Number(month)}/${Number(day)}`
 }
 
+// A byte count in binary units: whole KB, one decimal for MB and GB, and no trailing `.0`.
+function formatBytes(value) {
+  const bytes = Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1).replace(/\.0$/, '')} GB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1).replace(/\.0$/, '')} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
+// A snapshot moment as `M/D HH:MM` in local time; a bad stamp draws nothing rather than `NaN`.
+function formatSnapshot(value) {
+  if (!Number.isFinite(value) || value <= 0) return ''
+  const at = new Date(value)
+  const pad = number => String(number).padStart(2, '0')
+  return `${at.getMonth() + 1}/${at.getDate()} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
 // A day list that skips empty days is not a time axis: fill every day of the period, so the columns
 // stand for real dates and a gap reads as a gap. Every recorded day is in the table below either way.
 function usageDays(usage) {
@@ -3285,6 +3303,7 @@ function renderUsage() {
     button.setAttribute('aria-pressed', String(button.dataset.period === dialogState.period))
   }
   renderSavings()
+  renderStorage()
   if (!usage) {
     $('usage-summary').textContent = dialogState.loading ? '正在读取…' : ''
     return
@@ -3351,6 +3370,37 @@ function savingsRow(name, value, meta) {
   return row
 }
 
+// The 存储 section: Alma's local data footprint and cloud-sync state. It is read once per open, so
+// the period switch never redraws it; a failed read hides the section and leaves the rest alone.
+function renderStorage() {
+  const dialogState = state.usageDialog
+  const storage = dialogState.storage
+  const section = $('usage-storage-section')
+  const rows = []
+  if (storage && !dialogState.storageError) {
+    rows.push(storageRow('本地数据', `存储占用 ${formatBytes(storage.bytes)}`, ''))
+    const sync = storage.sync
+    if (sync.available) {
+      const snapshot = formatSnapshot(sync.lastSnapshotAt)
+      rows.push(storageRow('云同步', sync.enabled ? '已开启' : '未开启', snapshot ? `最近快照 ${snapshot}` : '还没有快照'))
+    } else {
+      rows.push(storageRow('云同步', '状态不可用', ''))
+    }
+  }
+  section.hidden = !rows.length
+  $('usage-storage').replaceChildren(...rows)
+}
+
+function storageRow(name, value, meta) {
+  const row = make('div', '', 'usage-storage-row')
+  row.setAttribute('role', 'listitem')
+  const head = make('div', '', 'usage-model-head')
+  head.append(make('span', name, 'usage-storage-name'), make('span', value, 'usage-storage-value'))
+  row.append(head)
+  if (meta) row.append(make('span', meta, 'usage-storage-meta'))
+  return row
+}
+
 async function loadUsage(period = state.usageDialog.period) {
   const dialogState = state.usageDialog
   dialogState.period = period
@@ -3377,11 +3427,40 @@ function openUsageDialog() {
   const dialogState = state.usageDialog
   dialogState.usage = null
   dialogState.savings = null
+  dialogState.storage = null
+  dialogState.storageError = ''
   dialogState.error = ''
   renderUsage()
   if (!usageDialog.open) usageDialog.showModal()
   void loadUsage(dialogState.period)
   void loadSavings()
+  void loadStorage()
+}
+
+// Alma's local data footprint and cloud-sync state for the 存储 section. It is a separate read, so a
+// failure hides the section and keeps the error for the next open to replace; there is no retry here.
+async function loadStorage() {
+  const dialogState = state.usageDialog
+  dialogState.storageLoading = true
+  try {
+    const storage = await call('alma.storage')
+    dialogState.storage = storage
+    dialogState.storageError = ''
+  } catch (error) {
+    dialogState.storage = null
+    dialogState.storageError = errorText(error)
+  } finally {
+    dialogState.storageLoading = false
+    renderStorage()
+  }
+}
+
+function closeUsageDialog() {
+  state.usageDialog.savings = null
+  state.usageDialog.storage = null
+  state.usageDialog.storageError = ''
+  usageDialog.close()
+  $('open-usage').focus()
 }
 
 // Alma's lifetime compression totals for the 节省 section. It is an extra read, so a failure leaves
@@ -3395,12 +3474,6 @@ async function loadSavings() {
     dialogState.savings = null
   }
   renderSavings()
-}
-
-function closeUsageDialog() {
-  state.usageDialog.savings = null
-  usageDialog.close()
-  $('open-usage').focus()
 }
 
 // The prompt library: Alma's saved prompt templates. A row inserts its text into the composer, and

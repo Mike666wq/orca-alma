@@ -544,6 +544,12 @@ const shim = (mode, config = {}) => `(() => {
             runtime: { available: true, savedTokens: 52933, commands: 80, averagePercent: 27.2 }
           }
         }
+        // Alma's local footprint and cloud-sync state, read once per open; a flag fails the read.
+        if (name === 'alma.storage') {
+          window.__smoke.storageReads = (window.__smoke.storageReads || 0) + 1
+          if (window.__smoke.storageFails) throw new Error('烟雾测试：存储读取失败')
+          return { bytes: 268435456, sync: { available: true, enabled: true, lastSnapshotAt: 1700000000000 } }
+        }
         if (name === 'alma.usage') {
           const period = input?.period
           if (period === 'year') return {
@@ -3410,6 +3416,18 @@ async function checkUsage() {
     if (savingsValues.join(',') !== '节省 1.8M tokens,节省 53K tokens') return fail(`the savings values are ${savingsValues.join(',')}`)
     const savingsMetas = await page.locator('#usage-savings .usage-savings-meta').allTextContents()
     if (savingsMetas.join('|') !== '190 次运行 · 1117 次工具调用|80 条命令 · 平均节省 27.2%') return fail(`the savings metas are ${savingsMetas.join('|')}`)
+    // The 存储 section draws its own rows: the footprint, the switch and the snapshot moment.
+    const storageDrawn = await page.waitForFunction(() => !document.querySelector('#usage-storage-section')?.hidden
+      && document.querySelectorAll('#usage-storage .usage-storage-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!storageDrawn) return fail('the storage section did not draw both rows')
+    const storageNames = await page.locator('#usage-storage .usage-storage-name').allTextContents()
+    if (storageNames.join(',') !== '本地数据,云同步') return fail(`the storage rows are ${storageNames.join(',')}`)
+    const storageValues = await page.locator('#usage-storage .usage-storage-value').allTextContents()
+    if (storageValues.join(',') !== '存储占用 256 MB,已开启') return fail(`the storage values are ${storageValues.join(',')}`)
+    if (!(await page.textContent('#usage-storage')).includes('最近快照')) return fail('the snapshot moment is missing')
+    // Switching the period keeps the section and never re-reads the footprint.
+    const storageReads = await page.evaluate(() => window.__smoke.storageReads)
+    if (storageReads !== 1) return fail(`storage was read ${storageReads} times before the switch`)
     // Switching the period keeps the section and never re-reads the lifetime totals.
     const savingsReads = await page.evaluate(() => window.__smoke.savingsReads)
     if (savingsReads !== 1) return fail(`savings were read ${savingsReads} times before the switch`)
@@ -3422,7 +3440,15 @@ async function checkUsage() {
     if (!totalsAgain) return fail('the usage totals did not draw when the savings read failed')
     if (!(await page.evaluate(() => document.querySelector('#usage-savings-section').hidden))) return fail('the savings section stayed visible after a failed read')
     await page.click('#close-usage')
-    console.log(`ok    ${label}: totals, daily columns, model bars, the period switch and the savings section reach the worker`)
+    // A failed storage read hides only its own section; the rest of the dialog still draws.
+    await page.evaluate(() => { window.__smoke.storageFails = true })
+    await page.click('#open-usage')
+    const totalsWithStorageFailed = await page.waitForFunction(() => document.querySelector('#usage-tokens')?.textContent === '2.6B', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!totalsWithStorageFailed) return fail('the usage totals did not draw when the storage read failed')
+    const storageHidden = await page.waitForFunction(() => document.querySelector('#usage-storage-section')?.hidden === true, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!storageHidden) return fail('the storage section stayed visible after a failed read')
+    await page.click('#close-usage')
+    console.log(`ok    ${label}: totals, daily columns, model bars, the period switch, the savings and storage sections reach the worker`)
   } finally {
     if (errors.length) {
       failed = true
