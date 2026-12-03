@@ -569,6 +569,26 @@
         <div id="routines-list" class="routines-list" role="list"></div>
       </section>
       <section>
+        <div class="herdr-head">
+          <h3 class="usage-heading" id="heartbeat-heading">心跳</h3>
+          <span id="heartbeat-state" class="heartbeat-state"></span>
+        </div>
+        <form id="heartbeat-form" class="heartbeat-form">
+          <label class="heartbeat-switch"><input type="checkbox" id="heartbeat-enabled"> 启用自动心跳</label>
+          <div class="heartbeat-row">
+            <label class="project-field"><span>间隔（分钟）</span><input id="heartbeat-interval" type="number" min="1" max="1440" step="1" autocomplete="off"></label>
+            <label class="project-field"><span>生效开始（时）</span><input id="heartbeat-start" type="number" min="0" max="23" step="1" autocomplete="off"></label>
+            <label class="project-field"><span>生效结束（时）</span><input id="heartbeat-end" type="number" min="0" max="23" step="1" autocomplete="off"></label>
+          </div>
+          <div class="heartbeat-actions">
+            <span id="heartbeat-meta" class="heartbeat-meta"></span>
+            <button type="submit" id="heartbeat-save">保存心跳</button>
+          </div>
+          <div id="heartbeat-error" class="dialog-error" role="alert" hidden></div>
+          <p id="heartbeat-hint" class="project-hint">心跳让 Alma 在后台按间隔自己检查一次；生效小时之外不触发。群巡逻只读展示，面板不会改动它。</p>
+        </form>
+      </section>
+      <section>
         <h3 class="usage-heading">后台运行</h3>
         <div id="runs-list" class="runs-list" role="list" aria-live="polite"></div>
       </section>

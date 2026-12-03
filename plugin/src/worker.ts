@@ -24,7 +24,7 @@ import type {
   AlmaQuestion, AlmaQuestionAction, AlmaQuestionAnswer,
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaTodayEntry,
-  AlmaRoutine, AlmaRoutineRun, AlmaRoutines,
+  AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
@@ -2125,6 +2125,66 @@ async function getRoutineRuns(base: string, id: string, limit?: number): Promise
   const rows = await api<unknown>(base, `${routinePath(id)}/runs?limit=${size}`).catch((error: unknown) => routineFailure(error))
   if (!Array.isArray(rows)) throw new Error('Alma 返回的例行运行记录无法读取')
   return rows.map(mapRoutineRun).filter((run: AlmaRoutineRun | null): run is AlmaRoutineRun => run !== null)
+}
+
+// Alma's autonomous heartbeat: whether the service is alive, when it last ticked, and the schedule
+// the person can change. Only an exact `true` is on; every counter goes through `count`, and group
+// patrol is read-only here because it is Alma's own knob.
+function mapHeartbeat(reply: any): AlmaHeartbeat {
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error('Alma 返回的心跳配置无法读取')
+  const config = reply.config
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Alma 返回的心跳配置无法读取')
+  const patrol = config.groupPatrol && typeof config.groupPatrol === 'object' ? config.groupPatrol : {}
+  return {
+    running: reply.running === true,
+    lastAt: stamp(reply.lastHeartbeat),
+    enabled: config.enabled === true,
+    intervalMinutes: count(config.intervalMinutes),
+    activeHoursStart: count(config.activeHoursStart),
+    activeHoursEnd: count(config.activeHoursEnd),
+    patrol: {
+      enabled: patrol.enabled === true,
+      cooldownMinutes: count(patrol.cooldownMinutes),
+      quietMinutes: count(patrol.quietMinutes),
+      maxGroupsPerTick: count(patrol.maxGroupsPerTick)
+    }
+  }
+}
+
+async function getHeartbeat(base: string): Promise<AlmaHeartbeat> {
+  const reply = await api<unknown>(base, '/api/heartbeat/status')
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error('Alma 返回的心跳配置无法读取')
+  return mapHeartbeat(reply)
+}
+
+// Alma validates nothing here — it persists a string or an out-of-range number as sent — so the
+// panel checks every field first and sends only the ones supplied. `groupPatrol` is never written.
+const heartbeatHours = ['activeHoursStart', 'activeHoursEnd'] as const
+
+function heartbeatInteger(value: unknown, integerMessage: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) throw new Error(integerMessage)
+  return value
+}
+
+async function setHeartbeat(base: string, input: any): Promise<AlmaHeartbeat> {
+  const body: Record<string, unknown> = {}
+  if (input?.enabled !== undefined) {
+    if (typeof input.enabled !== 'boolean') throw new Error('心跳开关必须是布尔值')
+    body.enabled = input.enabled
+  }
+  if (input?.intervalMinutes !== undefined) {
+    const interval = heartbeatInteger(input.intervalMinutes, '心跳间隔必须是整分钟')
+    if (interval < 1 || interval > 1440) throw new Error('心跳间隔需要在 1 到 1440 分钟之间')
+    body.intervalMinutes = interval
+  }
+  for (const key of heartbeatHours) {
+    if (input?.[key] === undefined) continue
+    const hour = heartbeatInteger(input[key], '生效小时需要在 0 到 23 之间')
+    if (hour < 0 || hour > 23) throw new Error('生效小时需要在 0 到 23 之间')
+    body[key] = hour
+  }
+  if (!Object.keys(body).length) throw new Error('没有要保存的心跳设置')
+  return mapHeartbeat(await api<unknown>(base, '/api/heartbeat/config', 'PUT', body))
 }
 
 // Writing a routine: Alma barely validates its own cron jobs (it accepts an empty name and a
@@ -4928,6 +4988,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const removed = await deleteRoutine(base, required(id, '例行任务 ID ').trim())
     scheduleRefresh()
     return removed
+  })
+  // Alma's autonomous heartbeat: read whether it is alive and its schedule, then save the fields
+  // the person changed. The panel validates first because Alma does not.
+  orca.panels.handle('alma.heartbeat', async () => {
+    const base = await baseUrl(orca)
+    return getHeartbeat(base)
+  })
+  orca.panels.handle('alma.heartbeat.set', async input => {
+    const base = await baseUrl(orca)
+    return setHeartbeat(base, input)
   })
   // Alma's task boards: the list with counts, one board's cards, and a card's own writes.
   orca.panels.handle('alma.boards', async () => {

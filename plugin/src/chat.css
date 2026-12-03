@@ -773,6 +773,16 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
 .routine-run { display: flex; gap: 6px; align-items: baseline; padding: 3px 4px; border-radius: 5px; text-align: left; background: none; color: inherit; font-size: 10.5px; }
 .routine-run-time { flex: none; color: var(--muted); font-size: 10px; white-space: nowrap; }
 .routine-run-result { min-width: 0; overflow-wrap: anywhere; }
+/* Alma's autonomous heartbeat: a status line, the switch and schedule, and the read-only patrol. */
+.heartbeat-state { color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+.heartbeat-form { display: grid; gap: 6px; margin: 2px 0 4px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--canvas) 55%, transparent); }
+.heartbeat-switch { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
+.heartbeat-switch input { margin: 0; }
+.heartbeat-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.heartbeat-row .project-field { flex: 1 1 90px; }
+.heartbeat-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.heartbeat-meta { min-width: 0; color: var(--muted); font-size: 10.5px; overflow-wrap: anywhere; }
+.heartbeat-form .project-hint { margin: 0; }
 /* Swarms: herdr's availability and the roster, read-only. */
 .herdr-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 0 4px 4px; }
 .herdr-badge { padding: 1px 6px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: 10px; font-weight: 600; white-space: nowrap; }

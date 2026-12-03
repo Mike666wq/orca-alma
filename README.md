@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.58.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.59.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -887,6 +887,17 @@ rows in Alma's newest-first order and carries only the readable summary — neve
 output, message or job ids — and a missing or failed today read leaves the runs and approvals
 intact with an empty 今日.
 
+**心跳** sits under **例行** and shows Alma's own heartbeat service: whether it is running
+(`服务运行中` / `服务未运行`), whether it will tick (`已启用` / `已暂停`), when it last ticked, and
+the interval and active hours. One read — `GET /api/heartbeat/status` — becomes `alma.heartbeat`;
+the form's save posts only the fields the person changed to `PUT /api/heartbeat/config` and maps
+Alma's merged echo back. Alma validates nothing (it will persist a string or an out-of-range
+number), so the panel checks every value first — a boolean switch, an integer interval of 1–1440
+minutes, and hours 0–23 — and refuses locally before any request. Group patrol is drawn read-only
+(`群巡逻：… · 冷却 … 分 · 静默 … 分 · 每次最多 … 组`) and is never written by the panel. The read
+happens on open, on **↻** and after a save, never on the four-second poll, so a refresh cannot
+overwrite a form being typed into. A save changes Alma's real heartbeat schedule.
+
 ### Routines
 
 The same **编排** dialog lists Alma's cron jobs above the background runs, under **例行**. One
@@ -1566,6 +1577,18 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.59.0 — heartbeat
+
+- The **编排** dialog gains **心跳** under **例行**: whether Alma's heartbeat service is running,
+  whether it will tick, when it last ticked, and its interval and active hours. A new
+  `alma.heartbeat` read maps `GET /api/heartbeat/status`; a new `alma.heartbeat.set` writes
+  `PUT /api/heartbeat/config` with only the fields the person changed.
+- Alma validates nothing, so the panel checks the switch is a boolean, the interval an integer
+  from 1 to 1440 minutes, and the hours 0–23, and refuses locally before any request. Group
+  patrol is drawn read-only and never written.
+- The read runs on open, on **↻** and after a save, never on the four-second poll, so a refresh
+  cannot clobber a form being typed into. A save changes Alma's real heartbeat schedule.
 
 ### 0.58.0 — Alma's own day
 
@@ -3401,7 +3424,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0` and `v0.58.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0` and `v0.59.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

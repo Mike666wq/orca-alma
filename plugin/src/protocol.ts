@@ -255,6 +255,17 @@ export type AlmaRoutineRun = {
   threadId: string
 }
 export type AlmaRoutines = { jobs: AlmaRoutine[] }
+// Alma's autonomous heartbeat: whether the service is alive, when it last ticked, and the schedule
+// the person can change. Group patrol is drawn read-only and never written by the panel.
+export type AlmaHeartbeat = {
+  running: boolean
+  lastAt: number | null
+  enabled: boolean
+  intervalMinutes: number
+  activeHoursStart: number
+  activeHoursEnd: number
+  patrol: { enabled: boolean; cooldownMinutes: number; quietMinutes: number; maxGroupsPerTick: number }
+}
 // One block of a project's task graph: what Alma's plan mode would claim, work and review. The panel
 // draws it and offers the same writes, so the worker maps only what it shows and clamps the counters.
 export type AlmaPlanBlock = {
@@ -1046,6 +1057,12 @@ export type AlmaRequests = {
   'alma.routine.create': { input: { name: string; scheduleType: string; schedule: string; prompt: string; enabled?: boolean }; output: AlmaRoutine }
   'alma.routine.update': { input: { id: string; name?: string; scheduleType?: string; schedule?: string; prompt?: string; enabled?: boolean }; output: AlmaRoutine }
   'alma.routine.delete': { input: { id: string }; output: { id: string } }
+
+  // Alma's autonomous heartbeat. It loads on its own schedule — never from the four-second poll —
+  // so a refresh cannot overwrite a form the person is typing into. The write carries only the
+  // fields the person changed and never `groupPatrol`, which is Alma's own knob.
+  'alma.heartbeat': { input: Record<string, never>; output: AlmaHeartbeat }
+  'alma.heartbeat.set': { input: { enabled?: boolean; intervalMinutes?: number; activeHoursStart?: number; activeHoursEnd?: number }; output: AlmaHeartbeat }
 
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
   // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.

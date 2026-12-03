@@ -110,6 +110,10 @@ const state = {
     // empty id for a new routine. `routineRemove` is the row whose delete is armed by a first click.
     // The form's values live in its own inputs, so a failed save keeps exactly what was typed.
     routineEditing: null, routineFormError: '', routineSaving: false, routineRemove: '',
+    // Alma's autonomous heartbeat: its last read, the error or notice under the form, whether a save
+    // is in flight, and whether the person has typed since the last read. `heartbeatDirty` is what
+    // keeps the dialog's own re-render from overwriting a form in progress.
+    heartbeat: null, heartbeatError: '', heartbeatNotice: '', heartbeatSaving: false, heartbeatDirty: false,
     // Boards change slowly, so they load on open and on refresh only. `boardCards` caches one
     // board's cards by id, and `boardOpen` says which of them is expanded: collapsing a board keeps
     // its cards, so reopening it never asks Alma again. A new board is tied to the project chosen
@@ -6137,6 +6141,126 @@ async function loadRoutines({ quiet = false } = {}) {
   }
 }
 
+// Alma's heartbeat changes slowly too, so it is read on open, on the refresh button and after a
+// save — never from the four-second poll, which would clobber a form the person is typing into.
+async function loadHeartbeat({ quiet = false } = {}) {
+  const dialogState = state.orchestrationDialog
+  if (!quiet) {
+    dialogState.heartbeatError = ''
+    dialogState.heartbeatNotice = ''
+    renderHeartbeat()
+  }
+  try {
+    dialogState.heartbeat = await call('alma.heartbeat')
+    dialogState.heartbeatError = ''
+  } catch (error) {
+    dialogState.heartbeatError = errorText(error)
+  }
+  renderHeartbeat()
+}
+
+// The four controls are drawn from the last read only while the form is untouched and the field is
+// not focused, so a re-render can never overwrite what the person is typing.
+function renderHeartbeat() {
+  const dialogState = state.orchestrationDialog
+  const heartbeat = dialogState.heartbeat
+  const stateNode = $('heartbeat-state')
+  stateNode.textContent = heartbeat
+    ? `${heartbeat.running ? '服务运行中' : '服务未运行'} · ${heartbeat.enabled ? '已启用' : '已暂停'}`
+    : (dialogState.heartbeatError ? '' : '正在读取…')
+  const meta = $('heartbeat-meta')
+  const parts = []
+  if (heartbeat) {
+    parts.push(heartbeat.lastAt ? `上次触发：${formatMoment(heartbeat.lastAt)}` : '还没有触发过')
+    const patrol = heartbeat.patrol
+    parts.push(`群巡逻：${patrol.enabled ? '已启用' : '已关闭'} · 冷却 ${patrol.cooldownMinutes} 分 · 静默 ${patrol.quietMinutes} 分 · 每次最多 ${patrol.maxGroupsPerTick} 组`)
+  }
+  if (dialogState.heartbeatNotice) parts.push(dialogState.heartbeatNotice)
+  meta.textContent = parts.join(' · ')
+  const error = $('heartbeat-error')
+  error.textContent = dialogState.heartbeatError
+  error.hidden = !dialogState.heartbeatError
+  const ready = Boolean(heartbeat)
+  for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 'heartbeat-end']) {
+    $(id).disabled = !ready || dialogState.heartbeatSaving
+  }
+  const save = $('heartbeat-save')
+  save.disabled = !ready || dialogState.heartbeatSaving
+  save.textContent = dialogState.heartbeatSaving ? '保存中…' : '保存心跳'
+  if (!heartbeat || dialogState.heartbeatDirty) return
+  const fields = [
+    ['heartbeat-enabled', heartbeat.enabled],
+    ['heartbeat-interval', heartbeat.intervalMinutes],
+    ['heartbeat-start', heartbeat.activeHoursStart],
+    ['heartbeat-end', heartbeat.activeHoursEnd]
+  ]
+  for (const [id, value] of fields) {
+    const input = $(id)
+    if (input === document.activeElement) continue
+    if (input.type === 'checkbox') input.checked = value
+    else input.value = String(value)
+  }
+}
+
+// A save sends only the fields that differ from the last read. The same ranges the worker checks are
+// checked here first, so the form answers instantly and Alma's unvalidated PUT is never reached.
+async function saveHeartbeat() {
+  const dialogState = state.orchestrationDialog
+  if (dialogState.heartbeatSaving || !dialogState.heartbeat) return
+  dialogState.heartbeatError = ''
+  dialogState.heartbeatNotice = ''
+  const body = {}
+  try {
+    const enabled = $('heartbeat-enabled').checked
+    if (enabled !== dialogState.heartbeat.enabled) body.enabled = enabled
+    const intervalText = $('heartbeat-interval').value.trim()
+    if (intervalText) {
+      const interval = Number(intervalText)
+      if (!Number.isInteger(interval)) throw new Error('心跳间隔必须是整分钟')
+      if (interval < 1 || interval > 1440) throw new Error('心跳间隔需要在 1 到 1440 分钟之间')
+      if (interval !== dialogState.heartbeat.intervalMinutes) body.intervalMinutes = interval
+    }
+    for (const [id, key] of [['heartbeat-start', 'activeHoursStart'], ['heartbeat-end', 'activeHoursEnd']]) {
+      const text = $(id).value.trim()
+      if (!text) continue
+      const hour = Number(text)
+      if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new Error('生效小时需要在 0 到 23 之间')
+      if (hour !== dialogState.heartbeat[key]) body[key] = hour
+    }
+    if (!Object.keys(body).length) throw new Error('没有要保存的心跳设置')
+  } catch (error) {
+    dialogState.heartbeatError = errorText(error)
+    renderHeartbeat()
+    return
+  }
+  dialogState.heartbeatSaving = true
+  renderHeartbeat()
+  try {
+    dialogState.heartbeat = await call('alma.heartbeat.set', body)
+    dialogState.heartbeatError = ''
+    dialogState.heartbeatDirty = false
+    dialogState.heartbeatNotice = '已保存心跳设置'
+    // Re-read quietly so the form shows Alma's merged config, not just the echo it sent.
+    void loadHeartbeat({ quiet: true })
+  } catch (error) {
+    dialogState.heartbeatError = errorText(error)
+  } finally {
+    dialogState.heartbeatSaving = false
+    renderHeartbeat()
+  }
+}
+
+// Drop the last read and any dirty flag, so switching dialogs never keeps a stale heartbeat form.
+function resetHeartbeat() {
+  const dialogState = state.orchestrationDialog
+  dialogState.heartbeat = null
+  dialogState.heartbeatError = ''
+  dialogState.heartbeatNotice = ''
+  dialogState.heartbeatSaving = false
+  dialogState.heartbeatDirty = false
+  renderHeartbeat()
+}
+
 let orchestrationPoll = 0
 function stopOrchestrationPoll() {
   if (!orchestrationPoll) return
@@ -6175,6 +6299,7 @@ function openOrchestrationDialog() {
   dialogState.boardAddBusy = false
   resetBoardEdit()
   resetBoardWrites()
+  resetHeartbeat()
   dialogState.swarmError = ''
   dialogState.swarmOpen = {}
   dialogState.swarmDetails = {}
@@ -6190,6 +6315,7 @@ function openOrchestrationDialog() {
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
   void loadOrchestration()
   void loadRoutines()
+  void loadHeartbeat()
   void loadBoards()
   void loadSwarms()
   void loadHerdr()
@@ -8571,8 +8697,16 @@ promptsDialog.addEventListener('cancel', event => {
 })
 $('open-orchestration').onclick = openOrchestrationDialog
 $('routine-new').onclick = () => openRoutineForm()
+$('heartbeat-form').noValidate = true
+$('heartbeat-form').onsubmit = event => { event.preventDefault(); void saveHeartbeat() }
+for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 'heartbeat-end']) {
+  $(id).addEventListener('input', () => {
+    state.orchestrationDialog.heartbeatDirty = true
+    state.orchestrationDialog.heartbeatNotice = ''
+  })
+}
 $('close-orchestration').onclick = closeOrchestrationDialog
-$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadBoards(); void loadSwarms(); void loadHerdr() }
+$('orchestration-refresh').onclick = () => { void loadOrchestration(); void loadRoutines(); void loadHeartbeat(); void loadBoards(); void loadSwarms(); void loadHerdr() }
 $('herdr-new').onclick = openHerdrForm
 $('herdr-cancel').onclick = closeHerdrForm
 $('herdr-form').onsubmit = event => { event.preventDefault(); void launchHerdr() }

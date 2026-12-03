@@ -1213,6 +1213,26 @@ const shim = (mode, config = {}) => `(() => {
           }
         }
         if (name === 'alma.orchestration') return window.__smoke.orchestration
+        // Alma's heartbeat: the last read, and the writes the panel posts (with a fail flag that
+        // throws once so the refused-save path is exercised).
+        window.__smoke.heartbeat ||= {
+          running: true, lastAt: 1796268011128, enabled: false,
+          intervalMinutes: 30, activeHoursStart: 8, activeHoursEnd: 23,
+          patrol: { enabled: true, cooldownMinutes: 30, quietMinutes: 5, maxGroupsPerTick: 3 }
+        }
+        window.__smoke.heartbeatWrites ||= []
+        if (name === 'alma.heartbeat') return window.__smoke.heartbeat
+        if (name === 'alma.heartbeat.set') {
+          window.__smoke.heartbeatWrites.push(input)
+          if (window.__smoke.heartbeatFail) {
+            window.__smoke.heartbeatFail = false
+            throw new Error('烟雾测试：保存心跳失败')
+          }
+          for (const key of ['enabled', 'intervalMinutes', 'activeHoursStart', 'activeHoursEnd']) {
+            if (input?.[key] !== undefined) window.__smoke.heartbeat[key] = input[key]
+          }
+          return window.__smoke.heartbeat
+        }
         window.__smoke.routines ||= [
           { id: 'j1', name: '每日摘要', schedule: '0 9 * * *', scheduleType: 'cron', executionMode: 'agent', enabled: true, nextRunAt: 1800000000000, lastRunAt: 1700000000000, lastResult: '[Delivery Success]', runCount: 5, prompt: '总结今天的消息' },
           { id: 'j2', name: '周报', schedule: '0 18 * * 5', scheduleType: 'cron', executionMode: 'main', enabled: false, nextRunAt: null, lastRunAt: null, lastResult: '', runCount: 0, prompt: '' }
@@ -3476,6 +3496,37 @@ async function checkOrchestration() {
     const todayHidden = await page.waitForFunction(() => document.querySelector('#today-block')?.hidden === true
       || document.querySelector('#today-empty')?.hidden === false, null, { timeout: 5000 }).then(() => true, () => false)
     if (!todayHidden) return fail('the empty today block stayed visible')
+    // 心跳 draws Alma's service state and the read-only patrol, then saves only the field changed.
+    const heartbeatState = await page.waitForFunction(() => document.querySelector('#heartbeat-state')?.textContent === '服务运行中 · 已暂停', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heartbeatState) return fail(`the heartbeat state is ${await page.textContent('#heartbeat-state')}`)
+    const heartbeatMeta = await page.textContent('#heartbeat-meta')
+    if (!heartbeatMeta.includes('群巡逻：已启用') || !heartbeatMeta.includes('冷却 30 分')
+      || !heartbeatMeta.includes('静默 5 分') || !heartbeatMeta.includes('每次最多 3 组')) return fail(`the patrol meta is ${heartbeatMeta}`)
+    await page.fill('#heartbeat-interval', '45')
+    await page.click('#heartbeat-save')
+    const heartbeatSaved = await page.waitForFunction(() => (document.querySelector('#heartbeat-meta')?.textContent || '').includes('已保存心跳设置'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heartbeatSaved) return fail('the heartbeat save left no notice')
+    const heartbeatWrite = await page.evaluate(() => window.__smoke.heartbeatWrites.at(-1))
+    if (JSON.stringify(heartbeatWrite) !== JSON.stringify({ intervalMinutes: 45 })) return fail(`heartbeat save sent ${JSON.stringify(heartbeatWrite)}`)
+    if ((await page.evaluate(() => window.__smoke.heartbeat.intervalMinutes)) !== 45) return fail('the heartbeat did not update in Alma')
+    if ((await page.inputValue('#heartbeat-interval')) !== '45') return fail('the saved interval did not stay in the form')
+    // A refused save keeps the typed value and explains itself.
+    await page.evaluate(() => { window.__smoke.heartbeatFail = true })
+    await page.fill('#heartbeat-interval', '60')
+    await page.click('#heartbeat-save')
+    const heartbeatRefused = await page.waitForFunction(() => {
+      const error = document.querySelector('#heartbeat-error')
+      return error && !error.hidden && (error.textContent || '').includes('烟雾测试：保存心跳失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heartbeatRefused) return fail('a refused heartbeat save was not explained')
+    if ((await page.inputValue('#heartbeat-interval')) !== '60') return fail('a refused heartbeat save lost the typed value')
+    // An out-of-range interval is refused in the form and never reaches the worker.
+    const heartbeatWritesBefore = await page.evaluate(() => window.__smoke.heartbeatWrites.length)
+    await page.fill('#heartbeat-interval', '0')
+    await page.click('#heartbeat-save')
+    const heartbeatLocal = await page.waitForFunction(() => (document.querySelector('#heartbeat-error')?.textContent || '').includes('心跳间隔需要在 1 到 1440 分钟之间'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!heartbeatLocal) return fail('an out-of-range interval was not refused locally')
+    if ((await page.evaluate(() => window.__smoke.heartbeatWrites.length)) !== heartbeatWritesBefore) return fail('an out-of-range interval reached the worker')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
     console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker`)

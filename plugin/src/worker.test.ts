@@ -3313,6 +3313,83 @@ test('a routine write refreshes the catalog', async () => {
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.heartbeat reads the status, mapping exact booleans and every counter', async () => {
+  let reply: unknown = {
+    running: true,
+    lastHeartbeat: 1796268011128,
+    config: {
+      enabled: false,
+      intervalMinutes: 30,
+      activeHoursStart: 8,
+      activeHoursEnd: 23,
+      groupPatrol: { enabled: true, cooldownMinutes: 30, quietMinutes: 5, maxGroupsPerTick: 3 }
+    }
+  }
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\/heartbeat\/status$/, () => ok(reply)]])
+  assert.deepEqual(await entry.worker.request('alma.heartbeat', {}), {
+    running: true, lastAt: 1796268011128, enabled: false,
+    intervalMinutes: 30, activeHoursStart: 8, activeHoursEnd: 23,
+    patrol: { enabled: true, cooldownMinutes: 30, quietMinutes: 5, maxGroupsPerTick: 3 }
+  })
+  assert.equal(entry.calls.filter(call => call.method === 'GET' && call.path === '/api/heartbeat/status').length, 1)
+  // Only an exact `true` is a live service or an enabled heartbeat; a numeric string still counts.
+  reply = {
+    running: 'true',
+    lastHeartbeat: null,
+    config: { enabled: 1, intervalMinutes: '45', activeHoursStart: 9, activeHoursEnd: 21, groupPatrol: { enabled: false, cooldownMinutes: 10, quietMinutes: 2, maxGroupsPerTick: 4 } }
+  }
+  assert.deepEqual(await entry.worker.request('alma.heartbeat', {}), {
+    running: false, lastAt: null, enabled: false,
+    intervalMinutes: 45, activeHoursStart: 9, activeHoursEnd: 21,
+    patrol: { enabled: false, cooldownMinutes: 10, quietMinutes: 2, maxGroupsPerTick: 4 }
+  })
+  // A missing config cannot be drawn; a missing groupPatrol reads as an off patrol with zero counters.
+  reply = { running: true, config: { enabled: true, intervalMinutes: 30, activeHoursStart: 8, activeHoursEnd: 23 } }
+  assert.deepEqual((await entry.worker.request('alma.heartbeat', {})).patrol, { enabled: false, cooldownMinutes: 0, quietMinutes: 0, maxGroupsPerTick: 0 })
+  reply = { running: true }
+  assert.equal(await entry.worker.request('alma.heartbeat', {}).catch((error: Error) => error.message), 'Alma 返回的心跳配置无法读取')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.heartbeat.set validates locally and sends only the supplied fields', async () => {
+  const config = {
+    enabled: false,
+    intervalMinutes: 30,
+    activeHoursStart: 8,
+    activeHoursEnd: 23,
+    groupPatrol: { enabled: true, cooldownMinutes: 30, quietMinutes: 5, maxGroupsPerTick: 3 }
+  }
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^PUT \/api\/heartbeat\/config$/, body => {
+      Object.assign(config, body)
+      return ok({ running: true, lastHeartbeat: 1796268011128, config: { ...config } })
+    }]
+  ])
+  const saved = await entry.worker.request('alma.heartbeat.set', { intervalMinutes: 45 })
+  const writes = () => entry.calls.filter(call => call.method === 'PUT' && call.path === '/api/heartbeat/config')
+  assert.deepEqual(writes().map(call => call.body), [{ intervalMinutes: 45 }])
+  assert.equal(saved.intervalMinutes, 45)
+  assert.equal(saved.lastAt, 1796268011128)
+  // Only the changed switch is sent, and groupPatrol never crosses even when it is in the read.
+  const toggled = await entry.worker.request('alma.heartbeat.set', { enabled: true })
+  assert.deepEqual(writes().at(-1)!.body, { enabled: true })
+  assert.equal(toggled.enabled, true)
+  assert.ok(!('groupPatrol' in (writes().at(-1)!.body as object)))
+  const before = writes().length
+  const refusal = (input: Record<string, unknown>) => entry.worker.request('alma.heartbeat.set', bad<{ enabled?: boolean; intervalMinutes?: number; activeHoursStart?: number; activeHoursEnd?: number }>(input)).catch((error: Error) => error.message)
+  assert.equal(await refusal({ enabled: 'yes' }), '心跳开关必须是布尔值')
+  assert.equal(await refusal({ intervalMinutes: 0 }), '心跳间隔需要在 1 到 1440 分钟之间')
+  assert.equal(await refusal({ intervalMinutes: 1441 }), '心跳间隔需要在 1 到 1440 分钟之间')
+  assert.equal(await refusal({ intervalMinutes: 1.5 }), '心跳间隔必须是整分钟')
+  assert.equal(await refusal({ activeHoursStart: -1 }), '生效小时需要在 0 到 23 之间')
+  assert.equal(await refusal({ activeHoursEnd: 24 }), '生效小时需要在 0 到 23 之间')
+  assert.equal(await refusal({}), '没有要保存的心跳设置')
+  // None of those reached Alma.
+  assert.equal(writes().length, before)
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.boards maps counts, drops nameless rows and sorts by name then id', async () => {
   const entry = await mount([
     ...catalogRoutes(),
