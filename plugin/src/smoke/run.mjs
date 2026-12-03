@@ -1067,10 +1067,26 @@ try {
       await page.click('#herdr-cancel')
       await page.waitForSelector('#herdr-form', { state: 'hidden', timeout: 5000 })
     }
+    // The sleeping list is read on the same open, so its answer is already recorded: take the last
+    // one rather than waiting for a new read that this run never triggers (it wakes nothing).
+    await page.waitForFunction(() => document.querySelector('#herdr-sleeping') !== null, null, { timeout: 5000 })
+    const sleepingCall = [...(await state()).requests].reverse().find(entry => entry.name === 'alma.herdr.sleeping')
+    assert(sleepingCall?.ok, `alma.herdr.sleeping failed: ${sleepingCall?.error}`)
+    const asleep = Array.isArray(sleepingCall.result?.panes) ? sleepingCall.result.panes : []
+    const sleepingRows = await page.locator('#herdr-sleeping-list .herdr-sleeping-row').count()
+    assert(sleepingRows === asleep.length, `the dialog lists ${sleepingRows} of ${asleep.length} sleeping panes`)
+    const sleepingHead = (await page.textContent('#herdr-sleeping-head')) || ''
+    assert(sleepingHead === (asleep.length ? `休眠终端 · ${asleep.length} 个（唤醒会继续消耗该 agent 的额度）` : ''), `the sleeping head reads ${sleepingHead}`)
+    if (asleep.length) {
+      // The rows are read-only in this run: no wake is clicked, because it would resume a real agent.
+      const drawnSleeping = await page.locator('#herdr-sleeping-list .herdr-sleeping-agent').allTextContents()
+      assert(drawnSleeping.join() === asleep.map(pane => pane.agent).join(), 'the sleeping agents do not follow Alma')
+      assert(await page.locator('#herdr-sleeping-list .herdr-sleeping-wake').count() === asleep.length, 'a sleeping pane has no wake button')
+    }
     // The workspaces and the one screen are read-only in this run: no launch, key, command or other herdr route.
     const requests = (await state()).requests.map(entry => entry.name)
     const herdrRoutes = requests.filter(name => /^alma\.herdr\./.test(name))
-    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces' || name === 'alma.herdr.read' || name === 'alma.herdr.followTargets'), `an unexpected herdr route was sent: ${herdrRoutes.join(',')}`)
+    assert(herdrRoutes.every(name => name === 'alma.herdr.workspaces' || name === 'alma.herdr.read' || name === 'alma.herdr.followTargets' || name === 'alma.herdr.sleeping'), `an unexpected herdr route was sent: ${herdrRoutes.join(',')}`)
     assert(herdrRoutes.filter(name => name === 'alma.herdr.read').length === (chats ? 1 : 0), 'the screen was not read exactly once')
     // The follow form reads its eligible Alma conversations once, and only when it is actually shown.
     const followShown = chats > 0 && !!expected[0].chats[0].agent && !expected[0].chats[0].followed

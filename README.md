@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.62.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.63.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -51,7 +51,7 @@ contain Alma; it only talks to it.
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. **新建例程** adds one with a name, prompt, schedule and enabled switch; **编辑** reuses that form prefilled; **删除** takes two clicks. See [Routines](#routines). |
 | Boards | Rail footer **编排** → **看板** | Alma's task boards: each board's per-column counts and needs-you mark, board-level **＋ 新建看板** for the current project (parallel 0), **改名**, and a two-click **删除** (its cards and attachments go; running chats continue), plus its cards grouped by column with each card's agent, body and chat status, **查看** for the card's screen, a column picker to move it, a two-click **运行** to start it, **发送** to hand it more work, **编辑** to change its title and body, a two-click **删除** to remove it and **＋ 加卡片** to add one. See [Boards](#boards-看板). |
 | Swarms | Rail footer **编排** → **蜂群** | Alma's herdr swarms: whether herdr is online and which agents it can start, then each swarm's member, working, waiting, blocked and done counts. Expanding a swarm shows its members (name, role, state, agent/model, current activity, unread count and brief) and its newest board messages (`@author`, time, text, channel), with a **刷新** that re-reads only that swarm. An **在蜂群发言** box at the bottom posts a message as you, optionally to a channel, after a two-click confirmation. See [Swarms and herdr](#swarms-and-herdr-蜂群). |
-| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them: each workspace's folder, chat and free-pane counts, expanding to each pane's name, agent and status, plus **新建会话** to start a Claude, Codex or Pi chat with a task (optionally followed by a chosen Alma conversation), **查看** to read a chat's visible screen, a key row (Enter, Esc, Tab, arrows, Ctrl-C) that types into the terminal after a two-click confirmation, a composer to hand a chat with an agent its next task, a command box that runs a line in a bare-shell terminal, a form to answer a choice waiting on its screen and a follow form that hands the chat to Alma's personal agent under an Alma conversation the person picks. See [Herdr workspaces](#herdr-workspaces-终端会话). |
+| Herdr workspaces | Rail footer **编排** → **终端会话** | The herdr workspaces and the coding chats open in them, plus **休眠终端**: the panes Alma parked, each with its agent, folder and sleep time, and a two-click **唤醒** that resumes it. See [Herdr workspaces](#herdr-workspaces-终端会话). |
 | Skills | Thread menu **技能库** | Browsing Alma's skill library: search by name or description, see where each skill came from, read its markdown body, and switch it on or off. See [Skill library](#skill-library). |
 | Memories | Thread menu **记忆** | Alma's stored memories: a paged list with each memory's source, durability and tags, the embedding model status beside the search box, semantic search on Enter, and writing a new memory, editing or deleting one. See [Memories (记忆)](#memories-记忆). |
 | Recycle bin | Rail footer **回收站** | Alma's deleted conversations: each row's title, message count, deletion time and 30-day expiry, with **恢复** in one click and **永久删除** after a two-click warning, plus loading, empty, failure-and-retry states and a refresh. See [Recycle bin](#回收站-trash). |
@@ -1235,6 +1235,14 @@ chats open in them, from `GET /api/herdr/workspaces` (one worker answer,
   doing, and when Alma opened the workspace for that chat and no other chat is left, the
   workspace closes with it — the confirmation says which happened. Either way the chat leaves the
   roster behind the dialog.
+- **休眠终端**: under the roster, the panes Alma parked to save quota, from
+  `GET /api/herdr/sleeping` (`alma.herdr.sleeping`, at most 50). Each row shows the agent, the
+  pane's title, its folder and `休眠于 M/D HH:MM`; **唤醒** takes two clicks (the first arms it as
+  确认唤醒 for six seconds) and posts `POST /api/herdr/wake` with exactly `{pane}` through
+  `alma.herdr.wake`. Waking resumes a real agent and spends its quota, so nothing is retried
+  automatically; a woken pane moves back into its workspace and both lists re-read. A failed read
+  hides the rows and offers **重试**; a failed wake keeps the row and explains itself. The worker
+  never carries a pane's `agent_session`, `args` or `asleep` state.
 - **Nothing else writes**: there is no workspace button, no arbitrary RPC passthrough and no
   agent launch beyond **新建会话**. The worker builds no other herdr route. Reading a screen is
   read-only; keys and 运行命令 are the only controls that type into a pane, and both ask twice.
@@ -1634,6 +1642,18 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.63.0 — sleeping terminals
+
+- **终端会话** gains **休眠终端** under the roster: the panes Alma parked, read through
+  `alma.herdr.sleeping` (`GET /api/herdr/sleeping`, at most 50), each with its agent, title, folder
+  and `休眠于 M/D HH:MM`.
+- **唤醒** takes two clicks (the first arms it for six seconds) and posts `POST /api/herdr/wake`
+  with exactly `{pane}` through `alma.herdr.wake`. Waking resumes a real agent and spends its
+  quota, so nothing is retried automatically; a woken pane re-reads both the sleeping list and the
+  roster. A failed read hides the rows and offers **重试**; a failed wake keeps its row.
+- The worker bounds the agent, title and folder, caps the list at 50, and never carries a pane's
+  `agent_session`, `args` or `asleep` state.
 
 ### 0.62.0 — image gallery
 
@@ -3518,7 +3538,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0` and `v0.62.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0` and `v0.63.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
