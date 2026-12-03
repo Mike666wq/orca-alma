@@ -1337,6 +1337,55 @@ const shim = (mode, config = {}) => `(() => {
         // An empty orchestration read is what a first paint or a failed read looks like; the 总览
         // strip must draw every tile as — rather than claim a zero it does not know.
         if (name === 'alma.orchestration') return window.__smoke.orchestrationEmpty ? null : window.__smoke.orchestration
+        // The three 总览 counters are their own read. Each source can be failed independently through
+        // 'overviewFails', so the tiles can prove a failed source reads — and still navigates.
+        window.__smoke.overview ||= {
+          loops: { known: true, count: 2 },
+          subagents: { known: true, running: 2, tasks: [
+            { id: 'task-1', description: '整理发布清单', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 12 },
+            { id: 'task-2', description: '审查文档', status: 'running', model: 'p:m1', type: 'subagent', runMinutes: 3 }
+          ] },
+          mcp: { known: true, connected: 1, configured: 2 }
+        }
+        window.__smoke.overviewFails ||= {}
+        window.__smoke.overviewReads ||= 0
+        if (name === 'alma.overview') {
+          window.__smoke.overviewReads += 1
+          if (window.__smoke.overviewThrows) {
+            window.__smoke.overviewThrows = false
+            throw new Error('烟雾测试：总览读取失败')
+          }
+          const overview = window.__smoke.overview
+          const fails = window.__smoke.overviewFails
+          return {
+            loops: fails.loops ? { known: false } : { ...overview.loops },
+            subagents: fails.subagents ? { known: false } : { ...overview.subagents, tasks: overview.subagents.tasks.map(task => ({ ...task })) },
+            mcp: fails.mcp ? { known: false } : { ...overview.mcp }
+          }
+        }
+        // The 循环 and MCP tiles end 编排 and open those dialogs, so this mode answers their reads too.
+        if (name === 'alma.loops') return { loops: [
+          { threadId: 't-loop-1', title: '发布检查', prompt: '检查构建并汇报', intervalMs: 1800000, interval: '30m', iterations: 3, startedAt: 1700000000000, lastFiredAt: 1700001800000, nextAt: 1700003600000 },
+          { threadId: 't-loop-2', title: '每日总结', prompt: '汇总今天的消息', intervalMs: 86400000, interval: '1d', iterations: 1, startedAt: 1700000000000, lastFiredAt: null, nextAt: 1700086400000 }
+        ] }
+        if (name === 'alma.mcp.servers') return {
+          servers: [
+            { id: 'computer-use', name: 'computer-use', transport: 'stdio', connected: true, status: 'connected', tools: 1, resources: 0, error: '', updatedAt: 1700000000000 },
+            { id: 'remote-search', name: 'remote-search', transport: 'http', connected: false, status: 'disconnected', tools: 0, resources: 0, error: '', updatedAt: null }
+          ],
+          tools: [{ server: 'computer-use', name: 'screenshot', description: '截取当前屏幕' }],
+          resources: []
+        }
+        // The 查看 row opens the existing task inspector; a running task hides 继续任务.
+        if (name === 'alma.agents.task') return {
+          task: {
+            id: input?.taskId, description: input?.taskId === 'task-2' ? '审查文档' : '整理发布清单',
+            prompt: '第一行\\n第二行', type: 'subagent', model: 'p:m1', status: 'running', result: '',
+            createdAt: 1700000000000, updatedAt: 1700003600000
+          },
+          messages: [],
+          truncated: false
+        }
         // The 总览 strip reads each section's own state, so this mode answers those reads too. The
         // numbers here are the ones the orchestration dialog's tests already assert.
         window.__smoke.swarms ||= {
@@ -3600,10 +3649,12 @@ async function checkOrchestration() {
     const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open
       && document.querySelectorAll('#runs-list .run-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the runs did not load into the dialog')
-    // 总览 draws one tile per section, in a fixed order, from the state each section already holds.
-    const overviewReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 8
-      && !document.querySelector('#overview-strip .overview-tile:nth-child(8)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
-    if (!overviewReady) return fail('the overview strip did not draw eight tiles')
+    // 总览 draws one tile per section or detail entry, in a fixed order, from the state each read
+    // already holds.
+    const overviewReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 11
+      && document.querySelector('#overview-strip .overview-tile[data-section="loops-dialog"] .overview-count')?.textContent === '2'
+      && !document.querySelector('#overview-strip .overview-tile:nth-child(11)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!overviewReady) return fail('the overview strip did not draw eleven tiles')
     const tiles = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => ({
       section: node.dataset.section,
       count: node.querySelector('.overview-count')?.textContent,
@@ -3613,7 +3664,10 @@ async function checkOrchestration() {
     const expectedTiles = [
       { section: 'runs-block', count: '1', label: '运行中', note: '' },
       { section: 'personal-approvals-block', count: '1', label: '等待批准', note: '' },
-      { section: 'today-block', count: '1', label: '今日失败', note: '' },
+      { section: 'today-block', count: '1', label: '需处理', note: '近 7 天' },
+      { section: 'loops-dialog', count: '2', label: '循环', note: '' },
+      { section: 'agents-block', count: '2', label: '子代理', note: '' },
+      { section: 'mcp-dialog', count: '1', label: 'MCP', note: '共 2 个' },
       { section: 'routine-block', count: '1', label: '例程', note: '共 2 条' },
       { section: 'swarm-block', count: '2', label: '蜂群', note: '在线' },
       { section: 'boards-block', count: '2', label: '看板', note: '' },
@@ -3631,7 +3685,62 @@ async function checkOrchestration() {
       const heading = document.querySelector('#today-block h3.usage-heading')
       return document.activeElement === heading && document.querySelector('#today-block').contains(heading)
     })
-    if (!todayFocused) return fail('the 今日失败 tile did not focus the today heading')
+    if (!todayFocused) return fail('the 需处理 tile did not focus the today heading')
+    // A refresh that homed the focused tile must put focus back on it after the strip is rebuilt.
+    await page.focus('#overview-strip .overview-tile[data-section="runs-block"]')
+    await page.evaluate(() => document.getElementById('orchestration-refresh').click())
+    const focusKept = await page.waitForFunction(() => document.activeElement?.dataset?.focusKey === 'overview:runs-block', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!focusKept) return fail('a refresh dropped focus from the overview tile')
+    // 子代理 jumps inside 编排: the bounded running rows come from alma.overview, and 查看 opens the
+    // same task inspector the Agents view uses.
+    await page.click('#overview-strip .overview-tile[data-section="agents-block"]')
+    const agentsFocused = await page.evaluate(() => document.activeElement === document.querySelector('#agents-block h3.usage-heading'))
+    if (!agentsFocused) return fail('the 子代理 tile did not focus the agents heading')
+    const agentRows = await page.$$eval('#agents-running .agent-row', nodes => nodes.map(node => ({
+      name: node.querySelector('.agent-name')?.textContent,
+      meta: node.querySelector('.agent-meta')?.textContent,
+      badge: node.querySelector('.agent-badge')?.textContent,
+      view: node.querySelector('.agents-overview-open')?.textContent
+    })))
+    if (JSON.stringify(agentRows) !== JSON.stringify([
+      { name: '整理发布清单', meta: 'subagent · p:m1 · 已运行 12 分钟', badge: 'running', view: '查看' },
+      { name: '审查文档', meta: 'subagent · p:m1 · 已运行 3 分钟', badge: 'running', view: '查看' }
+    ])) return fail(`the subagent rows are ${JSON.stringify(agentRows)}`)
+    if ((await page.textContent('#agents-status')) !== '2 个运行中') return fail('the agents status does not count the running tasks')
+    const agentView = page.locator('#agents-running .agent-row', { hasText: '审查文档' }).locator('.agents-overview-open')
+    await agentView.click()
+    const taskOpen = await page.waitForFunction(() => document.querySelector('#agent-task-dialog')?.open
+      && document.querySelector('#agent-task-title')?.textContent === 'task-2', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!taskOpen) return fail('the subagent 查看 did not open its task')
+    await page.setViewportSize({ width: 320, height: 760 })
+    const taskFits = await page.evaluate(() => {
+      const box = document.querySelector('#agent-task-dialog').getBoundingClientRect()
+      return document.documentElement.scrollWidth <= document.documentElement.clientWidth && box.right <= document.documentElement.clientWidth
+    })
+    if (!taskFits) return fail('the subagent detail dialog does not fit a 320px frame')
+    await page.setViewportSize({ width: 420, height: 760 })
+    await page.click('#agent-task-close')
+    const agentFocusReturned = await page.evaluate(() => document.activeElement?.dataset?.focusKey === 'agents-task:task-2')
+    if (!agentFocusReturned) return fail('closing the task inspector did not return focus to its 查看 button')
+    // A failed 总览 source reads —, and the detail entry points stay usable: navigation is never
+    // gated on a count the panel does not know.
+    await page.evaluate(() => { window.__smoke.overviewFails = { loops: true, subagents: true, mcp: true } })
+    await page.evaluate(() => document.getElementById('orchestration-refresh').click())
+    const failedSources = await page.waitForFunction(() => {
+      const count = section => document.querySelector(`#overview-strip .overview-tile[data-section="${section}"] .overview-count`)?.textContent
+      return count('loops-dialog') === '—' && count('agents-block') === '—' && count('mcp-dialog') === '—'
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!failedSources) return fail('a failed overview source did not read —')
+    const entryTilesUsable = await page.$$eval(
+      '#overview-strip .overview-tile[data-section="loops-dialog"], #overview-strip .overview-tile[data-section="agents-block"], #overview-strip .overview-tile[data-section="mcp-dialog"]',
+      nodes => nodes.map(node => !node.disabled)
+    )
+    if (!entryTilesUsable.every(Boolean)) return fail('an unknown detail count disabled its entry point')
+    // Restore the sources so the jump checks below read real counts.
+    await page.evaluate(() => { window.__smoke.overviewFails = {} })
+    await page.evaluate(() => document.getElementById('orchestration-refresh').click())
+    const restored = await page.waitForFunction(() => document.querySelector('#overview-strip .overview-tile[data-section="loops-dialog"] .overview-count')?.textContent === '2', null, { timeout: 5000 }).then(() => true, () => false)
+    if (!restored) return fail('the overview sources did not recover after a refresh')
     // 休眠终端 sits under the roster: both rows name their agent, cwd and sleep time, the first click
     // only arms, the second wakes exactly that pane, and the woken row goes with a fresh read.
     const sleepingReady = await page.waitForFunction(() => document.querySelectorAll('#herdr-sleeping-list .herdr-sleeping-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
@@ -3771,6 +3880,10 @@ async function checkOrchestration() {
     const todayHidden = await page.waitForFunction(() => document.querySelector('#today-block')?.hidden === true
       || document.querySelector('#today-empty')?.hidden === false, null, { timeout: 5000 }).then(() => true, () => false)
     if (!todayHidden) return fail('the empty today block stayed visible')
+    // With nothing to report the block is hidden, so the 需处理 tile must not jump into a hidden
+    // section: it reads 0 and is disabled rather than offering a dead target.
+    const emptyTodayTile = await page.$eval('#overview-strip .overview-tile[data-section="today-block"]', node => ({ count: node.querySelector('.overview-count')?.textContent, disabled: node.disabled }))
+    if (emptyTodayTile.count !== '0' || !emptyTodayTile.disabled) return fail(`the 需处理 tile after an empty day is ${JSON.stringify(emptyTodayTile)}`)
     // 心跳 draws Alma's service state and the read-only patrol, then saves only the field changed.
     const heartbeatState = await page.waitForFunction(() => document.querySelector('#heartbeat-state')?.textContent === '服务运行中 · 已暂停', null, { timeout: 5000 }).then(() => true, () => false)
     if (!heartbeatState) return fail(`the heartbeat state is ${await page.textContent('#heartbeat-state')}`)
@@ -3804,19 +3917,72 @@ async function checkOrchestration() {
     if ((await page.evaluate(() => window.__smoke.heartbeatWrites.length)) !== heartbeatWritesBefore) return fail('an out-of-range interval reached the worker')
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
+    // 循环 and MCP are detail handoffs: each ends 编排 first, so the detail dialog is never stacked
+    // under a still-open modal.
+    const reopen = async () => {
+      await page.evaluate(() => document.getElementById('open-orchestration').click())
+      return page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open
+        && document.querySelectorAll('#overview-strip .overview-tile').length === 11
+        && document.querySelector('#overview-strip .overview-tile[data-section="loops-dialog"] .overview-count')?.textContent === '2', null, { timeout: 5000 }).then(() => true, () => false)
+    }
+    if (!(await reopen())) return fail('编排 did not reopen for the detail jump')
+    await page.click('#overview-strip .overview-tile[data-section="loops-dialog"]')
+    const loopsJump = await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open
+      && document.querySelector('#loops-dialog')?.open
+      && document.activeElement === document.querySelector('#close-loops')
+      && document.querySelectorAll('#loops-list .loops-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!loopsJump) return fail('the 循环 tile did not replace 编排 with the loops dialog')
+    for (const width of [420, 320]) {
+      await page.setViewportSize({ width, height: 760 })
+      const fits = await page.evaluate(() => {
+        const box = document.querySelector('#loops-dialog').getBoundingClientRect()
+        return document.documentElement.scrollWidth <= document.documentElement.clientWidth && box.left >= 0 && box.right <= document.documentElement.clientWidth
+      })
+      if (!fits) return fail(`the loops detail dialog does not fit ${width}px`)
+    }
+    await page.click('#close-loops')
+    if (await page.locator('#loops-dialog[open]').count()) return fail('the loops dialog did not close')
+    await page.setViewportSize({ width: 420, height: 760 })
+    if (!(await reopen())) return fail('编排 did not reopen after the loops jump')
+    await page.click('#overview-strip .overview-tile[data-section="mcp-dialog"]')
+    const mcpJump = await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open
+      && document.querySelector('#mcp-dialog')?.open
+      && document.activeElement === document.querySelector('#close-mcp')
+      && document.querySelectorAll('#mcp-list .mcp-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!mcpJump) return fail('the MCP tile did not replace 编排 with the MCP dialog')
+    for (const width of [420, 320]) {
+      await page.setViewportSize({ width, height: 760 })
+      const fits = await page.evaluate(() => {
+        const box = document.querySelector('#mcp-dialog').getBoundingClientRect()
+        return document.documentElement.scrollWidth <= document.documentElement.clientWidth && box.left >= 0 && box.right <= document.documentElement.clientWidth
+      })
+      if (!fits) return fail(`the MCP detail dialog does not fit ${width}px`)
+    }
+    await page.click('#close-mcp')
+    if (await page.locator('#mcp-dialog[open]').count()) return fail('the MCP dialog did not close')
+    await page.setViewportSize({ width: 420, height: 760 })
     // A reload whose orchestration read is empty still draws the strip: the counts it does not know
     // read —, those tiles are disabled, and the page throws nothing.
     await page.goto(`${origin}/chat.html?mode=orchestration&emptyOrchestration=1`, { waitUntil: 'load' })
     await page.evaluate(() => window.__smoke.pushCatalog([], []))
+    await page.evaluate(() => { window.__smoke.overviewFails = { loops: true, subagents: true, mcp: true } })
     await page.click('#show-explorer')
     await page.click('#open-orchestration')
-    const emptyReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 8
-      && !document.querySelector('#overview-strip .overview-tile:nth-child(8)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
+    const emptyReady = await page.waitForFunction(() => document.querySelectorAll('#overview-strip .overview-tile').length === 11
+      && !document.querySelector('#overview-strip .overview-tile:nth-child(11)')?.disabled, null, { timeout: 5000 }).then(() => true, () => false)
     if (!emptyReady) return fail('the overview strip did not draw without an orchestration read')
     const emptyCounts = await page.$$eval('#overview-strip .overview-tile', nodes => nodes.map(node => [node.querySelector('.overview-count')?.textContent, node.disabled]))
     if (emptyCounts[0][0] !== '—' || !emptyCounts[0][1] || emptyCounts[1][0] !== '—' || !emptyCounts[1][1] || emptyCounts[2][0] !== '—' || !emptyCounts[2][1]) return fail(`an unread tile does not read — and disable: ${JSON.stringify(emptyCounts)}`)
-    await page.click('#close-orchestration')
-    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker; 总览 draws eight tiles, jumps to a section and reads — when a read is missing`)
+    // The detail entry points stay enabled even when their count is unknown, and the MCP tile still
+    // opens its dialog.
+    if (emptyCounts[3][0] !== '—' || emptyCounts[3][1] || emptyCounts[4][0] !== '—' || emptyCounts[4][1] || emptyCounts[5][0] !== '—' || emptyCounts[5][1]) return fail(`an unknown detail tile was disabled: ${JSON.stringify(emptyCounts.slice(3, 6))}`)
+    await page.click('#overview-strip .overview-tile[data-section="mcp-dialog"]')
+    const unknownMcpJump = await page.waitForFunction(() => !document.querySelector('#orchestration-dialog')?.open
+      && document.querySelector('#mcp-dialog')?.open
+      && document.querySelectorAll('#mcp-list .mcp-row').length === 2, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!unknownMcpJump) return fail('an unknown MCP count blocked its detail dialog')
+    await page.click('#close-mcp')
+    console.log(`ok    ${label}: summary, dispatch, steer, two-click stop, approval and open-thread reach the worker; 总览 draws eleven tiles, keeps focus across a refresh, jumps to 子代理 and hands 循环/MCP off to their dialogs, and reads — without disabling those entry points`)
   } finally {
     if (errors.length) {
       failed = true

@@ -131,6 +131,18 @@ export type AlmaAgents = {
   completed: number
   failed: number
 }
+// The 总览 counters for the three background surfaces 编排 does not already own. Each source is read
+// on its own, so one failing store leaves only that source `unknown` rather than zero. Subagent rows
+// reuse the Agents view's bounded mapping; loops and MCP carry counters only, never a loop prompt or
+// a server's connection config.
+export type AlmaOverviewLoops = { known: true; count: number } | { known: false }
+export type AlmaOverviewSubagents = { known: true; running: number; tasks: AlmaAgentTask[] } | { known: false }
+export type AlmaOverviewMcp = { known: true; connected: number; configured: number } | { known: false }
+export type AlmaOverview = {
+  loops: AlmaOverviewLoops
+  subagents: AlmaOverviewSubagents
+  mcp: AlmaOverviewMcp
+}
 // One task's detail: its prompt, result and the last messages of its conversation. Alma already cuts
 // the prompt to 1000 characters and each message to 2000; the worker bounds them again and keeps only
 // the last 60 messages, so `truncated` says Alma sent more than that.
@@ -1130,6 +1142,10 @@ export type AlmaRequests = {
   // Alma as a background agent: what it is running, what it waits to be allowed, and how much of
   // today's budget it has used.
   'alma.orchestration': { input: Record<string, never>; output: AlmaOrchestration }
+  // Read-only: the three independent 总览 counters. Each source is its own GET; a failed or
+  // unmappable source answers `known: false`, never a zero. No loop prompt, subagent conversation or
+  // MCP connection config crosses.
+  'alma.overview': { input: Record<string, never>; output: AlmaOverview }
   // Hand a task to Alma's personal runtime; it runs in the background and reports to its own thread.
   'alma.personal.dispatch': { input: { title?: string; task: string; model?: string }; output: AlmaPersonalRun }
   // Stop one running run (Alma also has a stop-all, which the panel does not offer).

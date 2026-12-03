@@ -601,6 +601,14 @@
         </details>
         <div id="today-empty" class="nav-empty" hidden>Alma 今天还没有自己运行过任务。</div>
       </section>
+      <section id="agents-block">
+        <div class="herdr-head">
+          <h3 class="usage-heading" id="agents-heading">子代理</h3>
+          <span id="agents-status" class="agents-overview-status"></span>
+        </div>
+        <div id="agents-running" class="agent-list agents-overview-list" role="list" aria-live="polite"></div>
+        <div id="agents-error" class="dialog-error" role="alert" hidden></div>
+      </section>
       <section id="personal-approvals-block" hidden>
         <h3 class="usage-heading">等待批准</h3>
         <div id="personal-approvals" class="personal-approvals" role="list" aria-live="polite"></div>
