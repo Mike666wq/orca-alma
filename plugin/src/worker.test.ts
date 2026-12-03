@@ -3390,6 +3390,112 @@ test('alma.heartbeat.set validates locally and sends only the supplied fields', 
   assert.deepEqual(entry.worker.refusals, [])
 })
 
+test('alma.connections maps all nine integrations in order and keeps paths, ids and secrets out', async () => {
+  const reply: Record<string, unknown> = {
+    github: { isInstalled: true, isAuthenticated: true, username: 'u'.repeat(200), token: 'SECRET_github_token' },
+    feishu: { running: true, startedAt: '2026-12-03T00:00:00.000Z', lastEventTime: '2026-12-03T00:01:00.000Z', logFile: '/tmp/SECRET_feishu.log', bridgeLogFile: '/tmp/SECRET_bridge.log' },
+    telegram: { channels: [{ id: 'SECRET_channel_id', title: 'SECRET_channel' }] },
+    discord: { servers: [{ id: 'SECRET_server_id', name: 'SECRET_server' }] },
+    email: [{ id: 'SECRET_account_id', address: 'SECRET@example.com' }],
+    cloudSync: { enabled: true, syncDir: '/tmp/SECRET_sync', lastSnapshotAt: '2026-12-03T00:00:00.000Z' },
+    claude: { authenticated: true, tokenValid: true, token: 'SECRET_claude_token' },
+    copilot: { authenticated: true, accounts: [{ id: 'SECRET_copilot_account', login: 'SECRET_login' }] },
+    computers: { computers: [{ id: 'SECRET_computer_id', name: 'SECRET_computer' }] }
+  }
+  let refuseGithub = false
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/github\/status$/, () => {
+      if (refuseGithub) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+      return ok(reply.github)
+    }],
+    [/^GET \/api\/feishu\/status$/, () => ok(reply.feishu)],
+    [/^GET \/api\/channels\/telegram$/, () => ok(reply.telegram)],
+    [/^GET \/api\/discord\/servers$/, () => ok(reply.discord)],
+    [/^GET \/api\/email\/accounts$/, () => ok(reply.email)],
+    [/^GET \/api\/cloud-sync\/state$/, () => ok(reply.cloudSync)],
+    [/^GET \/api\/claude-subscription\/status$/, () => ok(reply.claude)],
+    [/^GET \/api\/copilot\/accounts$/, () => ok(reply.copilot)],
+    [/^GET \/api\/herdr\/computers$/, () => ok(reply.computers)]
+  ])
+  const first = await entry.worker.request('alma.connections', {})
+  assert.deepEqual(first.items, [
+    { key: 'github', label: 'GitHub', available: true, ok: true, state: '已连接', detail: 'u'.repeat(120), count: null },
+    { key: 'feishu', label: '飞书', available: true, ok: true, state: '运行中', detail: '已启动', count: null },
+    { key: 'telegram', label: 'Telegram', available: true, ok: true, state: '已配置', detail: '1 个频道', count: 1 },
+    { key: 'discord', label: 'Discord', available: true, ok: true, state: '已连接', detail: '1 个服务器', count: 1 },
+    { key: 'email', label: '邮件', available: true, ok: true, state: '已配置', detail: '1 个账号', count: 1 },
+    { key: 'cloudSync', label: '云同步', available: true, ok: true, state: '已启用', detail: '最近快照', count: null },
+    { key: 'claude', label: 'Claude 订阅', available: true, ok: true, state: '已登录', detail: '令牌有效', count: null },
+    { key: 'copilot', label: 'Copilot', available: true, ok: true, state: '已登录', detail: '1 个账号', count: 1 },
+    { key: 'computers', label: '远程电脑', available: true, ok: true, state: '已配对', detail: '1 台', count: 1 }
+  ])
+  // Every surface is read exactly once, in one fan-out.
+  for (const path of [
+    '/api/github/status', '/api/feishu/status', '/api/channels/telegram', '/api/discord/servers',
+    '/api/email/accounts', '/api/cloud-sync/state', '/api/claude-subscription/status',
+    '/api/copilot/accounts', '/api/herdr/computers'
+  ]) assert.equal(entry.calls.filter(call => call.method === 'GET' && call.path === path).length, 1)
+  // An empty list is still an available row with a zero count, never a failure.
+  reply.telegram = { channels: [] }
+  reply.discord = { servers: [] }
+  reply.email = []
+  reply.copilot = { authenticated: false, accounts: [] }
+  reply.computers = { computers: [] }
+  const empty = await entry.worker.request('alma.connections', {})
+  const emptyByKey = Object.fromEntries(empty.items.map(item => [item.key, item]))
+  for (const key of ['telegram', 'discord', 'email', 'copilot', 'computers']) {
+    assert.equal(emptyByKey[key].available, true)
+    assert.equal(emptyByKey[key].ok, false)
+    assert.equal(emptyByKey[key].count, 0)
+  }
+  assert.equal(emptyByKey.telegram.state, '未配置')
+  assert.equal(emptyByKey.telegram.detail, '0 个频道')
+  assert.equal(emptyByKey.discord.state, '未连接')
+  assert.equal(emptyByKey.discord.detail, '0 个服务器')
+  assert.equal(emptyByKey.email.state, '未配置')
+  assert.equal(emptyByKey.email.detail, '0 个账号')
+  assert.equal(emptyByKey.copilot.state, '未登录')
+  assert.equal(emptyByKey.computers.state, '未配对')
+  assert.equal(emptyByKey.computers.detail, '0 台')
+  // A failed endpoint keeps its row and Alma's own message; the other eight still answer.
+  refuseGithub = true
+  const failed = await entry.worker.request('alma.connections', {})
+  assert.equal(failed.items.length, 9)
+  assert.deepEqual(failed.items[0], {
+    key: 'github', label: 'GitHub', available: false, ok: null, state: '不可用',
+    detail: '无法连接 Alma（http://alma.test），请确认 Alma 正在运行', count: null
+  })
+  assert.equal(failed.items[1].available, true)
+  // No path, token, account id or e-mail address crossed in any of the three reads.
+  const wire = JSON.stringify([first, empty, failed])
+  for (const forbidden of ['SECRET', 'syncDir', 'logFile', 'bridgeLogFile', '@example.com', 'tokenValid', 'token']) {
+    assert.ok(!wire.includes(forbidden), `the panel read leaked ${forbidden}`)
+  }
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.connections answers nine unavailable rows when every service refuses', async () => {
+  const refused = () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }) }
+  const entry = await mount([...catalogRoutes(), [/^GET \/api\//, refused]])
+  const result = await entry.worker.request('alma.connections', {})
+  assert.equal(result.items.length, 9)
+  assert.deepEqual(result.items.map(item => [item.key, item.available, item.ok, item.state]), [
+    ['github', false, null, '不可用'],
+    ['feishu', false, null, '不可用'],
+    ['telegram', false, null, '不可用'],
+    ['discord', false, null, '不可用'],
+    ['email', false, null, '不可用'],
+    ['cloudSync', false, null, '不可用'],
+    ['claude', false, null, '不可用'],
+    ['copilot', false, null, '不可用'],
+    ['computers', false, null, '不可用']
+  ])
+  assert.ok(result.items.every(item => item.detail === '无法连接 Alma（http://alma.test），请确认 Alma 正在运行'))
+  assert.ok(result.items.every(item => item.count === null))
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
 test('alma.boards maps counts, drops nameless rows and sorts by name then id', async () => {
   const entry = await mount([
     ...catalogRoutes(),

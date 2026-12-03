@@ -17,6 +17,7 @@ const trashDialog = $('trash-dialog')
 const loopsDialog = $('loops-dialog')
 const mcpDialog = $('mcp-dialog')
 const providersDialog = $('providers-dialog')
+const connectionsDialog = $('connections-dialog')
 const rearviewDialog = $('rearview-dialog')
 const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
@@ -85,6 +86,10 @@ const state = {
   // cached. `open` maps a provider id to whether its cached model list is expanded; the models
   // arrived with the same read, so expanding never asks Alma again.
   providers: { list: [], loading: false, error: '', open: {} },
+  // Alma's integration connections (GitHub, chat channels, mail, sync, subscriptions, remote
+  // computers), read on every open and refresh, never cached. The rows carry a state word, a short
+  // detail and a count only; no path, account id, token or address ever reached the panel.
+  connections: { open: false, data: null, loading: false, error: '' },
   // Alma's rearview ledger: its counts and milestones, the whole ledger's totals, and the newest
   // turns it recorded. Read on every open and refresh, never cached. The rows hold no text from the
   // turn, only the fixed waypoints and marks.
@@ -2602,6 +2607,91 @@ function closeProvidersDialog() {
   state.providers.open = {}
   providersDialog.close()
   $('open-providers').focus()
+}
+
+// Alma's integrations, read-only. The worker fans out to every service itself, so one row can read
+// 不可用 while the rest stay useful. A row shows its state word, a short detail and, when the
+// surface has a list, its count; every string is drawn through textContent.
+function connectionRow(item) {
+  const row = make('article', '', 'connection-row')
+  row.setAttribute('role', 'listitem')
+  row.dataset.connectionKey = item.key
+  const head = make('div', '', 'connection-head')
+  const badge = make('span', item.state, 'connection-badge')
+  if (item.ok === true) badge.classList.add('ok')
+  else if (item.ok === false) badge.classList.add('off')
+  head.append(make('b', item.label), badge)
+  row.append(head)
+  const meta = make('div', '', 'connection-meta')
+  if (item.detail) meta.append(make('span', item.detail))
+  if (item.count !== null) meta.append(make('span', String(item.count), 'connection-count'))
+  if (meta.childElementCount) row.append(meta)
+  return row
+}
+
+function renderConnections() {
+  const dialogState = state.connections
+  const items = Array.isArray(dialogState.data) ? dialogState.data : []
+  const count = items.length
+  const ok = items.filter(item => item.ok === true).length
+  $('connections-summary').textContent = dialogState.loading
+    ? '正在读取…'
+    : dialogState.error && !count ? '读取失败'
+    : count ? `${count} 项连接 · ${ok} 个正常` : 'Alma 还没有返回连接状态'
+  const error = $('connections-error')
+  error.hidden = !dialogState.error
+  error.replaceChildren()
+  if (dialogState.error) {
+    error.append(make('span', dialogState.error), button('重试', 'connection-retry', () => void refreshConnections()))
+  }
+  const list = $('connections-list')
+  if (dialogState.loading) {
+    list.replaceChildren(make('div', '正在读取连接状态…', 'nav-empty'))
+    return
+  }
+  if (!count) {
+    list.replaceChildren(...(dialogState.error ? [] : [make('div', 'Alma 还没有返回连接状态', 'nav-empty')]))
+    return
+  }
+  list.replaceChildren(...items.map(connectionRow))
+}
+
+async function refreshConnections() {
+  const dialogState = state.connections
+  dialogState.loading = true
+  dialogState.error = ''
+  renderConnections()
+  try {
+    const result = await call('alma.connections')
+    if (!Array.isArray(result?.items)) throw new Error('Alma 返回的连接状态无法读取')
+    dialogState.data = result.items
+  } catch (error) {
+    dialogState.data = null
+    dialogState.error = `读取连接状态失败：${errorText(error)}`
+  }
+  dialogState.loading = false
+  if (!connectionsDialog.open) return
+  renderConnections()
+}
+
+function openConnectionsDialog() {
+  state.connections.data = null
+  state.connections.loading = false
+  state.connections.error = ''
+  state.connections.open = true
+  renderConnections()
+  if (!connectionsDialog.open) connectionsDialog.showModal()
+  $('close-connections').focus()
+  void refreshConnections()
+}
+
+function closeConnectionsDialog() {
+  state.connections.data = null
+  state.connections.loading = false
+  state.connections.error = ''
+  state.connections.open = false
+  connectionsDialog.close()
+  $('open-connections').focus()
 }
 
 // Alma's rearview ledger, read-only. The worker maps the fixed waypoint keys and mark characters,
@@ -8712,6 +8802,10 @@ providersDialog.addEventListener('cancel', () => {
   state.providers.open = {}
 })
 providersDialog.addEventListener('close', () => $('open-providers').focus())
+$('open-connections').onclick = openConnectionsDialog
+$('close-connections').onclick = closeConnectionsDialog
+$('connections-refresh').onclick = () => void refreshConnections()
+connectionsDialog.addEventListener('close', () => $('open-connections').focus())
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()

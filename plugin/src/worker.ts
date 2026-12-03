@@ -25,6 +25,7 @@ import type {
   AlmaQuestionDecision, AlmaQuestionRequest, AlmaPrompt, AlmaPromptSavings, AlmaPrompts, AlmaOrchestration, AlmaPersonalApproval, AlmaPersonalRun,
   AlmaTodayEntry,
   AlmaRoutine, AlmaRoutineRun, AlmaRoutines, AlmaHeartbeat,
+  AlmaConnection, AlmaConnections,
   AlmaRun, AlmaRuntimeSavings, AlmaSearchHit, AlmaSkill, AlmaSkillDetail, AlmaSkills, AlmaThread, AlmaTrashedThread,
   AlmaUsage, AlmaUsageDay, AlmaUsagePeriod, AlmaUsageSlice, AlmaWorkspace
 } from './protocol'
@@ -1077,6 +1078,101 @@ async function getProviders(base: string): Promise<{ providers: AlmaProvider[] }
     if (providers.length === providerLimits.providers || totalModels >= providerLimits.models) break
   }
   return { providers }
+}
+
+// Alma's integrations, read-only. Every surface is its own GET, so the whole read is one fan-out:
+// a missing or failing integration becomes a single unavailable row instead of failing the panel.
+// Only a boolean, a short status word and a count cross — never a sync directory, log file, account
+// id, token, username or e-mail address.
+const connectionTextMax = 120
+type ConnectionRead = { ok: true; value: any } | { ok: false; error: string }
+
+async function readConnection(base: string, path: string): Promise<ConnectionRead> {
+  try {
+    return { ok: true, value: await api<any>(base, path) }
+  } catch (error) {
+    return { ok: false, error: errorText(error) }
+  }
+}
+
+// A reply of the wrong shape is an empty list, never a throw: these lists are empty on many machines.
+const connectionList = (value: unknown): any[] => Array.isArray(value) ? value : []
+const connectionObject = (value: unknown): any => value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+
+async function getConnections(base: string): Promise<AlmaConnections> {
+  const [github, feishu, telegram, discord, email, cloudSync, claude, copilot, computers] = await Promise.all([
+    readConnection(base, '/api/github/status'),
+    readConnection(base, '/api/feishu/status'),
+    readConnection(base, '/api/channels/telegram'),
+    readConnection(base, '/api/discord/servers'),
+    readConnection(base, '/api/email/accounts'),
+    readConnection(base, '/api/cloud-sync/state'),
+    readConnection(base, '/api/claude-subscription/status'),
+    readConnection(base, '/api/copilot/accounts'),
+    readConnection(base, '/api/herdr/computers')
+  ])
+  const row = (key: string, label: string, read: ConnectionRead, map: (value: any) => { ok: boolean; state: string; detail: string; count: number | null }): AlmaConnection => {
+    if (!read.ok) return { key, label, available: false, ok: null, state: '不可用', detail: activityText(read.error, connectionTextMax), count: null }
+    const mapped = map(read.value)
+    return {
+      key,
+      label,
+      available: true,
+      ok: mapped.ok,
+      state: activityText(mapped.state, connectionTextMax),
+      detail: activityText(mapped.detail, connectionTextMax),
+      count: mapped.count === null ? null : count(mapped.count)
+    }
+  }
+  const items: AlmaConnection[] = []
+  items.push(row('github', 'GitHub', github, value => {
+    const reply = connectionObject(value)
+    const ok = reply.isAuthenticated === true
+    const detail = ok ? activityText(reply.username, connectionTextMax) : reply.isInstalled === true ? '已安装，未登录' : '未安装'
+    return { ok, state: ok ? '已连接' : '未连接', detail, count: null }
+  }))
+  items.push(row('feishu', '飞书', feishu, value => {
+    const ok = connectionObject(value).running === true
+    return { ok, state: ok ? '运行中' : '未运行', detail: ok ? '已启动' : '未启动', count: null }
+  }))
+  items.push(row('telegram', 'Telegram', telegram, value => {
+    const channels = connectionList(connectionObject(value).channels)
+    const total = count(channels.length)
+    return { ok: channels.length > 0, state: channels.length > 0 ? '已配置' : '未配置', detail: `${total} 个频道`, count: total }
+  }))
+  items.push(row('discord', 'Discord', discord, value => {
+    const servers = connectionList(connectionObject(value).servers)
+    const total = count(servers.length)
+    return { ok: servers.length > 0, state: servers.length > 0 ? '已连接' : '未连接', detail: `${total} 个服务器`, count: total }
+  }))
+  items.push(row('email', '邮件', email, value => {
+    const accounts = connectionList(value)
+    const total = count(accounts.length)
+    return { ok: accounts.length > 0, state: accounts.length > 0 ? '已配置' : '未配置', detail: `${total} 个账号`, count: total }
+  }))
+  items.push(row('cloudSync', '云同步', cloudSync, value => {
+    const reply = connectionObject(value)
+    const ok = reply.enabled === true
+    return { ok, state: ok ? '已启用' : '未启用', detail: reply.lastSnapshotAt ? '最近快照' : '还没有快照', count: null }
+  }))
+  items.push(row('claude', 'Claude 订阅', claude, value => {
+    const reply = connectionObject(value)
+    const ok = reply.authenticated === true
+    return { ok, state: ok ? '已登录' : '未登录', detail: reply.tokenValid === true ? '令牌有效' : '令牌无效', count: null }
+  }))
+  items.push(row('copilot', 'Copilot', copilot, value => {
+    const reply = connectionObject(value)
+    const accounts = connectionList(reply.accounts)
+    const total = count(accounts.length)
+    const ok = reply.authenticated === true
+    return { ok, state: ok ? '已登录' : '未登录', detail: `${total} 个账号`, count: total }
+  }))
+  items.push(row('computers', '远程电脑', computers, value => {
+    const list = connectionList(connectionObject(value).computers)
+    const total = count(list.length)
+    return { ok: list.length > 0, state: list.length > 0 ? '已配对' : '未配对', detail: `${total} 台`, count: total }
+  }))
+  return { items }
 }
 
 // Alma's rearview ledger, read-only. It records one row per turn: the fixed waypoints that turn
@@ -4999,6 +5095,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const base = await baseUrl(orca)
     return setHeartbeat(base, input)
   })
+  orca.panels.handle('alma.connections', async () => getConnections(await baseUrl(orca)))
   // Alma's task boards: the list with counts, one board's cards, and a card's own writes.
   orca.panels.handle('alma.boards', async () => {
     const base = await baseUrl(orca)
