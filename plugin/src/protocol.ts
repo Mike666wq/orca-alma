@@ -507,6 +507,14 @@ export type AlmaHerdrWorkspace = {
 export type AlmaHerdrWorkspaces = {
   workspaces: AlmaHerdrWorkspace[]
 }
+// One herdr pane that is asleep: enough to name it and wake it. `sleptAt` is Alma's epoch ms.
+export type AlmaHerdrSleeping = {
+  paneId: string
+  agent: string
+  title: string
+  cwd: string
+  sleptAt: number | null
+}
 // What Alma reports after opening a chat or handing a task to one. `reused` means a free pane in
 // the workspace took the task instead of a new one being opened. `followed` says Alma's personal
 // agent is now watching the chat; `notFollowed` is the reason when a thread was offered but Alma
@@ -1129,6 +1137,9 @@ export type AlmaRequests = {
   // are sent; a name in the text (`@member`) is what wakes that member.
   'alma.swarm.post': { input: { swarmId: string; text: string; channel?: string }; output: AlmaSwarmPostResult }
   'alma.herdr.workspaces': { input: Record<string, never>; output: AlmaHerdrWorkspaces }
+  // Asleep herdr panes; waking one resumes its agent. The panel reads the list and sends one wake.
+  'alma.herdr.sleeping': { input: Record<string, never>; output: { panes: AlmaHerdrSleeping[] } }
+  'alma.herdr.wake': { input: { paneId: string }; output: { woken: boolean } }
   // The conversations Alma will accept as the follower for a chat: its personal assistant's main
   // thread and the personal runs parented to it. Read before a follow is offered or sent.
   'alma.herdr.followTargets': { input: Record<string, never>; output: AlmaHerdrFollowTargets }

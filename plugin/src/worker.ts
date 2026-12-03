@@ -9,7 +9,7 @@ import type {
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
   AlmaSwarmDetail, AlmaSwarmDetailResult, AlmaSwarmMember, AlmaSwarmPost, AlmaSwarmPostResult,
-  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrLaunch, AlmaHerdrScreen,
+  AlmaHerdrChat, AlmaHerdrWorkspace, AlmaHerdrWorkspaces, AlmaHerdrSleeping, AlmaHerdrLaunch, AlmaHerdrScreen,
   AlmaHerdrKeys, AlmaHerdrRun,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
@@ -2951,6 +2951,49 @@ async function getHerdrWorkspaces(base: string): Promise<AlmaHerdrWorkspaces> {
   }
 }
 
+// A sleeping pane is one Alma parked to save its quota. The panel only needs enough to name it and
+// wake it: its session, its agent, where it ran and when it went to sleep. `agent_session`, `args`
+// and `asleep` never cross the bridge.
+const herdrSleepingMax = 50
+
+function mapHerdrSleeping(item: any): AlmaHerdrSleeping | null {
+  if (!item || typeof item !== 'object') return null
+  const paneId = text(item.pane_id).trim()
+  if (!paneId) return null
+  return {
+    paneId,
+    agent: (text(item.agent).trim().toLowerCase() || 'shell').slice(0, 40),
+    title: text(item.terminal_title).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120) || '终端',
+    cwd: text(item.cwd).trim().slice(0, 400),
+    sleptAt: stamp(item.slept_at)
+  }
+}
+
+async function getHerdrSleeping(base: string): Promise<{ panes: AlmaHerdrSleeping[] }> {
+  const result = await api<any>(base, '/api/herdr/sleeping')
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Alma 返回的休眠终端无法读取')
+  const rows = Array.isArray(result.panes) ? result.panes : []
+  return {
+    panes: rows
+      .map(mapHerdrSleeping)
+      .filter((pane: AlmaHerdrSleeping | null): pane is AlmaHerdrSleeping => pane !== null)
+      .slice(0, herdrSleepingMax)
+  }
+}
+
+// Waking a pane resumes its agent, which spends that agent's quota: the panel asks twice and never
+// retries. An unknown pane is a no-op in Alma (`{ok:true}`), so `ok:false` is the only refusal.
+async function wakeHerdr(base: string, input: { paneId?: unknown }): Promise<{ woken: boolean }> {
+  const pane = required(input?.paneId, '终端 ').trim()
+  const result = await api<any>(base, '/api/herdr/wake', 'POST', json({ pane })).catch((error: unknown) => {
+    // A `bad_request` (no pane) already carries Alma's own message; anything else that is not a
+    // refusal is passed through as it came.
+    if (error instanceof AlmaError && error.status === 502) throw new Error('Herdr 离线，无法唤醒这个终端')
+    throw error
+  })
+  return { woken: result?.ok !== false }
+}
+
 // Alma lets a herdr chat be followed only from its personal assistant's main thread, or from a
 // personal run whose parent is that main thread. This reads exactly those conversations, so the
 // panel never offers a thread Alma would refuse. A run whose thread is gone, or whose metadata no
@@ -5201,6 +5244,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.herdr.workspaces', async () => {
     const base = await baseUrl(orca)
     return getHerdrWorkspaces(base)
+  })
+  orca.panels.handle('alma.herdr.sleeping', async () => {
+    const base = await baseUrl(orca)
+    return getHerdrSleeping(base)
+  })
+  orca.panels.handle('alma.herdr.wake', async input => {
+    const base = await baseUrl(orca)
+    return wakeHerdr(base, input)
   })
   orca.panels.handle('alma.herdr.followTargets', async () => {
     const base = await baseUrl(orca)
