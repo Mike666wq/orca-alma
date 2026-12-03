@@ -224,6 +224,24 @@ try {
     return summary
   })
 
+  await step('Alma status renders the reported energy, fatigue and day or night', async () => {
+    const before = await mark()
+    await page.click('#open-vitals')
+    const read = await settled('alma.vitals', before)
+    assert(read?.ok && read.result.available, `alma.vitals was unavailable: ${read?.error}`)
+    const { energy, fatigue, isNight, updated } = read.result
+    assert(energy >= 0 && energy <= 10 && energy !== null, 'Alma did not report valid energy')
+    assert(fatigue >= 0 && fatigue <= 100 && fatigue !== null, 'Alma did not report valid fatigue')
+    assert(typeof isNight === 'boolean', 'Alma did not report day or night')
+    await waitText('#vitals-list', `${energy} / 10`)
+    await waitText('#vitals-list', `${fatigue} / 100`)
+    await waitText('#vitals-list', isNight ? '夜间' : '白天')
+    const rows = await page.locator('#vitals-list .vitals-row').count()
+    assert(rows === (updated === null ? 4 : 5), `rendered ${rows} status rows`)
+    await page.click('#close-vitals')
+    return 'the panel matches the worker snapshot'
+  })
+
   await step('a pushed bash approval offers 记住此命令，以后自动通过 without approving anything', async () => {
     // The approval is synthetic, broadcast only inside this host: no real pending request is read,
     // clicked or answered. The step never clicks the remember button either.
