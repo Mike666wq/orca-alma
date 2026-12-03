@@ -36,6 +36,7 @@
         <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
         <button type="button" id="open-connections" class="usage-link" aria-label="连接" title="查看 Alma 的集成连接状态">连接</button>
         <button type="button" id="open-extensions" class="usage-link" aria-label="扩展" title="查看 Alma 的插件与提示词应用">扩展</button>
+        <button type="button" id="open-vitals" class="usage-link" aria-label="状态" title="查看 Alma 当前的状态">状态</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -437,6 +438,19 @@
       </section>
     </div>
     <p class="project-hint">这些是 Alma 的插件和提示词应用；这里只读取名称、说明、版本和是否启用，不显示提示词内容、路径、设置、权限或配置。</p>
+  </dialog>
+  <dialog id="vitals-dialog" aria-labelledby="vitals-title">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2 id="vitals-title">状态</h2>
+        <span id="vitals-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="vitals-refresh" class="icon" aria-label="刷新状态" title="刷新状态">↻</button>
+      <button type="button" id="close-vitals" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="vitals-error" class="dialog-error" role="alert" hidden></div>
+    <div id="vitals-list" class="vitals-list" role="list" aria-live="polite"></div>
+    <p class="project-hint">这些是 Alma 自己报告的当前状态，只读；缺失的值会标为不可用。</p>
   </dialog>
   <dialog id="rearview-dialog">
     <header class="project-dialog-head">

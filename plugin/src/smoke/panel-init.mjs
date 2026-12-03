@@ -1184,6 +1184,28 @@ const shim = (mode, config = {}) => `(() => {
           }
         }
         ` : ''}
+        ${mode === 'vitals' ? `
+        if (name === 'alma.models') return []
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        // The shape the worker hands the panel: one readable state, and flags for the unavailable
+        // answer and the failed read the check drives.
+        window.__smoke.vitals ||= {
+          catalogThreads: [],
+          catalogWorkspaces: [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke-project', default: true, extra: false }],
+          data: { available: true, fatigue: 42, level: 'sleepy', isNight: true, mood: 'cheerful', energy: 6, updated: 1796018391482 },
+          reads: 0, fails: false, delay: 0
+        }
+        const vitals = window.__smoke.vitals
+        if (name === 'alma.catalog') return { threads: vitals.catalogThreads, workspaces: vitals.catalogWorkspaces }
+        if (name === 'alma.vitals') {
+          vitals.reads += 1
+          // Snapshot at request time: a delayed answer carries what the endpoint answered then.
+          const snapshot = { ...vitals.data }
+          if (vitals.delay) await new Promise(resolve => setTimeout(resolve, vitals.delay))
+          if (vitals.fails) throw new Error('烟雾测试：状态读取失败')
+          return snapshot
+        }
+        ` : ''}
         ${mode === 'rearview' ? `
         if (name === 'alma.models') return []
         if (name === 'alma.status') return { busy: false, state: 'idle' }
@@ -1467,7 +1489,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'extensions', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'extensions', 'vitals', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -5599,6 +5621,98 @@ async function checkExtensions() {
   }
 }
 
+async function checkVitals() {
+  const label = 'vitals'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=vitals`, { waitUntil: 'load' })
+    await page.click('#show-explorer')
+    // The footer button must stay clickable at the narrowest panel width.
+    if (!(await page.locator('#open-vitals').isVisible())) return fail('the footer button is not visible at the narrow width')
+    const box = await page.locator('#open-vitals').boundingBox()
+    if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
+    await page.click('#open-vitals')
+    const opened = await page.waitForFunction(() => document.querySelector('#vitals-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!opened) return fail('the footer button did not open the dialog')
+    // A valid answer: four text rows plus the update moment, each drawn from what Alma reported.
+    await page.waitForFunction(() => document.querySelectorAll('#vitals-list .vitals-row').length === 5, null, { timeout: 5000 })
+    const rows = await page.evaluate(() => [...document.querySelectorAll('#vitals-list .vitals-row')].map(row => [row.querySelector('.vitals-label')?.textContent, row.querySelector('.vitals-value')?.textContent]))
+    const expected = [['心情', 'cheerful'], ['精力', '6 / 10'], ['疲劳', '42 / 100 · 困倦'], ['昼夜', '夜间']]
+    for (const [index, pair] of expected.entries()) {
+      if (rows[index]?.[0] !== pair[0] || rows[index]?.[1] !== pair[1]) return fail(`row ${index} reads ${JSON.stringify(rows[index])}`)
+    }
+    if (rows[4]?.[0] !== '心情更新' || !rows[4]?.[1]) return fail(`the update row reads ${JSON.stringify(rows[4])}`)
+    // An unavailable answer is one honest empty state, not four invented values.
+    await page.evaluate(() => {
+      window.__smoke.vitals.data = { available: false, fatigue: null, level: null, isNight: null, mood: null, energy: null, updated: null }
+    })
+    await page.click('#vitals-refresh')
+    const unavailable = await page.waitForFunction(() => (document.querySelector('#vitals-list')?.textContent || '').includes('Alma 暂未提供状态'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!unavailable) return fail('an unavailable answer was not drawn as an empty state')
+    // A failed refresh keeps the dialog open and its 重试 re-reads.
+    await page.evaluate(() => { window.__smoke.vitals.fails = true })
+    await page.click('#vitals-refresh')
+    const errored = await page.waitForFunction(() => {
+      const error = document.querySelector('#vitals-error')
+      return !!error && !error.hidden && error.textContent.includes('烟雾测试：状态读取失败')
+    }, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!errored) return fail('the failed refresh did not show the error')
+    await page.evaluate(() => {
+      window.__smoke.vitals.fails = false
+      window.__smoke.vitals.data = { available: true, fatigue: 8, level: 'awake', isNight: false, mood: null, energy: 7, updated: null }
+    })
+    await page.click('.vitals-retry')
+    const retried = await page.waitForFunction(() => document.querySelectorAll('#vitals-list .vitals-row').length === 4 && document.querySelector('#vitals-error')?.hidden, null, { timeout: 5000 }).then(() => true, () => false)
+    if (!retried) return fail('the retry did not load the state')
+    const missing = await page.evaluate(() => [...document.querySelectorAll('#vitals-list .vitals-row')].map(row => row.querySelector('.vitals-value')?.textContent))
+    // Missing mood and stamp are drawn honestly: 未提供 for the mood, no separate update row at all.
+    if (missing[0] !== '未提供' || missing[2] !== '8 / 100 · 清醒' || missing[3] !== '白天') return fail(`the retried rows read ${JSON.stringify(missing)}`)
+    // A second refresh click while the first read is still in flight does not start another read.
+    await page.evaluate(() => { window.__smoke.vitals.delay = 250; window.__smoke.vitals.reads = 0 })
+    await page.click('#vitals-refresh')
+    await page.click('#vitals-refresh')
+    await page.evaluate(() => { window.__smoke.vitals.delay = 0 })
+    const duplicate = await page.evaluate(() => window.__smoke.vitals.reads)
+    if (duplicate !== 1) return fail(`a second refresh click started another read (${duplicate})`)
+    await page.waitForFunction(() => !(document.querySelector('#vitals-list')?.textContent || '').includes('正在读取状态'), null, { timeout: 5000 })
+    // A slow answer that started before a close cannot replace what a later open loaded.
+    await page.evaluate(() => {
+      window.__smoke.vitals.delay = 300
+      window.__smoke.vitals.data = { available: true, fatigue: 42, level: 'sleepy', isNight: true, mood: 'cheerful', energy: 6, updated: null }
+    })
+    await page.click('#vitals-refresh')
+    await page.click('#close-vitals')
+    await page.waitForFunction(() => !document.querySelector('#vitals-dialog')?.open, null, { timeout: 5000 })
+    await page.evaluate(() => {
+      window.__smoke.vitals.data = { available: true, fatigue: 55, level: 'tired', isNight: false, mood: 'calm', energy: 5, updated: null }
+    })
+    await page.click('#open-vitals')
+    const fresh = await page.waitForFunction(() => (document.querySelector('#vitals-list')?.textContent || '').includes('55 / 100'), null, { timeout: 5000 }).then(() => true, () => false)
+    if (!fresh) return fail('the reopened dialog did not draw its own read')
+    await page.evaluate(() => { window.__smoke.vitals.delay = 0 })
+    // Give the stale answer time to land, then prove it was ignored.
+    await page.waitForTimeout(400)
+    const reopened = await page.evaluate(() => document.querySelector('#vitals-list')?.textContent || '')
+    if (reopened.includes('42 / 100')) return fail('the stale answer replaced the reopened state')
+    await page.click('#close-vitals')
+    await page.waitForFunction(() => !document.querySelector('#vitals-dialog')?.open, null, { timeout: 5000 })
+    const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
+    if (requests.filter(name => name === 'alma.vitals').length !== 7) return fail('the read was not sent on open, the unavailable refresh, the failed refresh, the retry, the single loading refresh, the stale read and its reopen')
+    const writes = requests.filter(name => !/^alma\.(vitals|catalog|history|status|models|approvals|questions)$/.test(name))
+    if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
+    console.log(`ok    ${label}: the rail opens a read-only state dialog, a valid answer draws four text rows and the mood stamp, an unavailable answer is one empty state, a failed read retries, a load ignores a second refresh click, and a closed dialog keeps a slow answer from landing`)
+  } finally {
+    if (errors.length) {
+      failed = true
+      console.error(`FAIL  ${label}: page errors: ${errors.join(' | ')}`)
+    }
+    await page.close()
+  }
+}
+
 async function checkRearview() {
   const label = 'rearview'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -5893,6 +6007,7 @@ try {
   await checkProviders()
   await checkConnections()
   await checkExtensions()
+  await checkVitals()
   await checkRearview()
   await checkGallery()
   await checkTraces()

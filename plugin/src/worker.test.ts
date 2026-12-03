@@ -6612,3 +6612,103 @@ test('alma.storage zeroes a missing total, trusts only an exact true, and keeps 
   assert.equal(await storageFailed.worker.request('alma.storage', {}).catch((error: Error) => error.message), 'no data store')
   assert.deepEqual(storageFailed.worker.refusals, [])
 })
+
+// ── Alma 状态 (vitals) ───────────────────────────────────────────────────────
+// The endpoint's own domains: fatigue 0–100, level awake/tired/sleepy/sleeping, isNight boolean,
+// energy 0–10, mood free text, updated the emotion file's ISO stamp.
+test('alma.vitals reads the endpoint once and maps every supported field', async () => {
+  // A portable past moment: the emotion stamp is only shown when it can be a real update time.
+  const updated = new Date(Date.now() - 3600_000).toISOString()
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/alma\/vitals$/, () => ok({
+      fatigue: 42, level: 'sleepy', isNight: true, mood: 'cheerful', energy: 6, valence: 8, updated
+    })]
+  ])
+  assert.deepEqual(await entry.worker.request('alma.vitals', {}), {
+    available: true,
+    fatigue: 42,
+    level: 'sleepy',
+    isNight: true,
+    mood: 'cheerful',
+    energy: 6,
+    updated: Date.parse(updated)
+  })
+  const reads = entry.calls.filter(call => call.path === '/api/alma/vitals')
+  assert.equal(reads.length, 1)
+  assert.equal(reads[0].method, 'GET')
+  assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('alma.vitals clamps numbers to their documented bounds and drops unusable values', async () => {
+  // Over-range values clamp; an unknown level, a non-boolean night flag, a blank mood and an
+  // unparseable stamp all become null rather than a guess. Booleans and arrays are not numbers.
+  const over = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/alma\/vitals$/, () => ok({
+      fatigue: 140, level: 'napping', isNight: 'yes', mood: '   ', energy: 12.34, updated: 'not-a-date'
+    })]
+  ])
+  assert.deepEqual(await over.worker.request('alma.vitals', {}), {
+    available: true,
+    fatigue: 100,
+    level: null,
+    isNight: null,
+    mood: null,
+    energy: 10,
+    updated: null
+  })
+  assert.deepEqual(over.worker.refusals, [])
+  // Under-range values clamp too; decimals are kept to one place for energy, and the level word is
+  // trimmed before it is recognised.
+  const under = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/alma\/vitals$/, () => ok({
+      fatigue: -4, level: ' awake ', isNight: false, mood: ' tired ', energy: '3.55', updated: ''
+    })]
+  ])
+  assert.deepEqual(await under.worker.request('alma.vitals', {}), {
+    available: true,
+    fatigue: 0,
+    level: 'awake',
+    isNight: false,
+    mood: 'tired',
+    energy: 3.6,
+    updated: null
+  })
+  assert.deepEqual(under.worker.refusals, [])
+  // A boolean, an array or a non-decimal string is not a number; the fields stay unavailable.
+  const wrongTypes = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/alma\/vitals$/, () => ok({ fatigue: true, energy: [4], isNight: 1, updated: '2999-01-01T00:00:00.000Z' })]
+  ])
+  assert.deepEqual(await wrongTypes.worker.request('alma.vitals', {}), {
+    available: true,
+    fatigue: null,
+    level: null,
+    isNight: null,
+    mood: null,
+    energy: null,
+    updated: null
+  })
+  assert.deepEqual(wrongTypes.worker.refusals, [])
+})
+
+test('alma.vitals marks a reply that is not a readable object unavailable', async () => {
+  const empty = await mount([
+    ...catalogRoutes(),
+    // A JSON array is readable but is not the object this endpoint answers; every field stays null.
+    [/^GET \/api\/alma\/vitals$/, () => ok([])]
+  ])
+  assert.deepEqual(await empty.worker.request('alma.vitals', {}), {
+    available: false, fatigue: null, level: null, isNight: null, mood: null, energy: null, updated: null
+  })
+  assert.deepEqual(empty.worker.refusals, [])
+  // An HTTP failure keeps Alma's own message, as the other reads do.
+  const failed = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/alma\/vitals$/, () => ok({ error: 'vitals unavailable' }, 500)]
+  ])
+  assert.equal(await failed.worker.request('alma.vitals', {}).catch((error: Error) => error.message), 'vitals unavailable')
+  assert.deepEqual(failed.worker.refusals, [])
+})
