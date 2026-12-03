@@ -1082,8 +1082,8 @@ async function getProviders(base: string): Promise<{ providers: AlmaProvider[] }
 
 // Alma's integrations, read-only. Every surface is its own GET, so the whole read is one fan-out:
 // a missing or failing integration becomes a single unavailable row instead of failing the panel.
-// Only a boolean, a short status word and a count cross — never a sync directory, log file, account
-// id, token, username or e-mail address.
+// Only a boolean, a short status word, a count and GitHub's own account name cross — never a sync
+// directory, log file, account id, token or e-mail address.
 const connectionTextMax = 120
 type ConnectionRead = { ok: true; value: any } | { ok: false; error: string }
 

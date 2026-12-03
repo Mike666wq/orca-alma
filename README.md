@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Status: 0.60.0 in this source tree and checked with Orca 1.4.286.**
+**Status: 0.61.0 in this source tree and checked with Orca 1.4.286.**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -44,6 +44,7 @@ contain Alma; it only talks to it.
 | Context usage | Composer hint, bottom right | How full the thread's context is for the model it would run with, as a percentage; click it for the token numbers and **压缩上下文**. See [Context usage and compaction](#context-usage-and-compaction). |
 | Usage statistics | Rail footer **用量** | Alma's own usage totals for today, the last 7 days, this month or this year: tokens, estimated cost, messages, a daily or monthly column chart, and the busiest models. See [Usage statistics](#usage-statistics). |
 | Model providers | Rail footer **模型** | Alma's configured providers, read-only: each one's name, type, enabled state, whether a key is present, its enabled/total model count, and a cached expansion of every model with its context window and vision/tool/reasoning capabilities. See [模型供应商](#模型供应商). |
+| Connections | Rail footer **连接** | Alma's integrations in one read-only list: GitHub, 飞书, Telegram, Discord, mail accounts, cloud sync, the Claude subscription, Copilot and paired remote computers — each a state word, a short detail and a count, with a refresh and a retrying error state. See [连接](#连接). |
 | Prompt library | Composer **提示词** | Alma's saved prompt templates: search them, insert one into the composer, and create, edit or delete them. See [Prompt library](#prompt-library). |
 | Orchestration | Rail footer **编排** | Alma as a background agent: today's budget, dispatch a task, watch recent runs, follow up on a running one, stop one, answer the approvals they wait on, and open a run's own conversation. See [Orchestration](#orchestration). |
 | Routines | Rail footer **编排** → **例行** | Alma's scheduled agents beside the background runs: each job's schedule, next run and last result, a switch to enable or disable it, a two-click run now, and its recent runs with the conversation each used. **新建例程** adds one with a name, prompt, schedule and enabled switch; **编辑** reuses that form prefilled; **删除** takes two clicks. See [Routines](#routines). |
@@ -738,6 +739,32 @@ reply is the request's error, with Alma's own message.
 The worker keeps at most 50 providers and 300 models, and bounds every string. It never carries a
 provider's api key, base URL, custom headers, ACP command or account ids: a row only says whether a
 key is present. Nothing here writes; enabling, disabling or adding a provider stays in Alma.
+
+### 连接
+
+**连接** in the rail's footer opens a read-only list of Alma's integrations. It is one request per
+open and per refresh (`alma.connections`), plus a re-read from **重试** after a failure. The worker
+fans out to nine Alma endpoints in parallel, and each one is best-effort, so a service that is
+missing or failing becomes one row reading 不可用 with Alma's own message instead of failing the
+whole dialog:
+
+| row | endpoint | what it reads |
+|---|---|---|
+| GitHub | `GET /api/github/status` | installed/authenticated and Alma's GitHub account name |
+| 飞书 | `GET /api/feishu/status` | whether the Feishu bridge is running |
+| Telegram | `GET /api/channels/telegram` | the channel count |
+| Discord | `GET /api/discord/servers` | the server count |
+| 邮件 | `GET /api/email/accounts` | the account count |
+| 云同步 | `GET /api/cloud-sync/state` | enabled and whether a snapshot exists |
+| Claude 订阅 | `GET /api/claude-subscription/status` | signed in and whether the token is valid |
+| Copilot | `GET /api/copilot/accounts` | signed in and the account count |
+| 远程电脑 | `GET /api/herdr/computers` | the paired-computer count |
+
+Each row shows its label, a badge with Alma's state in Chinese (已连接/未连接, 运行中/未运行,
+已配置/未配置, 已启用/未启用, 已登录/未登录, 已配对/未配对, or 不可用), a short detail and, when the
+surface has a list, its count. The worker bounds every string and keeps only a boolean, a short
+status word, a count and GitHub's own account name — never a sync directory, a log file, an account
+id, a token or an e-mail address. Nothing here writes.
 
 ### 回顾
 
@@ -1589,6 +1616,18 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.61.0 — connections
+
+- The rail's footer gains **连接**, a read-only list of Alma's integrations in one request
+  (`alma.connections`): GitHub, 飞书, Telegram, Discord, mail accounts, cloud sync, the Claude
+  subscription, Copilot and paired remote computers.
+- The worker fans out to nine endpoints in parallel and each is best-effort, so a missing or failing
+  service becomes one 不可用 row with Alma's own message; it never fails the dialog.
+- Each row is a label, a Chinese state badge, a short detail and — where the surface has a list —
+  its count. Only a boolean, a short status word, a count and GitHub's own account name cross: never
+  a sync directory, a log file, an account id, a token or an e-mail address. Nothing writes.
+- A failure shows 重试, which re-reads the whole fan-out.
 
 ### 0.60.0 — overview strip
 
@@ -3450,7 +3489,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0` and `v0.60.0`. For a new version: run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0` and `v0.61.0`. For a new version: run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the
