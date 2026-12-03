@@ -35,6 +35,7 @@
         <button type="button" id="open-gallery" class="usage-link" aria-label="图片库" title="浏览 Alma 缓存的图片">图片</button>
         <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
         <button type="button" id="open-connections" class="usage-link" aria-label="连接" title="查看 Alma 的集成连接状态">连接</button>
+        <button type="button" id="open-extensions" class="usage-link" aria-label="扩展" title="查看 Alma 的插件与提示词应用">扩展</button>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
@@ -406,6 +407,36 @@
     <div id="connections-error" class="dialog-error" role="alert" hidden></div>
     <div id="connections-list" class="connections-list" role="list" aria-live="polite"></div>
     <p class="project-hint">这些是 Alma 的集成连接；这里只读取状态、简短说明和数量，不显示路径、令牌、邮箱或账号 ID。</p>
+  </dialog>
+  <dialog id="extensions-dialog" aria-labelledby="extensions-title">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2 id="extensions-title">扩展</h2>
+        <span id="extensions-summary" class="project-path"></span>
+      </div>
+      <button type="button" id="extensions-refresh" class="icon" aria-label="刷新扩展" title="刷新扩展">↻</button>
+      <button type="button" id="close-extensions" class="icon" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div id="extensions-error" class="dialog-error" role="alert" hidden></div>
+    <div class="extensions-body">
+      <section class="extension-section" aria-labelledby="extensions-plugins-title">
+        <header class="extension-section-head">
+          <h3 id="extensions-plugins-title">插件</h3>
+          <span id="extensions-plugins-summary" class="extension-section-summary"></span>
+        </header>
+        <div id="extensions-plugins-error" class="dialog-error" role="alert" hidden></div>
+        <div id="extensions-plugins-list" class="extension-list" role="list" aria-live="polite"></div>
+      </section>
+      <section class="extension-section" aria-labelledby="extensions-prompt-apps-title">
+        <header class="extension-section-head">
+          <h3 id="extensions-prompt-apps-title">提示词应用</h3>
+          <span id="extensions-prompt-apps-summary" class="extension-section-summary"></span>
+        </header>
+        <div id="extensions-prompt-apps-error" class="dialog-error" role="alert" hidden></div>
+        <div id="extensions-prompt-apps-list" class="extension-list" role="list" aria-live="polite"></div>
+      </section>
+    </div>
+    <p class="project-hint">这些是 Alma 的插件和提示词应用；这里只读取名称、说明、版本和是否启用，不显示提示词内容、路径、设置、权限或配置。</p>
   </dialog>
   <dialog id="rearview-dialog">
     <header class="project-dialog-head">

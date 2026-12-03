@@ -297,6 +297,32 @@ export type AlmaConnection = {
   count: number | null
 }
 export type AlmaConnections = { items: AlmaConnection[] }
+// One extension the panel lists: an Alma plugin or a prompt app. Only the display metadata crosses;
+// a plugin's manifest, paths, settings, permissions and install URL and a prompt app's template,
+// placeholders, tools and window configuration are dropped in the worker.
+export type AlmaExtensionPlugin = {
+  id: string
+  name: string
+  description: string
+  version: string
+  enabled: boolean
+}
+export type AlmaExtensionPromptApp = {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+}
+// One source's independent result: its own availability and message, never the other source's.
+export type AlmaExtensionSource<T> = {
+  available: boolean
+  error: string
+  items: T[]
+}
+export type AlmaExtensions = {
+  plugins: AlmaExtensionSource<AlmaExtensionPlugin>
+  promptApps: AlmaExtensionSource<AlmaExtensionPromptApp>
+}
 // One block of a project's task graph: what Alma's plan mode would claim, work and review. The panel
 // draws it and offers the same writes, so the worker maps only what it shows and clamps the counters.
 export type AlmaPlanBlock = {
@@ -1115,6 +1141,10 @@ export type AlmaRequests = {
 
   // Alma's integrations, one best-effort fan-out: a missing service never fails the whole read.
   'alma.connections': { input: Record<string, never>; output: AlmaConnections }
+
+  // Read-only: Alma's installed plugins and its prompt apps as two independently read sources. One
+  // failing source leaves the other usable; no prompt body, path, setting, permission or config crosses.
+  'alma.extensions': { input: Record<string, never>; output: AlmaExtensions }
 
   // Alma's task boards: the list with per-column counts, then one board's cards. A card can be
   // added to To do, moved between columns or started; its chat screen is read through alma.herdr.read.
