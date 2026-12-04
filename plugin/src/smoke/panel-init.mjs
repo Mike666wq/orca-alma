@@ -132,6 +132,7 @@ const shim = (mode, config = {}) => `(() => {
       // hangs, which keeps the test independent of the worker and of Alma.
       request: async (name, input) => {
         calls.push(['request', name, input])
+        if (name === 'alma.dispatch.results') return window.__smoke.dispatchResults || []
         if (name === 'alma.approvals') {
           if (${JSON.stringify(mode)} === 'pending-error') throw new Error('Alma 连接失败')
           if (${JSON.stringify(mode)} === 'remember') return [{
@@ -4105,7 +4106,7 @@ async function checkProjectTask() {
     const createCall = (await asked('alma.thread.create')).at(-1)?.[1]
     if (JSON.stringify(createCall) !== JSON.stringify({ title: '登录修复', workspaceId: 'w2', model: 'p:m1' })) return fail(`create sent ${JSON.stringify(createCall)}`)
     const sendCall = (await asked('alma.send')).at(-1)?.[1]
-    if (JSON.stringify(sendCall) !== JSON.stringify({ threadId: 'pt1', prompt: '修好登录页的报错', model: 'p:m1' })) return fail(`send sent ${JSON.stringify(sendCall)}`)
+    if (JSON.stringify(sendCall) !== JSON.stringify({ threadId: 'pt1', prompt: '修好登录页的报错', projectTaskTitle: '登录修复', model: 'p:m1' })) return fail(`send sent ${JSON.stringify(sendCall)}`)
     if ((await page.inputValue('#project-task-text')) !== '' || (await page.inputValue('#project-task-title')) !== '') return fail('a delivered task stayed in the form')
     if ((await page.inputValue('#draft')) !== '未发送的草稿') return fail('the project task overwrote the composer draft')
     // A provider-qualified request answered with the bare key is the same model, not a fallback.
@@ -4114,11 +4115,25 @@ async function checkProjectTask() {
     // The created conversation joins the directory immediately.
     const listed = await page.evaluate(() => [...document.querySelectorAll('nav .nav-item .label')].map(node => node.textContent))
     if (!listed.includes('登录修复')) return fail(`the created conversation is not in the directory: ${JSON.stringify(listed)}`)
-    // The receipt opens it through the workbench's own navigation and closes the modal.
-    await page.click('#project-task-receipt .project-task-open')
+    await page.click('#close-orchestration')
+    await page.evaluate(() => {
+      const results = [{ id: 'pt1', kind: 'project', threadId: 'pt1', title: '登录修复', status: 'done', error: '', completedAt: Date.now() }]
+      window.__smoke.dispatchResults = results
+      window.__smoke.pushEvent('alma.dispatch.results', results)
+    })
+    await page.locator('#dispatch-unread').waitFor({ state: 'visible', timeout: 5000 })
+    if (await page.textContent('#dispatch-unread') !== '1') return fail('completion did not set the unread count')
+    if (await page.locator('#orchestration-dialog[open]').count()) return fail('completion reopened the dialog')
+    if ((await page.inputValue('#draft')) !== '未发送的草稿') return fail('completion overwrote the composer draft')
+    if ((await asked('alma.history')).some(([, input]) => input.threadId === 'pt1')) return fail('completion opened the conversation on its own')
+    await revealExplorer()
+    await page.click('#open-orchestration')
+    if (await page.locator('#dispatch-unread').isVisible()) return fail('opening the dialog did not clear the unread count')
+    if (await page.textContent('#project-task-receipt .project-task-receipt-title') !== '已完成「登录修复」') return fail('completion did not update the receipt')
+    await page.locator('#dispatch-results-list').getByRole('button', { name: '在 Orca 中查看：登录修复' }).click()
     const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open === false
       && document.querySelector('#title')?.textContent === '登录修复', null, { timeout: 5000 }).then(() => true, () => false)
-    if (!opened) return fail('the receipt did not open the conversation in the workbench')
+    if (!opened) return fail('the result did not open the conversation in the workbench')
     // A different model Alma really used is named beside the request.
     await revealExplorer()
     await page.click('#open-orchestration')
@@ -4560,7 +4575,7 @@ async function checkSwarms() {
     if ((await page.evaluate(() => window.__smoke.swarmRequests)) < 2) return fail('the refresh did not re-read the roster')
     // Read-only: no swarm mutation went out.
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const mutating = requests.filter(name => /dispatch|steer|decide|\.stop$|\.toggle$|\.run$|\.save$|\.delete$|\.create$|\.send$|\.move$|\.update$|swarm\.(add|post|kill|end|model|title|plan|channel)/.test(name))
+    const mutating = requests.filter(name => /\.dispatch$|steer|decide|\.stop$|\.toggle$|\.run$|\.save$|\.delete$|\.create$|\.send$|\.move$|\.update$|swarm\.(add|post|kill|end|model|title|plan|channel)/.test(name))
     if (mutating.length) return fail(`a mutating route was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
@@ -5247,7 +5262,7 @@ async function checkBoards() {
     if (requests.filter(name => name === 'alma.herdr.read').length !== 1) return fail('the card screen was not read exactly once')
     // The board writes are the only writes this check expects; the filter would otherwise catch
     // their `create`/`delete` names as unrelated mutations.
-    const mutating = requests.filter(name => !name.startsWith('alma.board.') && /dispatch|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
+    const mutating = requests.filter(name => !name.startsWith('alma.board.') && /\.dispatch$|steer|decide|\.stop$|\.toggle$|\.delete$|\.create$|\.update$|herdr\.send$|herdr\.new$/.test(name))
     if (mutating.length) return fail(`an unexpected write was sent: ${mutating.join(',')}`)
     await page.click('#close-orchestration')
     if (await page.locator('#orchestration-dialog[open]').count()) return fail('the dialog did not close')
@@ -5945,7 +5960,7 @@ async function checkMcp() {
     await page.waitForFunction(() => !document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.mcp.servers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(mcp\.servers|mcp\.resource|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(mcp\.servers|mcp\.resource|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens the dialog, both rows carry badges, transport and counters, 工具 and 资源 expand and collapse with no second read, 读取 draws text and a binary size, and a failed read retries`)
   } finally {
@@ -6013,7 +6028,7 @@ async function checkProviders() {
     await page.waitForFunction(() => !document.querySelector('#providers-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.providers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(providers|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(providers|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the seventh footer button opens the dialog, both rows carry badges, counts and key state, 模型 expands the cached models with their facts and badges, and a failed read retries`)
   } finally {
@@ -6072,7 +6087,7 @@ async function checkConnections() {
     await page.waitForFunction(() => !document.querySelector('#connections-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.connections').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(connections|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(connections|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the eighth footer button opens the dialog, all nine rows draw in order with badges, details and counts, and a failed read retries`)
   } finally {
@@ -6168,7 +6183,7 @@ async function checkExtensions() {
     const reads = await page.evaluate(() => window.__smoke.extensions.reads)
     if (reads !== 5) return fail(`the request was not sent once per open, refresh and retry (${reads})`)
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const unexpected = requests.filter(name => !/^alma\.(extensions|catalog|history|status|models|approvals|questions)$/.test(name))
+    const unexpected = requests.filter(name => !/^alma\.(extensions|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (unexpected.length) return fail(`unexpected requests were sent: ${JSON.stringify(unexpected)}`)
     console.log(`ok    ${label}: the footer opens two named sections, each row draws name, description, version and badge, one failing source keeps the other usable, empty and unavailable states are explained, and retry recovers`)
   } finally {
@@ -6260,7 +6275,7 @@ async function checkVitals() {
     await page.waitForFunction(() => !document.querySelector('#vitals-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.vitals').length !== 7) return fail('the read was not sent on open, the unavailable refresh, the failed refresh, the retry, the single loading refresh, the stale read and its reopen')
-    const writes = requests.filter(name => !/^alma\.(vitals|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(vitals|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the rail opens a read-only state dialog, a valid answer draws four text rows and the mood stamp, an unavailable answer is one empty state, a failed read retries, a load ignores a second refresh click, and a closed dialog keeps a slow answer from landing`)
   } finally {
@@ -6338,7 +6353,7 @@ async function checkRearview() {
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.rearview').length !== 3) return fail('the ledger was not read on open, a failed refresh and retry')
     if (requests.filter(name => name === 'alma.thread.open').length !== 1) return fail('alma.thread.open was not sent exactly once')
-    const writes = requests.filter(name => !/^alma\.(rearview|thread\.open|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(rearview|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens at the narrow width, the summary and stats lines map, all three rows carry badges, chips and titles, 打开 focuses once and a failed read retries`)
   } finally {
@@ -6426,7 +6441,7 @@ async function checkGallery() {
     await page.waitForFunction(() => !document.querySelector('#gallery-dialog')?.open, null, { timeout: 5000 })
     if ((await page.evaluate(() => document.activeElement?.id)) !== 'open-gallery') return fail('closing did not return focus to the footer button')
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const writes = requests.filter(name => !/^alma\.(gallery|attachment\.image|thread\.open|catalog|history|status|models|approvals|questions)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(gallery|attachment\.image|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens at the narrow width, two tiles draw data-URL thumbnails with names and sizes, 打开会话 focuses once, 加载更多 appends to the end, and a failed page retries`)
   } finally {
@@ -6518,7 +6533,7 @@ async function checkTraces() {
     // Closing the dialog works and sends no writes.
     await page.click('#traces-close')
     await page.waitForFunction(() => !document.querySelector('#traces-dialog')?.open, null, { timeout: 5000 })
-    const writes = (await page.evaluate(() => window.__smoke.requests().map(([name]) => name))).filter(name => !/^alma\.(thread\.traces|trace\.steps|catalog|history|status|models|thread\.context|thread\.activity|loops|approvals|questions)$/.test(name))
+    const writes = (await page.evaluate(() => window.__smoke.requests().map(([name]) => name))).filter(name => !/^alma\.(thread\.traces|trace\.steps|catalog|history|status|models|thread\.context|thread\.activity|loops|approvals|questions|dispatch\.results)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: both turns draw newest first, 步骤 expands and collapses without a second read, a failed list read retries and a failed step read retries in its row`)
   } finally {

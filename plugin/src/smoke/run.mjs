@@ -140,10 +140,10 @@ const send = async prompt => {
   await page.waitForFunction(() => !document.querySelector('#send').disabled, null, { timeout: 15000 })
   await page.click('#send')
 }
-const sendRecord = async (entry, expectedThread) => {
+const sendRecord = async (entry, expectedThread, extraKeys = []) => {
   assert(entry?.ok, `alma.send did not succeed: ${entry?.error}`)
   assert(entry.input.threadId === expectedThread, `sent to ${entry.input.threadId}, expected ${expectedThread}`)
-  assert(sameKeys(entry.input, ['threadId', 'prompt', 'model']), `alma.send input keys ${Object.keys(entry.input)}`)
+  assert(sameKeys(entry.input, ['threadId', 'prompt', 'model', ...extraKeys]), `alma.send input keys ${Object.keys(entry.input)}`)
   const record = { threadId: entry.input.threadId, requested: entry.input.model, accepted: entry.result.model, steered: entry.result.steered, ms: entry.ms }
   report.sends.push(record)
   if (record.requested !== record.accepted) report.fallbacks.push(record)
@@ -1425,7 +1425,7 @@ try {
     return stored
   })
 
-  await step('a new project task appears in orchestration, opens in Orca, and leaves the queue when done', async () => {
+  await step('a project task reports completion after orchestration closes and opens its reply in Orca', async () => {
     const dispatchMark = await mark()
     const model = report.sends[0].requested
     const marker = 'ORCA-SMOKE-PROJECT-TASK'
@@ -1443,7 +1443,8 @@ try {
     assert(created.input.workspaceId === report.projectId && created.result.workspaceId === report.projectId, 'project task used a different project')
     assert(created.input.model === model, 'project task did not create with the selected model')
     const sent = await settled('alma.send', dispatchMark)
-    const record = await sendRecord(sent, id)
+    const record = await sendRecord(sent, id, ['projectTaskTitle'])
+    assert(sent.input.projectTaskTitle === 'Orca smoke project task', 'the project dispatch lost its title')
     assert(sent.input.prompt === prompt && record.requested === model, 'project task did not send its prompt with the selected model')
     assert((await since('alma.thread.create', dispatchMark)).length === 1, 'project dispatch created more than one conversation')
     assert((await since('alma.personal.dispatch', dispatchMark)).length === 0, 'project dispatch used the personal runtime')
@@ -1458,15 +1459,20 @@ try {
     }, { key: `project-thread:${id}`, project: report.projectName }, { timeout: 15000 })
     await queueTile.press('Enter')
     assert(await page.evaluate(() => document.activeElement?.id === 'project-threads-heading'), 'the project tile did not focus its section')
-    const openMark = await mark()
-    await queued.locator('.project-thread-open').press('Enter')
-    const opened = await settled('alma.history', openMark)
-    assert(opened?.ok && opened.input.threadId === id, 'the queue opened a different conversation')
-    assert((await since('alma.thread.open', openMark)).length === 0, 'the queue asked to open native Alma')
-    await waitReply(marker)
+    await page.click('#close-orchestration')
+    await waitText('#dispatch-unread', '1', 60000)
+    assert((await since('alma.history', dispatchMark)).every(entry => entry.input.threadId !== id), 'the task was opened before it reported completion')
     await page.click('#open-orchestration')
     await queued.waitFor({ state: 'detached', timeout: 15000 })
-    await page.click('#close-orchestration')
+    await waitText('.project-task-receipt-title', '已完成「Orca smoke project task」')
+    const result = page.locator('.dispatch-result-row').filter({ hasText: 'Orca smoke project task' })
+    assert((await result.innerText()).includes('已完成'), 'Orca did not report the final outcome')
+    const openMark = await mark()
+    await result.getByRole('button', { name: /在 Orca 中查看/ }).press('Enter')
+    const opened = await settled('alma.history', openMark)
+    assert(opened?.ok && opened.input.threadId === id, 'the result opened a different conversation')
+    assert((await since('alma.thread.open', openMark)).length === 0, 'the result asked to open native Alma')
+    await waitReply(marker)
     const response = await fetch(`${baseUrl}/api/threads/${encodeURIComponent(id)}`)
     assert(response.ok, `Alma conversation read-back failed with HTTP ${response.status}`)
     const thread = await response.json()

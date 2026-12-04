@@ -92,6 +92,7 @@ nav { flex: 1; min-height: 0; overflow: auto; padding: 2px 8px 14px; }
 .usage-link { flex: none; padding: 1px 7px; border-radius: 5px; color: var(--muted); font-size: 10.5px; }
 .usage-link:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 #open-orchestration { margin-left: auto; }
+#dispatch-unread { margin-left: 4px; color: var(--accent); font-weight: 700; }
 .dot { flex: none; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .dot[data-state="online"] { background: var(--good); }
 .dot[data-state="offline"] { background: var(--danger); }

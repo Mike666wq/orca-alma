@@ -3,6 +3,8 @@
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { mock } from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 
@@ -428,6 +430,88 @@ test('alma.send marks the thread to watch; generation end notifies once with its
   threadSocket().emit('generation_completed', { threadId: 't2' })
   await sleep(50)
   assert.equal(host.callsOf('notifications.show').length, 1)
+})
+
+// Catalog requests start reconciliation in the background. The fake HTTP and storage promises
+// settle before the next event-loop turn.
+async function refreshDispatches({ worker }: Mounted) {
+  await worker.request('alma.catalog')
+  await setImmediate()
+  return worker.request('alma.dispatch.results')
+}
+
+test('project dispatch needs two consecutive terminal reads after idle or a transient error', async () => {
+  const endedAt = '2026-12-02T11:00:00Z'
+  const terminal = ok({ busy: false, state: 'done', endedAt })
+  let status = terminal
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t2\/send$/, body => {
+      assert.deepEqual(body, { text: 'Build the docs' })
+      return ok({ ok: true, model: 'p:m1' }, 202)
+    }],
+    [/^GET \/api\/threads\/t2\/run-status$/, () => status]
+  ], { pollSeconds: 60 })
+  const { worker, host, calls } = entry
+  // Keep the send-triggered debounce from racing the explicit catalog refreshes.
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await worker.request('alma.send', { threadId: 't2', prompt: 'Build the docs', projectTaskTitle: 'Docs' })
+    threadSocket().emit('generation_completed', { threadId: 't2' })
+
+    for (const response of [terminal, ok({ busy: false, state: 'idle' }), terminal, ok({ error: 'busy database' }, 503), terminal]) {
+      status = response
+      assert.deepEqual(await refreshDispatches(entry), [])
+      assert.deepEqual(posts(entry, 'alma.dispatch.results'), [])
+      assert.deepEqual(host.callsOf('notifications.show'), [])
+    }
+
+    const result = [{ kind: 'project', id: 't2', threadId: 't2', title: 'Docs', status: 'done', error: '', completedAt: Date.parse(endedAt) }]
+    assert.deepEqual(await refreshDispatches(entry), result)
+    assert.deepEqual(await refreshDispatches(entry), result)
+    assert.equal(calls.filter(call => call.path === '/api/threads/t2/run-status').length, 6)
+    assert.deepEqual(posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload)), [result])
+    assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Docs' }])
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+})
+
+test('dispatch outcomes follow the configured service even when its catalog is unavailable', async () => {
+  const other = 'http://other.test'
+  const otherRun = { kind: 'personal', id: 'other-run', threadId: 'other-thread', title: 'Other task', status: 'pending' }
+  const key = (service: string) => `dispatches:v1:${encodeURIComponent(service)}`
+  const endedAt = '2026-12-02T11:00:00Z'
+  let releaseStatus!: (value: Route) => void
+  const delayedStatus = new Promise<Route>(resolve => { releaseStatus = resolve })
+  let statusReads = 0
+  const done = ok({ busy: false, state: 'done', endedAt })
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, (_body, url) => url.origin === other ? ok({ error: 'Catalog unavailable' }, 503) : ok(workspaces)],
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t2\/send$/, () => ok({ ok: true }, 202)],
+    [/^GET \/api\/threads\/t2\/run-status$/, () => ++statusReads === 1 ? done : delayedStatus],
+    [/^GET \/api\/personal\/runs\/other-run$/, () => ok({ id: otherRun.id, status: 'done', completedAt: endedAt })]
+  ], { pollSeconds: 60 }, { storage: { [key(other)]: [otherRun] } })
+  const { worker, host } = entry
+  await worker.request('alma.send', { threadId: 't2', prompt: 'Old task', projectTaskTitle: 'Old task' })
+  assert.deepEqual(await refreshDispatches(entry), [])
+  await worker.request('alma.catalog')
+  assert.equal(statusReads, 2)
+
+  host.respond('settings.get', { settings: { baseUrl: other } })
+  releaseStatus(done)
+  await setImmediate()
+  assert.deepEqual(posts(entry, 'alma.dispatch.results'), [])
+  assert.deepEqual(host.callsOf('notifications.show'), [])
+
+  await assert.rejects(worker.request('alma.catalog'), /Catalog unavailable/)
+  await setImmediate()
+  const result = { ...otherRun, status: 'done', error: '', completedAt: Date.parse(endedAt) }
+  assert.deepEqual(await worker.request('alma.dispatch.results'), [result])
+  assert.deepEqual(posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload)), [[], [result]])
+  assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Other task' }])
 })
 
 test('socket events refresh the named thread and the catalog; unrelated or malformed events do nothing', async () => {
@@ -3120,6 +3204,41 @@ test('dispatch, stop and approval decisions write only the fields Alma reads', a
   assert.equal(await entry.worker.request('alma.personal.decide', bad<{ id: string; approve: boolean }>({ id: 'a1', approve: 'yes' })).catch((error: Error) => error.message), '决定必须是布尔值')
   assert.equal(await entry.worker.request('alma.personal.decide', bad<{ id: string; approve: boolean }>({ id: ' ', approve: true })).catch((error: Error) => error.message), '批准 ID 不能为空')
   assert.deepEqual(entry.worker.refusals, [])
+})
+
+test('personal dispatch matches the exact run and restores its outcome with desktop notifications disabled', async () => {
+  const id = 'run/9'
+  const completedAt = '2026-12-02T11:00:00Z'
+  const terminal = { id, threadId: 'personal', status: 'failed', error: 'Budget reached', completedAt }
+  let run = { ...terminal, id: 'run/8' }
+  const settings = { notifyOnDone: false, pollSeconds: 60 }
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/personal\/dispatch$/, () => ok({ id, threadId: 'personal', title: 'Docs', status: 'running' }, 202)],
+    [/^GET \/api\/personal\/runs(?:\/.*)?$/, () => ok(run)]
+  ], settings)
+  const { worker, host, calls } = entry
+  const result = [{ kind: 'personal', id, threadId: 'personal', title: 'Docs', status: 'failed', error: 'Budget reached', completedAt: Date.parse(completedAt) }]
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    assert.equal((await worker.request('alma.personal.dispatch', { title: 'Docs', task: 'Build the docs' })).id, id)
+    assert.deepEqual(await refreshDispatches(entry), [])
+    assert.deepEqual(posts(entry, 'alma.dispatch.results'), [])
+
+    run = terminal
+    assert.deepEqual(await refreshDispatches(entry), result)
+    assert.deepEqual(calls.filter(call => call.path.startsWith('/api/personal/runs')).map(call => call.path), Array(2).fill('/api/personal/runs/run%2F9'))
+    assert.deepEqual(posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload)), [result])
+    assert.deepEqual(host.callsOf('notifications.show'), [])
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+
+  const restored = await mount(catalogRoutes(), settings, { storage: host.data().storage })
+  assert.deepEqual(await refreshDispatches(restored), result)
+  assert.deepEqual(restored.calls.filter(call => call.path.startsWith('/api/personal/runs')), [])
+  assert.deepEqual(restored.host.callsOf('notifications.show'), [])
 })
 
 test('steer sends trimmed guidance into the named run', async () => {

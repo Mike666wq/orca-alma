@@ -26,7 +26,7 @@
       </nav>
       <footer class="connection">
         <span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span>
-        <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排</button>
+        <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排<span id="dispatch-unread" hidden></span></button>
         <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
         <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
         <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
@@ -591,6 +591,10 @@
     </form>
     <div id="project-task-error" class="dialog-error" role="alert" hidden></div>
     <div id="project-task-receipt" class="project-task-receipt" role="status" aria-live="polite" hidden></div>
+    <section id="dispatch-results" aria-labelledby="dispatch-results-heading" hidden>
+      <h3 id="dispatch-results-heading" class="usage-heading" tabindex="-1">最近派发结果</h3>
+      <div id="dispatch-results-list" class="agent-list" role="list" aria-live="polite"></div>
+    </section>
     <h3 class="usage-heading">后台派发</h3>
     <form id="dispatch-form" class="dispatch-form">
       <label class="project-field"><span>任务</span><textarea id="dispatch-task" rows="3" placeholder="交给 Alma 在后台执行的任务；结果会回到它的个人会话"></textarea></label>

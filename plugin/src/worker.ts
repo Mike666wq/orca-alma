@@ -13,7 +13,7 @@ import type {
   AlmaHerdrKeys, AlmaHerdrRun,
   AlmaHerdrSend, AlmaHerdrAnswer, AlmaHerdrAnswerOption, AlmaHerdrAnswerPrompt, AlmaHerdrClose, AlmaHerdrFollow,
   AlmaHerdrFollowTarget, AlmaHerdrFollowTargets,
-  AlmaCatalog, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
+  AlmaCatalog, AlmaDispatchResult, AlmaMessage, AlmaModel, AlmaProjectCard, AlmaProjectConfig, AlmaProjectInfo,
   AlmaCompactResult, AlmaContextUsage, AlmaProjectResume, AlmaPlan, AlmaPlanBlock, AlmaPlanTask,
   AlmaThreadActivity, AlmaThreadActivityFile, AlmaThreadGoal, AlmaThreadLoop, AlmaThreadMission, AlmaThreadSubagent, AlmaThreadTodo,
   AlmaThreadTrace, AlmaTraceStep,
@@ -4321,6 +4321,8 @@ async function recordApprovalAuto(orca: OrcaWorkerApi, match: ApprovalMatch): Pr
   })
 }
 
+type StoredDispatch = AlmaDispatchResult | (Pick<AlmaDispatchResult, 'id' | 'kind' | 'threadId' | 'title'> & { status: 'pending' })
+
 export default function activate(orca: OrcaWorkerApi): void {
   disposePrevious?.()
   let socket: WebSocket | undefined
@@ -4348,6 +4350,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let statusText = ''
   let runningCount = 0
   const tracked = new Set<string>()
+  const dispatches = new Map<string, Promise<Map<string, StoredDispatch>>>()
+  const checkingDispatches = new Set<string>()
+  const terminalProjectReads = new Map<StoredDispatch, AlmaDispatchResult['status']>()
+  let dispatchScope = ''
+  let dispatchWrites = Promise.resolve()
   const pendingApprovals = new Set<string>()
   const pendingQuestions = new Set<string>()
   // Rule auto-approval bookkeeping. `autoDecided` stops a duplicate `show`/reconnect from answering
@@ -4618,6 +4625,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       socketBase = base
       reconnects = 0
       if (switched) {
+        tracked.clear()
         pendingApprovals.clear()
         pendingQuestions.clear()
         autoDecided.clear()
@@ -4652,6 +4660,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         current.addEventListener('close', () => settle('Alma 实时连接已断开'), { once: true })
       })
       current.addEventListener('message', event => {
+        if (stopped || socket !== current) return
         try {
           const { type, data } = JSON.parse(String(event.data))
           if (typeof type !== 'string') return
@@ -4677,7 +4686,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             if (message) orca.panels.post('alma.stream.added', json({ threadId: id, message }))
           }
           if (id && /^(message_|generation_|thread_(generating|updated|workspace_set|deleted)$)/.test(type)) threadChanged(id)
-          if (/^(thread_|workspace_|generation_(completed|stopped|error)$|title_generated)/.test(type)) scheduleRefresh()
+          if (/^(thread_|workspace_|generation_(completed|stopped|error)$|personal_state_changed$|title_generated)/.test(type)) scheduleRefresh()
           if (type === 'generation_completed' && id && tracked.delete(id)) void notifyDone(id, socketBase)
           if ((type === 'generation_stopped' || type === 'generation_error') && id) tracked.delete(id)
         } catch { /* A malformed event does not interrupt HTTP refresh. */ }
@@ -4719,14 +4728,144 @@ export default function activate(orca: OrcaWorkerApi): void {
       if ((await orca.settings.get('notifyOnDone')) === false) return
       const data = await api<unknown>(base, `/api/threads?ids=${encodeURIComponent(id)}`)
       const thread = Array.isArray(data) ? data[0] : null
-      await orca.host.call('notifications.show', { title: 'Alma 会话完成', body: String(thread?.title || '会话').slice(0, 180) })
+      if (!stopped && isCurrentService(base)) {
+        await orca.host.call('notifications.show', { title: 'Alma 会话完成', body: String(thread?.title || '会话').slice(0, 180) })
+      }
     } catch { /* Notifications do not affect turn state. */ }
+  }
+
+  const dispatchKey = (scope: string) => `dispatches:v1:${encodeURIComponent(scope)}`
+  const dispatchId = (row: StoredDispatch) => `${row.kind}:${row.id}`
+  const recentDispatches = (rows: Map<string, StoredDispatch>) => [...rows.values()]
+    .filter((row): row is AlmaDispatchResult => row.status !== 'pending')
+    .sort((a, b) => b.completedAt - a.completedAt)
+
+  function dispatchHistory(scope: string) {
+    let history = dispatches.get(scope)
+    if (!history) {
+      history = orca.storage.get(dispatchKey(scope)).catch(() => null).then(value => {
+        const rows = new Map<string, StoredDispatch>()
+        if (!Array.isArray(value)) return rows
+        for (const entry of value) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+          if (typeof entry.id !== 'string' || typeof entry.threadId !== 'string' || typeof entry.title !== 'string') continue
+          if (entry.kind !== 'project' && entry.kind !== 'personal') continue
+          if (entry.status !== 'pending' && (
+            !['done', 'failed', 'stopped', 'unavailable'].includes(String(entry.status)) ||
+            typeof entry.completedAt !== 'number' || typeof entry.error !== 'string'
+          )) continue
+          const row = entry as StoredDispatch
+          rows.set(dispatchId(row), row)
+        }
+        return rows
+      })
+      dispatches.set(scope, history)
+    }
+    return history
+  }
+
+  function selectDispatchScope(base: string) {
+    const scope = serviceKey(base)
+    if (stopped || scope === dispatchScope) return scope
+    const switched = !!dispatchScope
+    dispatchScope = scope
+    terminalProjectReads.clear()
+    if (switched) {
+      orca.panels.post('alma.dispatch.results', [])
+      void dispatchHistory(scope).then(rows => {
+        const results = recentDispatches(rows)
+        if (!stopped && dispatchScope === scope && results.length) orca.panels.post('alma.dispatch.results', results)
+      })
+    }
+    return scope
+  }
+
+  function saveDispatches(scope: string, rows: Map<string, StoredDispatch>) {
+    for (const row of recentDispatches(rows).slice(12)) rows.delete(dispatchId(row))
+    // Serialize writes so a slower storage update cannot overwrite a newer terminal result.
+    dispatchWrites = dispatchWrites.then(() => orca.storage.set(dispatchKey(scope), json([...rows.values()])))
+      .catch(error => { orca.log(`could not save Alma dispatches: ${errorText(error).slice(0, 160)}`) })
+    return dispatchWrites
+  }
+
+  async function trackDispatch(base: string, row: StoredDispatch) {
+    const scope = serviceKey(base)
+    const rows = await dispatchHistory(scope)
+    rows.set(dispatchId(row), row)
+    await saveDispatches(scope, rows)
+    scheduleRefresh()
+  }
+
+  async function dispatchOutcome(base: string, row: Extract<StoredDispatch, { status: 'pending' }>): Promise<AlmaDispatchResult | null> {
+    try {
+      if (row.kind === 'project') {
+        const run = await getStatus(base, row.threadId)
+        if (run.busy || !['done', 'error', 'stopped'].includes(run.state)) return null
+        return { ...row, status: run.state === 'error' ? 'failed' : run.state === 'stopped' ? 'stopped' : 'done',
+          error: activityText(run.error, 300), completedAt: stamp(run.endedAt) || Date.now() }
+      }
+      const run = mapPersonalRun(await api(base, `/api/personal/runs/${encodeURIComponent(row.id)}`))
+      if (!run || run.id !== row.id || !['done', 'failed', 'stopped'].includes(run.status)) return null
+      const status = run.status === 'stopped' || /^stopped$/i.test(run.error.trim()) ? 'stopped' : run.status === 'failed' ? 'failed' : 'done'
+      return { ...row, threadId: run.threadId || row.threadId, status, error: activityText(run.error, 300), completedAt: run.completedAt || Date.now() }
+    } catch (error) {
+      // A failed read is retried. A definitive 404 cannot be a successful completion.
+      return missing(error) ? { ...row, status: 'unavailable', error: 'Alma 已找不到这次派发', completedAt: Date.now() } : null
+    }
+  }
+
+  async function reconcileDispatches(base: string) {
+    const scope = serviceKey(base)
+    const current = () => !stopped && dispatchScope === scope
+    const stillConfigured = async () => scope === serviceKey(await baseUrl(orca)) && current()
+    if (!current() || checkingDispatches.has(scope)) return
+    checkingDispatches.add(scope)
+    try {
+      const rows = await dispatchHistory(scope)
+      const finished: AlmaDispatchResult[] = []
+      for (const [key, row] of rows) {
+        if (!current()) break
+        if (row.status !== 'pending') continue
+        const result = await dispatchOutcome(base, row)
+        if (!current()) break
+        if (rows.get(key) !== row) { terminalProjectReads.delete(row); continue }
+        if (row.kind === 'project') {
+          // Like `alma thread wait`, confirm a quiescent result twice. A queued continuation can
+          // start just after a generation finishes, even though the catalog already looks idle.
+          const previous = terminalProjectReads.get(row)
+          terminalProjectReads.delete(row)
+          if (result && result.status !== 'unavailable' && result.status !== previous) {
+            terminalProjectReads.set(row, result.status)
+            continue
+          }
+        }
+        if (!result) continue
+        rows.set(key, result)
+        finished.push(result)
+      }
+      if (!finished.length) return
+      await saveDispatches(scope, rows)
+      if (!await stillConfigured()) return
+      orca.panels.post('alma.dispatch.results', recentDispatches(rows))
+      if ((await orca.settings.get('notifyOnDone')) === false) return
+      for (const row of finished) {
+        if (row.status === 'unavailable') continue
+        if (!await stillConfigured()) break
+        const title = row.status === 'done' ? 'Alma 任务完成' : row.status === 'failed' ? 'Alma 任务失败' : 'Alma 任务已停止'
+        await orca.host.call('notifications.show', { title, body: row.title.slice(0, 180) }).catch(() => {})
+      }
+    } finally {
+      checkingDispatches.delete(scope)
+    }
   }
 
   function refreshCatalog(): Promise<AlmaCatalog> {
     if (catalogRefresh) return catalogRefresh
     catalogRefresh = (async () => {
       const base = await baseUrl(orca)
+      // A failed directory read must not prevent direct status reads for accepted dispatches.
+      selectDispatchScope(base)
+      void reconcileDispatches(base).catch(() => {})
       const data = await getCatalog(base)
       if (stopped) return data
       if (!online) orca.panels.post('alma.connection', { online: true })
@@ -4735,10 +4874,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const running = new Set(data.threads.filter(t => t.busy).map(t => t.id))
       for (const id of tracked) {
         if (running.has(id)) continue
-        const run = await getStatus(base, id).catch(() => null)
+        const run = await getStatus(base, id).catch(error => {
+          if (missing(error)) tracked.delete(id)
+          return null
+        })
         if (run?.busy) running.add(id)
-        else if (run && tracked.delete(id) && run.state === 'done') void notifyDone(id, base)
-        else if (run && run.state === 'error') tracked.delete(id)
+        else if (run?.state === 'done' && tracked.delete(id)) void notifyDone(id, base)
+        else if (run?.state === 'error' || run?.state === 'stopped') tracked.delete(id)
       }
       const signature = JSON.stringify(data)
       if (signature !== catalogSignature) {
@@ -4761,6 +4903,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('alma.catalog', refreshCatalog)
+  orca.panels.handle('alma.dispatch.results', async () => {
+    const scope = selectDispatchScope(await baseUrl(orca))
+    const rows = await dispatchHistory(scope)
+    return scope === dispatchScope ? recentDispatches(rows) : []
+  })
   orca.panels.handle('alma.models', async () => getModels(await baseUrl(orca)))
   orca.panels.handle('alma.history', async ({ threadId, before }) => {
     const base = await baseUrl(orca)
@@ -4838,7 +4985,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // A text-only turn keeps the HTTP path: it is what every earlier version used, and it answers with
   // the model Alma really picked. Attachments cannot ride that route (it builds a single text part),
   // so those turns go over the thread socket with the parts Alma's own window sends.
-  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments }) => {
+  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments, projectTaskTitle }) => {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ')
     const message = optional(prompt, '消息')
@@ -4878,7 +5025,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       text: message as string, ...(pick && { model: pick })
     })
     if (!result?.ok) throw new Error('Alma 未确认接收消息')
-    tracked.add(id)
+    const title = activityText(projectTaskTitle, 160)
+    if (title) await trackDispatch(base, { kind: 'project', id, threadId: id, title, status: 'pending' })
+    else if (isCurrentService(base)) tracked.add(id)
     threadChanged(id)
     scheduleRefresh()
     return { model: typeof result.model === 'string' && result.model ? result.model : null, steered: result.steered === true }
@@ -5290,7 +5439,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('alma.overview', async () => getOverview(await baseUrl(orca)))
   orca.panels.handle('alma.personal.dispatch', async ({ title, task, model }) => {
     const base = await baseUrl(orca)
-    return dispatchPersonal(base, { title, task, model })
+    const run = await dispatchPersonal(base, { title, task, model })
+    await trackDispatch(base, { kind: 'personal', id: run.id, threadId: run.threadId, title: activityText(run.title, 160), status: 'pending' })
+    return run
   })
   orca.panels.handle('alma.personal.stop', async ({ runId }) => {
     const base = await baseUrl(orca)

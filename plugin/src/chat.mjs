@@ -37,6 +37,7 @@ const draftPrefix = 'alma.chat.draft.v1:'
 const draftLimit = 150000
 const state = {
   catalog: { threads: [], workspaces: [] }, catalogReady: false, models: [], modelError: '', online: null,
+  dispatchResults: [], seenDispatches: new Set(),
   project: '', selected: '', selectionVersion: 0, current: null, history: [], before: null,
   // Threads this frame created and Alma has not yet listed in a catalog: a catalog computed just
   // before the creation can arrive without them, and that must not look like an archived thread.
@@ -4411,6 +4412,66 @@ function projectTaskModelLine(receipt) {
   return `请求 ${modelName(receipt.requested)}，Alma 实际使用 ${modelName(receipt.accepted)}`
 }
 
+const dispatchStatusLabels = { done: '已完成', failed: '失败', stopped: '已停止', unavailable: '已不可用' }
+const dispatchResultKey = result => `${result.kind}:${result.id}:${result.completedAt}`
+const unreadDispatchCount = () => state.dispatchResults.filter(result => !state.seenDispatches.has(dispatchResultKey(result))).length
+let dispatchResultsRevision = 0
+
+function renderDispatchUnread() {
+  const count = unreadDispatchCount()
+  const badge = $('dispatch-unread')
+  badge.textContent = count || ''
+  badge.hidden = !count
+  $('open-orchestration').setAttribute('aria-label', count ? `编排，${count} 个新派发结果` : '编排')
+}
+
+function acknowledgeDispatches() {
+  state.seenDispatches = new Set(state.dispatchResults.map(dispatchResultKey))
+  renderDispatchUnread()
+}
+
+function applyDispatchResults(results) {
+  if (!Array.isArray(results) || JSON.stringify(results) === JSON.stringify(state.dispatchResults)) return
+  state.dispatchResults = results
+  const currentKeys = new Set(results.map(dispatchResultKey))
+  state.seenDispatches = new Set([...state.seenDispatches].filter(key => currentKeys.has(key)))
+  renderDispatchUnread()
+  renderProjectTaskReceipt()
+  const list = $('dispatch-results-list')
+  const focusedKey = list.contains(document.activeElement) ? focusKeyNow() : ''
+  $('dispatch-results').hidden = !results.length
+  list.replaceChildren(...results.map(result => {
+    const row = make('div', '', 'agent-row dispatch-result-row')
+    row.setAttribute('role', 'listitem')
+    const body = make('div', '', 'agent-body')
+    body.append(make('span', result.title, 'agent-name'))
+    const kind = result.kind === 'project' ? '项目任务' : '后台派发'
+    const status = [kind, dispatchStatusLabels[result.status], formatMoment(result.completedAt)].filter(Boolean).join(' · ')
+    body.append(make('span', status, 'agent-meta dispatch-result-status'))
+    if (result.error) body.append(make('span', result.error, 'agent-meta'))
+    row.append(body)
+    if (result.threadId && result.status !== 'unavailable') {
+      const open = button('在 Orca 中查看', 'project-thread-open', () => {
+        openOrchestrationThread({ id: result.threadId, title: result.title })
+      })
+      open.dataset.focusKey = `dispatch-result:${dispatchResultKey(result)}`
+      open.setAttribute('aria-label', `在 Orca 中查看：${result.title}`)
+      row.append(open)
+    }
+    return row
+  }))
+  restoreFocusKey(focusedKey)
+  if (focusedKey && !list.contains(document.activeElement)) {
+    $(results.length ? 'dispatch-results-heading' : 'orchestration-refresh').focus()
+  }
+}
+
+async function refreshDispatchResults() {
+  const revision = dispatchResultsRevision
+  const results = await call('alma.dispatch.results').catch(() => null)
+  if (revision === dispatchResultsRevision) applyDispatchResults(results)
+}
+
 let projectTaskReceiptSignature = ''
 function renderProjectTaskReceipt() {
   const task = state.orchestrationDialog.projectTask
@@ -4418,12 +4479,14 @@ function renderProjectTaskReceipt() {
   const rows = []
   if (task.receipt) {
     const receipt = task.receipt
-    rows.push(make('div', `已开始「${receipt.title}」`, 'project-task-receipt-title'))
+    const result = state.dispatchResults.find(item => item.kind === 'project' && item.threadId === receipt.thread.id)
+    rows.push(make('div', `${dispatchStatusLabels[result?.status] || '已开始'}「${receipt.title}」`, 'project-task-receipt-title'))
+    if (result?.error) rows.push(make('div', result.error, 'project-task-receipt-meta'))
     const where = projectFor(receipt.workspaceId)?.name || receipt.projectName
     if (where) rows.push(make('div', where, 'project-task-receipt-meta'))
     const modelLine = projectTaskModelLine(receipt)
     if (modelLine) rows.push(make('div', modelLine, 'project-task-receipt-meta'))
-    rows.push(projectTaskActions(receipt.thread, false))
+    if (result?.status !== 'unavailable') rows.push(projectTaskActions(receipt.thread, false))
   } else if (task.thread && !task.busy) {
     const thread = task.thread
     if (task.phase === 'mismatch') {
@@ -4574,7 +4637,7 @@ async function startProjectTask() {
   task.phase = 'sending'
   renderProjectTask()
   try {
-    const accepted = await call('alma.send', { threadId: thread.id, prompt, ...(model && { model }) })
+    const accepted = await call('alma.send', { threadId: thread.id, prompt, projectTaskTitle: thread.title || name, ...(model && { model }) })
     task.busy = false
     task.phase = ''
     task.thread = null
@@ -7603,6 +7666,8 @@ function openOrchestrationDialog() {
   renderProjectThreads()
   renderOrchestration()
   if (!orchestrationDialog.open) orchestrationDialog.showModal()
+  acknowledgeDispatches()
+  void refreshDispatchResults()
   void loadOrchestration()
   void loadOverviewSources()
   void loadRoutines()
@@ -9825,7 +9890,7 @@ async function initialize() {
   state.initialized = true
   state.historyLoading = !!state.selected
   showContext()
-  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals(), refreshQuestions()])
+  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals(), refreshQuestions(), refreshDispatchResults()])
 }
 
 $('show-explorer').onclick = () => setExplorer(true)
@@ -10042,7 +10107,7 @@ for (const id of ['heartbeat-enabled', 'heartbeat-interval', 'heartbeat-start', 
 $('close-orchestration').onclick = closeOrchestrationDialog
 $('orchestration-refresh').onclick = () => {
   void Promise.all([
-    refreshCatalog(), refreshApprovals(), refreshQuestions(), loadOrchestration(), loadOverviewSources(),
+    refreshCatalog(), refreshApprovals(), refreshQuestions(), refreshDispatchResults(), loadOrchestration(), loadOverviewSources(),
     loadRoutines(), loadHeartbeat(), loadBoards(), loadSwarms(), loadHerdr(), loadHerdrSleeping()
   ])
 }
@@ -10314,6 +10379,14 @@ new ResizeObserver(() => {
 }).observe(document.querySelector('.composer-region'))
 
 host.plugin.on('alma.catalog.changed', applyCatalog)
+host.plugin.on('alma.dispatch.results', results => {
+  dispatchResultsRevision += 1
+  if (Array.isArray(results) && !results.length) {
+    state.orchestrationDialog.projectTask.receipt = null
+    renderProjectTaskReceipt()
+  }
+  applyDispatchResults(results)
+})
 host.plugin.on('alma.connection', ({ online, error }) => {
   const reconnected = online && state.online === false
   setOnline(online)

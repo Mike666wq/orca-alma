@@ -119,6 +119,10 @@ export async function startSmokeServer({ pluginDir, baseUrl, port = 0 }) {
       }
     },
     commands: { register: (id, handler) => commands.set(id, handler) },
+    storage: {
+      get: async key => state.storage.get(key) ?? null,
+      set: async (key, value) => { state.storage.set(key, value); broadcast('storage', { key }) }
+    },
     log: (...parts) => console.error('[worker]', ...parts)
   })
 
