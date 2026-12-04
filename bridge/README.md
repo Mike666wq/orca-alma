@@ -53,7 +53,7 @@ Targeted `alma_thread_spawn` tests start the same stdio server with a fake `alma
 executable, so they contact no model and create no thread:
 
 ```bash
-(cd bridge && npm test)    # 26 tests: argv, stdin, inheritance, failures, read-back, no retry
+(cd bridge && npm test)    # Dispatch, model read-back, and simulated Orca callbacks
 ```
 
 ## Registering with a client (optional, and yours to run)
@@ -111,13 +111,32 @@ session: a running MCP server keeps the code it started with.
 Delegate and collect:
 
 ```
-alma_thread_spawn   { title, prompt, project, model }        → thread id, then the send line
+alma_thread_spawn   { title, prompt, project, model, return_mode, timeout }  → thread id, then the send line
 alma_thread_wait    { thread_ids: [id], timeout: "30m" }
 alma_thread_messages{ thread_id: id, limit: 20, full: true }
 ```
 
-`project` and `model` are both optional. Without `model`, the tool runs the same single
-`alma thread spawn [--project id] <title>` call it always did. With `provider:model` (for
+`return_mode` controls result delivery for both `alma_thread_spawn` and `alma_thread_send`.
+
+- **`notify`** is the default when the bridge starts inside an Orca chat with
+  `ORCA_AGENT_SESSION_ID`. The tool returns the dispatch receipt immediately. The bridge
+  confirms a terminal result with two consecutive Alma status reads and queues a message to
+  the originating chat with `orca agent send`. The message includes the outcome, thread ID,
+  and the latest assistant reply when available. At the deadline it reports that completion
+  is still unconfirmed. Orca queues the message behind any current turn.
+- **`block`** keeps the tool call open until Alma finishes and returns the result in that call.
+  A failed wait includes the thread ID and CLI error.
+- **`none`** returns the dispatch receipt only. It is the default outside an Orca chat. Follow
+  up with `alma_thread_wait` and `alma_thread_messages`.
+
+`timeout` defaults to two hours for both result modes. A notification watch lives in the bridge
+process. After a disconnect or restart, use the receipt's thread ID to recover the result with
+`alma_thread_wait` or `alma_thread_messages`. CLI rejection is logged on stderr. For an
+existing thread, wait for its outstanding dispatch to settle before sending another prompt.
+Use `alma_bridge_info` to check the current process's `default_return_mode`.
+
+`project` and `model` are both optional. A receipt-only spawn without `model` uses the original
+`alma thread spawn` path. With `provider:model` (for
 example `magpie:mint/auto/deepseek-v4.1-flash`), it runs `alma thread create` and then
 `alma thread send <id> --model <model> --file -`: the first turn runs with exactly the
 requested model, never Alma's default. The output is the thread id on the first line, then

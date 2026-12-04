@@ -16,6 +16,7 @@
 //   node src/smoke/run.mjs
 // Environment: ALMA_SMOKE_DEPS   node_modules holding playwright (default /tmp/alma-orca-ui-deps/node_modules)
 //              ALMA_SMOKE_CHROME Chrome executable (default /Applications/Google Chrome.app/Contents/MacOS/Google Chrome)
+//              ALMA_SMOKE_MODEL Exact Alma model key for the first conversation (defaults to GPT-6-Luna)
 //              ALMA_SMOKE_BASE   Alma API (default http://127.0.0.1:23001)
 //              ALMA_SMOKE_SHOTS  screenshots (default /tmp/alma-orca-ui-shots)
 // Whatever happens, the run archives the one project it created in `finally` — the row stays in Alma
@@ -33,6 +34,7 @@ import { archiveRunWorkspace, singleFlight, smokeWorkspaceIdentity } from './wor
 
 const deps = process.env.ALMA_SMOKE_DEPS || '/tmp/alma-orca-ui-deps/node_modules'
 const chrome = process.env.ALMA_SMOKE_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const smokeModel = process.env.ALMA_SMOKE_MODEL || 'magpie:mint/codex/gpt-6-luna'
 const baseUrl = process.env.ALMA_SMOKE_BASE || 'http://127.0.0.1:23001'
 const shotsDir = process.env.ALMA_SMOKE_SHOTS || '/tmp/alma-orca-ui-shots'
 const pluginDir = fileURLToPath(new URL('../..', import.meta.url))
@@ -295,15 +297,11 @@ try {
   await step('a model is picked for the new chat', async () => {
     await page.click('#choose-model')
     await page.waitForSelector('#models .model-option')
-    // Pick the routing-group model this session runs on (`mint/auto/deepseek-v4.1-flash`), not the
-    // provider's bare default. The search matches the key, the name and the provider.
-    await page.fill('#model-search', 'deepseek-v4.1-flash')
+    await page.fill('#model-search', smokeModel)
     const options = page.locator('#models .model-option')
-    assert(await options.count() >= 1, 'the routing model is not in the picker')
-    await options.first().click()
+    assert(await options.count() === 1, `expected one picker result for ${smokeModel}`)
+    await options.click()
     report.requestedModel = (await text('#model-label')).trim()
-    assert(report.requestedModel && report.requestedModel !== 'Alma 默认模型', `model label ${report.requestedModel}`)
-    assert(report.requestedModel.toLowerCase().includes('v4.1'), `picked ${report.requestedModel}`)
     return report.requestedModel
   })
 
@@ -313,18 +311,20 @@ try {
     await send(prompts.first)
     await waitRunning()
     await waitIdle()
-    await waitAssistants(1)
-    await waitReply('ORCA-SMOKE-OK-1')
-    await sleep(300)
     const created = (await since('alma.thread.create', id))[0]
     assert(created?.ok, `alma.thread.create failed: ${created?.error}`)
     assert(created.input.workspaceId === report.projectId, `thread created in ${created.input.workspaceId}, expected ${report.projectId}`)
     assert(created.result.workspaceId === report.projectId, `thread landed in ${created.result.workspaceId}`)
+    assert(created.input.model === smokeModel, `picker sent ${created.input.model}, expected ${smokeModel}`)
     assert(created.input.model === created.result.model, `thread model ${created.result.model} vs requested ${created.input.model}`)
     mainId = created.result.id
     report.threads.main = mainId
     const record = await sendRecord((await since('alma.send', id))[0], mainId)
     assert(record.requested === created.input.model, `send used ${record.requested}, thread created with ${created.input.model}`)
+    const state = await page.locator('#run-label').textContent()
+    assert(state !== '执行失败', `Alma run failed for ${record.requested}: ${await text('#feedback')}`)
+    await waitAssistants(1)
+    await waitReply('ORCA-SMOKE-OK-1')
     report.replies.first = (await lastAssistant()).trim().slice(0, 200)
     assert(report.replies.first.includes('ORCA-SMOKE-OK-1'), `reply was ${JSON.stringify(report.replies.first)}`)
     await shot('02-first-reply')

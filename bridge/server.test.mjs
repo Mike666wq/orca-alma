@@ -63,6 +63,29 @@ if (argv[0] === "thread" && argv[1] === "send") {
   console.log("✅ Started a turn in " + id + " with " + model + ". Join it with: alma thread wait " + id);
   process.exit(0);
 }
+if (argv[0] === "thread" && argv[1] === "wait") {
+  if (process.env.FAKE_ALMA_WAIT_FAIL === "1") { console.error("fake wait failed"); process.exit(1); }
+  console.log(process.env.FAKE_ALMA_WAIT_OUT || "WAITED " + argv[2]);
+  process.exit(0);
+}
+if (argv[0] === "thread" && argv[1] === "messages") {
+  // The real CLI answers with the envelope the worker maps: chronological rows
+  // whose message carries role and text parts.
+  if (process.env.FAKE_ALMA_PAGINATED === "1" && !argv.includes("--offset")) {
+    console.log(JSON.stringify({ total: 8, messages: [
+      { message: { role: "assistant", parts: [{ type: "text", text: "OLDEST-PAGE" }] } },
+    ] }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({
+    messages: [
+      { message: { role: "assistant", parts: [{ type: "text", text: "PREVIOUS-REPLY" }] } },
+      { message: { role: "user", parts: [{ type: "text", text: "the prompt" }] } },
+      { message: { role: "assistant", parts: [{ type: "text", text: process.env.FAKE_ALMA_LAST_REPLY || "fake reply" }] } },
+    ],
+  }));
+  process.exit(0);
+}
 if (argv[0] === "thread" && argv[1] === "spawn") {
   console.log("OLD-SPAWN-ID");
   process.exit(0);
@@ -83,6 +106,7 @@ function makeHarness(t, env = {}) {
   // instead of reaching the real Alma on the development host.
   const baseEnv = { ...process.env };
   delete baseEnv.ALMA_THREAD_ID;
+  delete baseEnv.ORCA_AGENT_SESSION_ID;
 
   const child = spawn(process.execPath, [serverPath], {
     env: {
@@ -172,6 +196,9 @@ function makeHarness(t, env = {}) {
     },
     argvs() {
       return this.calls().map((c) => c.argv);
+    },
+    stderr() {
+      return stderr;
     },
   };
 }
@@ -644,4 +671,370 @@ test("alma_bridge_info is read-only and reports version, start time and model di
   assert.ok(Date.parse(info.started_at) <= Date.now() + 1000);
   assert.ok(info.uptime_seconds >= 0);
   assert.deepEqual(h.calls(), [], "the tool makes no Alma call");
+});
+
+/* ---------------- return modes ---------------- */
+
+test("spawn exposes return_mode and stays return-at-once by default", async (t) => {
+  const h = makeHarness(t);
+  await h.start();
+
+  const list = await h.request("tools/list", {});
+  const spawn = list.result.tools.find((tool) => tool.name === "alma_thread_spawn");
+  assert.equal(spawn.inputSchema.properties.return_mode.type, "string");
+  assert.deepEqual(spawn.inputSchema.properties.return_mode.enum, ["block", "notify", "none"]);
+
+  // The default must not change: no model, no return mode is still one `thread spawn`.
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p" },
+  });
+  assert.equal(h.text(msg).trim(), "OLD-SPAWN-ID");
+  assert.deepEqual(h.argvs(), [["thread", "spawn", "--file", "-", "t"]]);
+});
+
+test("an unrecognised return_mode is refused before anything is created", async (t) => {
+  const h = makeHarness(t);
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", return_mode: "later" },
+  });
+  assert.equal(msg.result.isError, true);
+  assert.match(h.text(msg), /Invalid return_mode/);
+  assert.deepEqual(h.calls(), [], "no Alma call was made");
+});
+
+test("return_mode notify is refused when the bridge has no Orca session to wake", async (t) => {
+  // The development host runs inside an Orca chat, so the variable must be
+  // cleared explicitly for this case to mean what it says.
+  const h = makeHarness(t, { ORCA_AGENT_SESSION_ID: "" });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", return_mode: "notify" },
+  });
+  assert.equal(msg.result.isError, true);
+  assert.match(h.text(msg), /ORCA_AGENT_SESSION_ID/);
+  assert.deepEqual(h.calls(), [], "no Alma call was made");
+});
+
+test("return_mode block waits for the thread and returns its result", async (t) => {
+  const h = makeHarness(t, { FAKE_ALMA_WAIT_OUT: "THE-ANSWER-42", ALMA_THREAD_ID: "parent" });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", return_mode: "block", timeout: "30m" },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  const text = h.text(msg);
+  assert.match(text, /^FAKE-THREAD-1/);
+  assert.match(text, /Return mode: block/);
+  assert.match(text, /THE-ANSWER-42/, "the result comes back with the call");
+  assert.deepEqual(h.argvs(), [
+    ["project", "current"],
+    ["thread", "create", "--project", "FAKE-WS-1", "t"],
+    ["thread", "send", "FAKE-THREAD-1", "--file", "-"],
+    ["thread", "wait", "FAKE-THREAD-1", "--timeout", "1800s"],
+  ]);
+});
+
+test("return_mode block with a model still verifies the model before waiting", async (t) => {
+  const alma = await readbackServer(t, { status: 200, body: { model: FULL_MODEL } });
+  const h = makeHarness(t, { FAKE_ALMA_WAIT_OUT: "MODELLED-ANSWER", ALMA_API_URL: alma.url });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: SHORT_MODEL, return_mode: "block" },
+  });
+
+  assert.equal(msg.result.isError, undefined);
+  const text = h.text(msg);
+  assert.match(text, /^FAKE-THREAD-1/);
+  assert.match(text, /MODELLED-ANSWER/);
+  assert.ok(h.argvs().some((argv) => argv[0] === "thread" && argv[1] === "wait"));
+  assert.deepEqual(alma.requests, ["/api/threads/FAKE-THREAD-1"]);
+});
+
+test("an unavailable model read-back preserves the requested result", async (t) => {
+  const h = makeHarness(t, { FAKE_ALMA_WAIT_OUT: "WAITED-WITH-UNKNOWN-MODEL" });
+  await h.start();
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", model: SHORT_MODEL, return_mode: "block" },
+  });
+  assert.match(h.text(msg), /verification: unknown/);
+  assert.match(h.text(msg), /WAITED-WITH-UNKNOWN-MODEL/);
+});
+
+test("a failed wait is reported without discarding the thread", async (t) => {
+  const h = makeHarness(t, { FAKE_ALMA_WAIT_FAIL: "1" });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "t", prompt: "p", return_mode: "block" },
+  });
+  assert.equal(msg.result.isError, true);
+  assert.match(h.text(msg), /FAKE-THREAD-1/);
+  assert.match(h.text(msg), /was started, but waiting for it did not succeed/);
+});
+
+test("alma_thread_send keeps its return-at-once default and exposes return_mode", async (t) => {
+  const h = makeHarness(t);
+  await h.start();
+
+  const list = await h.request("tools/list", {});
+  const send = list.result.tools.find((tool) => tool.name === "alma_thread_send");
+  assert.deepEqual(send.inputSchema.properties.return_mode.enum, ["block", "notify", "none"]);
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_send",
+    arguments: { thread_id: "T1", prompt: "hello", model: MODEL },
+  });
+  assert.equal(msg.result.isError, undefined);
+  assert.deepEqual(h.argvs(), [["thread", "send", "T1", "--model", MODEL, "hello"]]);
+});
+
+test("alma_thread_send with return_mode block waits and returns the result", async (t) => {
+  const h = makeHarness(t, { FAKE_ALMA_WAIT_OUT: "SEND-ANSWER" });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_send",
+    arguments: { thread_id: "T1", prompt: "hello", return_mode: "block", timeout: "10m" },
+  });
+  assert.equal(msg.result.isError, undefined);
+  assert.match(h.text(msg), /SEND-ANSWER/);
+  assert.match(h.text(msg), /Return mode: block/);
+  // The prompt rides stdin in this mode so flag-like text cannot be parsed as an option.
+  assert.deepEqual(h.argvs(), [
+    ["thread", "send", "T1", "--file", "-"],
+    ["thread", "wait", "T1", "--timeout", "600s"],
+  ]);
+  assert.equal(h.calls()[0].stdin, "hello");
+});
+
+test("alma_thread_send refuses a bad return_mode and a notify without an Orca session", async (t) => {
+  const bad = makeHarness(t);
+  await bad.start();
+  const invalid = await bad.request("tools/call", {
+    name: "alma_thread_send",
+    arguments: { thread_id: "T1", prompt: "hello", return_mode: "soon" },
+  });
+  assert.equal(invalid.result.isError, true);
+  assert.match(bad.text(invalid), /Invalid return_mode/);
+  assert.deepEqual(bad.calls(), [], "nothing was sent");
+
+  const h = makeHarness(t, { ORCA_AGENT_SESSION_ID: "" });
+  await h.start();
+  const refused = await h.request("tools/call", {
+    name: "alma_thread_send",
+    arguments: { thread_id: "T1", prompt: "hello", return_mode: "notify" },
+  });
+  assert.equal(refused.result.isError, true);
+  assert.match(h.text(refused), /ORCA_AGENT_SESSION_ID/);
+  assert.deepEqual(h.calls(), [], "nothing was sent");
+});
+
+/* ---------------- notify: a finished thread is reported back ---------------- */
+
+// A stand-in for `orca agent send`: records its argv and answers the way the CLI does.
+const fakeOrca = `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+const argv = process.argv.slice(2);
+appendFileSync(process.env.FAKE_ORCA_LOG, JSON.stringify({ argv }) + "\\n");
+if (process.env.FAKE_ORCA_FAIL === "1") { console.error("fake orca refused"); process.exit(1); }
+console.log(JSON.stringify({ ok: true, requestId: "req-1" }));
+process.exit(0);
+`;
+
+// A stand-in for Alma's run-status and thread read, so a watch can settle without real Alma.
+function almaStatusServer(t, states) {
+  let index = 0;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    const state = states[Math.min(index++, states.length - 1)];
+    res.statusCode = state.status ?? 200;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(state.body));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      t.after(() => new Promise((done) => server.close(done)));
+      resolve({ url: `http://127.0.0.1:${server.address().port}`, requests });
+    });
+  });
+}
+
+function orcaStandIn(t, env = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "orca-standin-"));
+  const bin = join(dir, "orca");
+  const log = join(dir, "orca.jsonl");
+  writeFileSync(bin, fakeOrca);
+  chmodSync(bin, 0o755);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return {
+    // ALMA_BRIDGE_ORCA_BIN overrides the inherited ORCA_CLI_COMMAND, which on a
+    // development host points at the real Orca.
+    env: { ALMA_BRIDGE_ORCA_BIN: bin, FAKE_ORCA_LOG: log, ...env },
+    sent() {
+      if (!existsSync(log)) return [];
+      return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    },
+  };
+}
+
+test("the notify message carries the assistant reply text, not the raw JSON", async (t) => {
+  const alma = await almaStatusServer(t, [
+    { body: { busy: false, state: "done" } },
+    { body: { busy: false, state: "done" } },
+  ]);
+  const orca = orcaStandIn(t);
+  const h = makeHarness(t, {
+    ALMA_API_URL: alma.url,
+    FAKE_ALMA_LAST_REPLY: "PLAIN-REPLY-TEXT",
+    FAKE_ALMA_PAGINATED: "1",
+    ORCA_AGENT_SESSION_ID: "orca_session_id:test-5",
+    ...orca.env,
+  });
+  await h.start();
+  await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "Plain", prompt: "p", return_mode: "notify" },
+  });
+  const deadline = Date.now() + 20_000;
+  while (!orca.sent().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const text = orca.sent()[0].argv[3];
+  assert.match(text, /PLAIN-REPLY-TEXT/);
+  assert.doesNotMatch(text, /PREVIOUS-REPLY|OLDEST-PAGE/);
+  assert.ok(h.argvs().some((argv) => argv.slice(-2).join(" ") === "--offset 5"));
+  assert.ok(!text.includes('"messages"'), `no raw envelope in the message: ${text}`);
+});
+
+test("Orca chat dispatches default to notify and return the finished result", async (t) => {
+  // Two terminal reads settle the watch; a third would only slow the test down.
+  const alma = await almaStatusServer(t, [
+    { body: { busy: true, state: "running" } },
+    { body: { busy: false, state: "done" } },
+    { body: { busy: false, state: "done" } },
+  ]);
+  const orca = orcaStandIn(t);
+  const h = makeHarness(t, {
+    ALMA_API_URL: alma.url,
+    FAKE_ALMA_LAST_REPLY: "NOTIFY-REPLY-BODY",
+    ORCA_AGENT_SESSION_ID: "orca_session_id:test-1",
+    ...orca.env,
+  });
+  await h.start();
+
+  const msg = await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "Docs", prompt: "p" },
+  });
+
+  // The call itself must not wait for the task.
+  assert.equal(msg.result.isError, undefined);
+  assert.match(h.text(msg), /Return mode: notify/);
+  assert.match(h.text(msg), /^FAKE-THREAD-1/);
+  assert.ok(!h.argvs().some((argv) => argv[0] === "thread" && argv[1] === "wait"), "the call did not block");
+
+  // The watch settles on its own and reports back.
+  const deadline = Date.now() + 20_000;
+  while (!orca.sent().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const sent = orca.sent();
+  assert.equal(sent.length, 1, "exactly one message was sent");
+  assert.deepEqual(sent[0].argv.slice(0, 3), ["agent", "send", "orca_session_id:test-1"]);
+  // Orca rejects a --retry-request that it did not issue itself, so none is sent.
+  assert.ok(!sent[0].argv.includes("--retry-request"), "no forged replay id");
+  assert.equal(sent[0].argv.at(-1), "--json");
+  const text = sent[0].argv[3];
+  assert.match(text, /Alma task finished: Docs \(finished\)/);
+  assert.match(text, /FAKE-THREAD-1/);
+  assert.match(text, /NOTIFY-REPLY-BODY/, "the reply travels with the message");
+  assert.ok(alma.requests.some((url) => url === "/api/threads/FAKE-THREAD-1/run-status"));
+});
+
+test("a watch that Alma cannot settle sends nothing", async (t) => {
+  const alma = await almaStatusServer(t, [{ status: 404, body: { error: "No such thread" } }]);
+  const orca = orcaStandIn(t);
+  const h = makeHarness(t, {
+    ALMA_API_URL: alma.url,
+    ORCA_AGENT_SESSION_ID: "orca_session_id:test-2",
+    ...orca.env,
+  });
+  await h.start();
+
+  await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "Gone", prompt: "p", return_mode: "notify" },
+  });
+  await new Promise((r) => setTimeout(r, 8_000));
+  assert.deepEqual(orca.sent(), [], "a missing thread is not reported as finished");
+});
+
+test("a refused wake-up is never reported as delivered", async (t) => {
+  // Real Orca answers an unknown session with ok:false and exit 1; a stand-in
+  // that exits 0 while saying ok:false must not be believed either.
+  const alma = await almaStatusServer(t, [
+    { body: { busy: false, state: "done" } },
+    { body: { busy: false, state: "done" } },
+  ]);
+  const orca = orcaStandIn(t, { FAKE_ORCA_FAIL: "1" });
+  const h = makeHarness(t, {
+    ALMA_API_URL: alma.url,
+    ORCA_AGENT_SESSION_ID: "orca_session_id:test-3",
+    ...orca.env,
+  });
+  await h.start();
+
+  await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "Refused", prompt: "p", return_mode: "notify" },
+  });
+  const deadline = Date.now() + 20_000;
+  while (!orca.sent().length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  assert.equal(orca.sent().length, 1, "the bridge tried exactly once");
+  // The tool result already returned; the failure is visible on stderr, never silent.
+  assert.ok(h.stderr().includes("could not message Orca session"), `stderr names the failure: ${h.stderr()}`);
+});
+
+test("an ok:false reply is treated as a refusal even when the command exits 0", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "orca-zero-exit-"));
+  const bin = join(dir, "orca");
+  const log = join(dir, "orca.jsonl");
+  writeFileSync(bin, `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+appendFileSync(process.env.FAKE_ORCA_LOG, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+console.log(JSON.stringify({ ok: false, error: { message: "chat is fenced" } }));
+process.exit(0);
+`);
+  chmodSync(bin, 0o755);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const alma = await almaStatusServer(t, [
+    { body: { busy: false, state: "done" } },
+    { body: { busy: false, state: "done" } },
+  ]);
+  const h = makeHarness(t, {
+    ALMA_API_URL: alma.url,
+    ORCA_AGENT_SESSION_ID: "orca_session_id:test-4",
+    ALMA_BRIDGE_ORCA_BIN: bin,
+    FAKE_ORCA_LOG: log,
+  });
+  await h.start();
+  await h.request("tools/call", {
+    name: "alma_thread_spawn",
+    arguments: { title: "Zero", prompt: "p", return_mode: "notify" },
+  });
+  const deadline = Date.now() + 20_000;
+  while (!existsSync(log) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.match(h.stderr(), /chat is fenced/, "the refusal is named, not swallowed");
 });

@@ -26,7 +26,7 @@ const ALMA_BIN = process.env.ALMA_BIN || `${homedir()}/.local/bin/alma`;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 /** The Alma Console release this bridge ships with; shown by alma_bridge_info. */
-const BRIDGE_VERSION = "0.42.0";
+const BRIDGE_VERSION = "0.70.0";
 
 /** Same default as the alma CLI; used only to read a thread back after a model send. */
 const ALMA_API_URL = (process.env.ALMA_API_URL || "http://localhost:23001").replace(/\/+$/, "");
@@ -146,6 +146,8 @@ function runAlma(argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
 
 /**
  * Read a thread's current model back from Alma (GET /api/threads/:id).
+/**
+ * Read a thread's current model back from Alma (GET /api/threads/:id).
  *
  * The CLI has no subcommand that prints a thread's model, and `thread send`
  * exiting 0 does not prove the requested model was applied — an older daemon
@@ -153,6 +155,259 @@ function runAlma(argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
  * unknown, never as a mismatch and never as success: the send may still have
  * used the requested model.
  */
+/**
+ * How a finished Alma thread gets back to the agent that dispatched it.
+ *
+ * `alma thread wait` blocks the tool call and hands the result back as the tool
+ * result, which works with every MCP client. `orca agent send` is the only way
+ * to reach a running Orca chat session from outside it: it queues the message
+ * behind the current turn (or steers it with --now), so a dispatched task can
+ * report back while the agent has already ended its turn. A bridge started in
+ * an Orca chat defaults to notify; other clients keep receipt-only behavior.
+ */
+const RETURN_MODES = new Set(["block", "notify", "none"]);
+const RETURN_MODE_DESCRIPTION = "How the finished turn comes back: 'block' waits, 'notify' messages the originating Orca chat, and 'none' returns only the dispatch receipt. Defaults to 'notify' in Orca chats and 'none' elsewhere.";
+
+function defaultReturnMode() {
+  return orcaSessionId() ? "notify" : "none";
+}
+
+/** The Orca chat session this bridge process was started by, when there is one. */
+function orcaSessionId() {
+  const id = process.env.ORCA_AGENT_SESSION_ID;
+  return typeof id === "string" && id.trim() ? id.trim() : "";
+}
+
+/** `orca agent send` needs the binary Orca put on PATH for its own agents. */
+function orcaBin() {
+  // An explicit override wins, so a test (or a host with its own Orca build)
+  // can point this at a specific binary without relying on inherited variables.
+  if (process.env.ALMA_BRIDGE_ORCA_BIN) return process.env.ALMA_BRIDGE_ORCA_BIN;
+  if (process.env.ORCA_CLI_COMMAND) return process.env.ORCA_CLI_COMMAND;
+  const dir = process.env.ORCA_CLI_BIN_DIR;
+  return dir ? `${dir.replace(/\/+$/, "")}/orca` : "orca";
+}
+
+/**
+ * Run a command with an argv array (never a shell) and collect its output.
+ * Never rejects: a failure is a value the caller decides how to report.
+ */
+function runCommand(bin, argv, { stdin, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(bin, argv, { env: { ...process.env }, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (e) {
+      resolve({ code: -1, out: "", err: String(e), timedOut: false });
+      return;
+    }
+    let out = "";
+    let err = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 2000);
+    }, timeoutMs);
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out, err: String(e), timedOut }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, out, err, timedOut }); });
+    if (stdin !== undefined) child.stdin.end(stdin);
+    else child.stdin.end();
+  });
+}
+
+/**
+ * Hand a finished thread back to the Orca chat that dispatched it.
+ *
+ * Returns what actually happened, so the caller can tell the agent whether a
+ * wake-up was delivered, refused, or never attempted. A message that is only
+ * accepted is not a delivered answer, so this never claims more than the CLI
+ * reported.
+ */
+async function notifyOrcaSession(threadId, title, reply, detail = "") {
+  const session = orcaSessionId();
+  if (!session) return { ok: false, reason: "no Orca session id in this bridge's environment" };
+  const text =
+    `Alma task finished: ${title}\n` +
+    `Thread: ${threadId}\n` +
+    `Read the full result with alma_thread_messages { "thread_id": "${threadId}", "limit": 20, "full": true }.\n\n` +
+    (detail ? `Status detail:\n${detail}\n\n` : "") +
+    `Last reply:\n${reply || "(no reply text)"}`;
+  // No --retry-request: Orca accepts only a UUID it issued itself for an
+  // earlier send, and rejects anything else. A watch sends at most once per
+  // thread anyway, so there is no duplicate to replay.
+  const res = await runCommand(orcaBin(), ["agent", "send", session, text, "--json"], {
+    timeoutMs: 30_000,
+  });
+  // The exit code alone is not the whole answer: a JSON reply with ok:false is
+  // a refusal even if the CLI ever exits 0.
+  let reported;
+  try {
+    reported = JSON.parse(res.out.trim());
+  } catch {
+    reported = null;
+  }
+  if (res.code === 0 && reported?.ok === true) {
+    console.error(`alma-orca-bridge: reported ${threadId} back to Orca session ${session}`);
+    return { ok: true, detail: res.out.trim() };
+  }
+  const why = reported?.error?.message || (res.err || res.out).trim() || "missing Orca acceptance receipt";
+  // A wake-up that did not land must never be silent: the agent was told it
+  // would be messaged, so say on stderr that it was not.
+  console.error(`alma-orca-bridge: could not message Orca session ${session} about ${threadId}: ${why}`);
+  return { ok: false, reason: why };
+}
+
+/**
+ * What a dispatched thread does after Alma accepted it.
+ *
+ * `none` keeps the historical answer: the id and the send line, nothing more.
+ * `block` waits for the turn and returns its result as this tool's result, the
+ * way a subagent's result returns. `notify` returns at once and lets a
+ * background watch message the dispatching Orca chat when the thread finishes.
+ */
+async function settleDispatch(threadId, title, sendLine, returnMode, waitMs) {
+  if (returnMode === "none") return { text: `${threadId}\n${sendLine}` };
+
+  if (returnMode === "notify") {
+    // Not awaited: the tool result must not wait for the watch.
+    void watchThread(threadId, title, { timeoutMs: waitMs }).catch((error) => {
+      console.error(`alma-orca-bridge: could not track ${threadId}: ${error.message}`);
+    });
+    return {
+      text:
+        `${threadId}\n${sendLine}\n\n` +
+        `Return mode: notify. This call returns now; when the thread finishes, the bridge messages this Orca chat with the outcome, ` +
+        `and you can read the full result with alma_thread_messages. The bridge reports a timeout if it cannot confirm completion within ${Math.round(waitMs / 1000)} seconds.`,
+    };
+  }
+
+  const timeout = `${Math.max(1, Math.round(waitMs / 1000))}s`;
+  const argv = ["thread", "wait", threadId, "--timeout", timeout];
+  const waited = await runAlma(argv, { timeoutMs: waitMs + 60_000 });
+  if (waited.code !== 0) {
+    return {
+      isError: true,
+      text:
+        `Thread ${threadId} was started, but waiting for it did not succeed. The thread is kept and nothing was retried; ` +
+        `inspect it with alma_thread_messages.\n${failureText(argv, waited, waitMs + 60_000)}`,
+    };
+  }
+  return {
+    text:
+      `${threadId}\n${sendLine}\n\n` +
+      `Return mode: block. The thread finished within this call.\n\n--- result ---\n${lastReplyOf(waited.out)}`,
+  };
+}
+
+/** Read Alma's latest message page. The CLI defaults to offset 0 (the oldest page). */
+async function readLatestReply(threadId) {
+  const limit = 3;
+  const argv = ["thread", "messages", threadId, String(limit), "--full", "--json"];
+  try {
+    const first = await runAlma(argv, { timeoutMs: 60_000 });
+    if (first.code !== 0) return "";
+    const parsed = JSON.parse(first.out);
+    const offset = Number.isSafeInteger(parsed?.total) ? parsed.total - limit : 0;
+    if (offset <= 0) return replyTextFrom(parsed);
+    const latest = await runAlma([...argv, "--offset", String(offset)], { timeoutMs: 60_000 });
+    return latest.code === 0 ? replyTextFrom(JSON.parse(latest.out)) : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Find the latest assistant text after the latest user message. */
+function replyTextFrom(parsed, max = 2000) {
+  const rows = Array.isArray(parsed?.messages) ? parsed.messages : Array.isArray(parsed) ? parsed : [];
+  for (const row of rows.slice().reverse()) {
+    const message = row?.message ?? row;
+    if (message?.role === "user") break;
+    if (message?.role !== "assistant" || !Array.isArray(message.parts)) continue;
+    const text = message.parts
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => part.text.trim())
+      .filter(Boolean)
+      .join("\n");
+    if (text) return lastReplyOf(text, max);
+  }
+  return "";
+}
+
+function lastReplyOf(text, max = 4000) {
+  const trimmed = String(text || "").trim();
+  return trimmed.length > max ? `${trimmed.slice(0, max)}\n…(truncated)` : trimmed;
+}
+
+/**
+ * One background watch per dispatched thread. It polls Alma's own run status
+ * (the authoritative read, not the CLI's own waiting loop) and, once the thread
+ * is quiescent, reports back through `orca agent send`. A watch never sends a
+ * second message for the same watch, and stops on its own if the thread
+ * disappears.
+ */
+const watches = new Map();
+const pendingSends = new Set();
+
+async function readRunStatus(threadId) {
+  const url = `${ALMA_API_URL}/api/threads/${encodeURIComponent(threadId)}/run-status`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), READBACK_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { headers: { accept: "application/json" }, signal: controller.signal });
+    if (res.status === 404) return { ok: false, missing: true, error: "thread not found" };
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+    const data = await res.json();
+    const state = String(data?.state || "");
+    if (data?.busy) return { ok: true, busy: true, state };
+    // `idle` is not terminal: a queued continuation or subagent can start right
+    // after a generation ends, so it is treated as still running.
+    if (state === "done" || state === "error" || state === "stopped") return { ok: true, busy: false, state, endedAt: data.endedAt, error: data.error };
+    return { ok: true, busy: true, state };
+  } catch (e) {
+    return { ok: false, error: e?.name === "AbortError" ? `timed out after ${READBACK_TIMEOUT_MS} ms` : String(e?.message || e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function watchThread(threadId, title, { timeoutMs = 7_200_000 } = {}) {
+  if (watches.has(threadId)) return watches.get(threadId);
+  const watch = (async () => {
+    const deadline = Date.now() + timeoutMs;
+    let settled = 0;
+    let lastRun;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, deadline - Date.now())));
+      if (Date.now() >= deadline) break;
+      const run = await readRunStatus(threadId);
+      if (!run.ok) {
+        if (run.missing) return { ok: false, reason: "the thread no longer exists in Alma" };
+        settled = 0;
+        continue;
+      }
+      if (run.busy) { settled = 0; continue; }
+      // Two matching terminal reads, like `alma thread wait`, so a turn that
+      // ends just before a queued continuation starts is not reported as done.
+      const sameRun = run.state === lastRun?.state && run.endedAt === lastRun?.endedAt;
+      settled = sameRun ? settled + 1 : 1;
+      lastRun = run;
+      if (settled < 2) continue;
+      const reply = await readLatestReply(threadId);
+      const outcome = run.state === "error" ? "failed" : run.state === "stopped" ? "stopped" : "finished";
+      const detail = run.state === "error" ? lastReplyOf(run.error, 500) : "";
+      const sent = await notifyOrcaSession(threadId, `${title} (${outcome})`, reply, detail);
+      return sent.ok ? { ok: true, state: run.state } : { ok: false, state: run.state, reason: sent.reason };
+    }
+    const reason = `The bridge could not confirm completion within ${Math.round(timeoutMs / 1000)} seconds. Alma may still be running.`;
+    return notifyOrcaSession(threadId, `${title} (timed out)`, "", reason);
+  })().finally(() => watches.delete(threadId));
+  watches.set(threadId, watch);
+  return watch;
+}
+
 async function readThreadModel(threadId) {
   const url = `${ALMA_API_URL}/api/threads/${encodeURIComponent(threadId)}`;
   const controller = new AbortController();
@@ -197,7 +452,10 @@ function stripProviderPrefix(model) {
 }
 
 function modelsMatch(requested, recorded) {
-  return stripProviderPrefix(requested) === stripProviderPrefix(recorded);
+  const requestedId = stripProviderPrefix(requested);
+  const recordedId = stripProviderPrefix(recorded);
+  if (requestedId !== requested && recordedId !== recorded) return requested === recorded;
+  return requestedId === recordedId;
 }
 
 /* ------------------------------------------------------------------ */
@@ -266,6 +524,7 @@ const TOOLS = [
           uptime_seconds: Math.round(process.uptime()),
           supports_model_dispatch: true,
           supports_model_readback: true,
+          default_return_mode: defaultReturnMode(),
           model_verification: "after a send with model, GET /api/threads/:id must record the requested model",
           alma_api_url: ALMA_API_URL,
           note: "A running MCP server keeps the code it started with. After updating the bridge, start a new client session; compare started_at with the server.mjs modification time.",
@@ -299,7 +558,7 @@ const TOOLS = [
   ),
   tool(
     "alma_thread_spawn",
-    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. With model, the thread is created first and its first turn is sent with exactly that model; the thread is then read back (GET /api/threads/:id) to confirm the model, comparing after removing one leading provider: prefix so a bare id matches Alma's qualified form, and a genuinely different recorded model is an error that keeps the thread id and does not retry. If the read-back itself fails, the result says verification is unknown rather than claiming success or failure. If the send fails, the error carries the already-created thread id so the same thread can be retried instead of spawning a duplicate. This is the main way to start an Alma agent working on a task.",
+    "Create a new Alma thread and immediately send it a prompt. Returns the new thread id. With model, the thread is created first and its first turn is sent with exactly that model; the thread is then read back (GET /api/threads/:id) to confirm the model, comparing after removing one leading provider: prefix so a bare id matches Alma's qualified form, and a genuinely different recorded model is an error that keeps the thread id and does not retry. If the read-back itself fails, the result says verification is unknown rather than claiming success or failure. If the send fails, the error carries the already-created thread id so the same thread can be retried instead of spawning a duplicate. This is the main way to start an Alma agent working on a task. With return_mode \"block\" the call waits for the turn to finish and returns its result, the way a subagent's result returns; with \"notify\" it returns at once and the bridge messages the Orca chat that dispatched it when the thread finishes. Omit return_mode in an Orca chat for automatic completion. Outside Orca, the default is a dispatch receipt.",
     {
       type: "object",
       properties: {
@@ -307,6 +566,8 @@ const TOOLS = [
         prompt: S("The task/prompt for the Alma thread to work on."),
         project: S("Optional project id to create the thread in."),
         model: S("Optional provider:model for the first turn, e.g. 'magpie:mint/auto/deepseek-v4.1-flash'. Omit to keep Alma's default behavior."),
+        return_mode: S(RETURN_MODE_DESCRIPTION, { enum: ["block", "notify", "none"] }),
+        timeout: S("For return_mode 'block' or 'notify': how long to wait, like '30m' or '2h' (default 2h)."),
       },
       required: ["title", "prompt"],
     },
@@ -330,9 +591,30 @@ const TOOLS = [
       }
       const model = a.model === undefined ? "" : a.model.trim();
 
+      // An unrecognised mode is refused rather than silently treated as `none`:
+      // a caller that asked for a result must never be left without one.
+      const returnMode = a.return_mode === undefined ? defaultReturnMode() : a.return_mode;
+      if (!RETURN_MODES.has(returnMode)) {
+        return {
+          isError: true,
+          text: `Invalid return_mode: expected "block", "notify" or "none". No thread was created and no message was sent.`,
+        };
+      }
+      // Waking a chat is a real side effect, so it is only offered where the
+      // bridge actually knows which Orca chat to wake.
+      if (returnMode === "notify" && !orcaSessionId()) {
+        return {
+          isError: true,
+          text:
+            "return_mode \"notify\" needs this bridge to run inside an Orca chat session, and this one has no ORCA_AGENT_SESSION_ID. " +
+            "No thread was created and no message was sent. Use return_mode \"block\" to wait for the result instead.",
+        };
+      }
+      const waitMs = durMs(a.timeout, 7_200_000);
+
       // The prompt goes on stdin in both paths so flag-like text ("--file",
       // "--model") is sent as text and never parsed as a CLI option.
-      if (!model) {
+      if (!model && returnMode === "none") {
         const argv = ["thread", "spawn"];
         pushFlag(argv, "--project", a.project);
         argv.push("--file", "-", a.title);
@@ -377,7 +659,9 @@ const TOOLS = [
         };
       }
 
-      const sendArgv = ["thread", "send", threadId, "--model", model, "--file", "-"];
+      const sendArgv = ["thread", "send", threadId];
+      pushFlag(sendArgv, "--model", model);
+      sendArgv.push("--file", "-");
       const sent = await runAlma(sendArgv, { stdin: a.prompt, timeoutMs: 120_000 });
       if (sent.code !== 0) {
         const timing = sent.timedOut ? "The send did not finish within 120 s. " : "";
@@ -390,7 +674,7 @@ const TOOLS = [
         return {
           isError: true,
           text:
-            `Thread ${threadId} was created, but its first message was not confirmed with ${model}.\n` +
+            `Thread ${threadId} was created, but its first message was not confirmed.\n` +
             `${timing}${recovery}\n${failureText(sendArgv, sent, 120_000)}`,
         };
       }
@@ -400,10 +684,9 @@ const TOOLS = [
       // daemon ignores it), so read the thread's model back and compare it.
       // Alma may add the provider prefix to a bare model id, so compare after
       // removing at most one "<provider>:" from each side.
-      const readback = await readThreadModel(threadId);
-      if (readback.ok && modelsMatch(model, readback.model)) {
-        return { text: `${threadId}\n${sent.out.trim()}` };
-      }
+      const readback = model ? await readThreadModel(threadId) : null;
+      const settled = await settleDispatch(threadId, a.title, sent.out.trim(), returnMode, waitMs);
+      if (!readback || (readback.ok && modelsMatch(model, readback.model))) return settled;
       if (readback.ok) {
         return {
           isError: true,
@@ -413,14 +696,15 @@ const TOOLS = [
             "The thread was kept, and the bridge did not retry and did not send another message. " +
             "Inspect it with alma_thread_messages; only if this model is still required, continue that same thread " +
             `with alma_thread_send { "thread_id": "${threadId}", "model": "${model}", "prompt": ... } instead of spawning another thread.\n` +
-            `--- send ---\n${sent.out.trim()}`,
+            `--- dispatch ---\n${settled.text}`,
         };
       }
       // The send succeeded; only the verification failed. Report it as unknown
       // so neither a working nor a broken dispatch is claimed.
       return {
+        ...settled,
         text:
-          `${threadId}\n${sent.out.trim()}\n\n` +
+          `${settled.text}\n\n` +
           `Model dispatch verification: unknown. The message was sent, but the thread's model could not be read back ` +
           `(${readback.error}), so the bridge cannot confirm that ${model} is the model that ran. ` +
           "The thread was kept and nothing was retried. Check GET /api/threads/" +
@@ -430,21 +714,62 @@ const TOOLS = [
   ),
   tool(
     "alma_thread_send",
-    "Send a prompt to an existing Alma thread as if the user typed it. Returns at once; use alma_thread_wait to wait for completion.",
+    "Send a prompt to an existing Alma thread as if the user typed it. Returns at once; use alma_thread_wait to wait for completion. With return_mode \"block\" the call waits for the turn to finish and returns its result, the way a subagent's result returns; with \"notify\" it returns at once and the bridge messages the Orca chat that sent it when the thread finishes. Defaults to automatic completion in Orca chats and a dispatch receipt elsewhere.",
     {
       type: "object",
       properties: {
         thread_id: S("Target thread id."),
         prompt: S("Prompt to send."),
         model: S("Optional model override, e.g. 'magpie:mint/auto/deepseek-v4.1-flash'."),
+        return_mode: S(RETURN_MODE_DESCRIPTION, { enum: ["block", "notify", "none"] }),
+        timeout: S("For return_mode 'block' or 'notify': how long to wait, like '30m' or '2h' (default 2h)."),
       },
       required: ["thread_id", "prompt"],
     },
-    (a) => {
+    async (a) => {
+      const returnMode = a.return_mode === undefined ? defaultReturnMode() : a.return_mode;
+      if (!RETURN_MODES.has(returnMode)) {
+        return {
+          isError: true,
+          text: `Invalid return_mode: expected "block", "notify" or "none". Nothing was sent.`,
+        };
+      }
+      if (returnMode === "notify" && !orcaSessionId()) {
+        return {
+          isError: true,
+          text:
+            "return_mode \"notify\" needs this bridge to run inside an Orca chat session, and this one has no ORCA_AGENT_SESSION_ID. " +
+            "Nothing was sent. Use return_mode \"block\" to wait for the result instead.",
+        };
+      }
+      if (pendingSends.has(a.thread_id) || watches.has(a.thread_id)) {
+        return { isError: true, text: `Thread ${a.thread_id} already has a dispatch in progress through this bridge.` };
+      }
       const argv = ["thread", "send", a.thread_id];
       pushFlag(argv, "--model", a.model);
-      argv.push(a.prompt);
-      return { argv, timeoutMs: 60_000 };
+      if (returnMode === "none") {
+        argv.push(a.prompt);
+        return { argv, timeoutMs: 60_000 };
+      }
+
+      // Keep the accepted send and its result watch together for this thread.
+      pendingSends.add(a.thread_id);
+      try {
+        argv.push("--file", "-");
+        const sent = await runAlma(argv, { stdin: a.prompt, timeoutMs: 60_000 });
+        if (sent.code !== 0) {
+          return {
+            isError: true,
+            text:
+              "Delivery is unknown: the request may have reached Alma even though the CLI exited nonzero. " +
+              "Inspect the thread with alma_thread_messages before retrying; the bridge will not retry automatically.\n" +
+              failureText(argv, sent, 60_000),
+          };
+        }
+        return await settleDispatch(a.thread_id, `thread ${a.thread_id}`, sent.out.trim(), returnMode, durMs(a.timeout, 7_200_000));
+      } finally {
+        pendingSends.delete(a.thread_id);
+      }
     }
   ),
   tool(
