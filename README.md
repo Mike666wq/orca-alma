@@ -18,7 +18,7 @@ orca-alma/
 └── .gitignore
 ```
 
-**Current version 0.69.1**
+**Current version 0.69.2**
 See [Status and roadmap](#status-and-roadmap) for the desktop verification record.
 
 ## What Alma is
@@ -1674,6 +1674,22 @@ machine.
 See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
+
+### 0.69.2 — dispatch result follow-through
+
+- Results already read in **编排** stay read: the read state is persisted, so a restart no longer
+  announces old results as new.
+- A project receipt keeps its own outcome, so a finished task does not fall back to `已开始` once its
+  row has aged out of the twelve most recent results.
+- A result is committed before it is announced and announced exactly once. A completion whose address
+  was switched away mid-flight, or whose worker restarted, is still reported when that service is next
+  reconciled.
+- Dispatches are read concurrently and locked per row, so one Alma read that hangs delays only that
+  dispatch. Pending dispatches are bounded, so one Alma can never settle cannot grow the store.
+- Verified on Orca 1.4.287 with 218 unit tests, 45 browser startup checks, 34 live smoke checks,
+  TypeScript and plugin validation. The browser checks cover a receipt whose row has aged out of the
+  recent list and read state surviving a restart; the unit tests cover an unannounced result delivered
+  after a switch back, a stalled read not holding another dispatch, and the pending bound.
 
 ### 0.69.1 — dispatch completion in Orca
 
@@ -3627,7 +3643,7 @@ included in this repository — builds on other machines render the letter mark.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0` and `v0.69.1`. For a new version, run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0`, `v0.69.1` and `v0.69.2`. For a new version, run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

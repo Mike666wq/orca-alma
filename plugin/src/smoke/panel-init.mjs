@@ -1592,6 +1592,14 @@ const server = createServer(async (request, response) => {
           [draftPrefix + 'thread:t-restored']: { text: 'unsent restored draft' }
         }
       }
+      // `seen=<key>` seeds the dispatch results a restarted frame already read, the way a real
+      // restart keeps them: the key is read from the panel source, never hard-coded here.
+      const seenSeed = url.searchParams.get('seen')
+      if (seenSeed) {
+        const source = await readFile(join(srcDir, 'chat.mjs'), 'utf8')
+        const seenKey = /const seenKey = '([^']+)'/.exec(source)?.[1]
+        if (seenKey) seed = { ...(seed || {}), [seenKey]: [seenSeed] }
+      }
       // The real panel is served with the frame shell in <head>; the shim plays that role here.
       const body = html.replace('</head>', `<script>${shim(mode, { seed, historyHold: url.searchParams.get('holdHistory') === '1', planEmpty: url.searchParams.get('planEmpty') === '1', planError: url.searchParams.get('planError') === '1', emptyOrchestration: url.searchParams.get('emptyOrchestration') === '1' })}</script>\n</head>`)
       response.writeHead(200, { 'content-type': mime['.html'] })
@@ -4117,7 +4125,8 @@ async function checkProjectTask() {
     if (!listed.includes('登录修复')) return fail(`the created conversation is not in the directory: ${JSON.stringify(listed)}`)
     await page.click('#close-orchestration')
     await page.evaluate(() => {
-      const results = [{ id: 'pt1', kind: 'project', threadId: 'pt1', title: '登录修复', status: 'done', error: '', completedAt: Date.now() }]
+      // A fixed stamp keeps the result's key stable for the restart check further down.
+      const results = [{ id: 'pt1', kind: 'project', threadId: 'pt1', title: '登录修复', status: 'done', error: '', completedAt: 1 }]
       window.__smoke.dispatchResults = results
       window.__smoke.pushEvent('alma.dispatch.results', results)
     })
@@ -4134,6 +4143,45 @@ async function checkProjectTask() {
     const opened = await page.waitForFunction(() => document.querySelector('#orchestration-dialog')?.open === false
       && document.querySelector('#title')?.textContent === '登录修复', null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the result did not open the conversation in the workbench')
+    // The receipt keeps its own outcome: once its row has aged out of the capped recent list, a
+    // finished task must not read as 已开始 again. Opening a result closes the directory at this
+    // width, so the toggle must be revealed before it can be pressed.
+    await revealExplorer()
+    await page.click('#open-orchestration')
+    await page.evaluate(() => {
+      const others = Array.from({ length: 12 }, (_, index) => ({ id: `other-${index}`, kind: 'personal', threadId: `other-${index}`, title: `其他 ${index}`, status: 'done', error: '', completedAt: Date.now() + index }))
+      window.__smoke.dispatchResults = others
+      window.__smoke.pushEvent('alma.dispatch.results', others)
+    })
+    await page.waitForFunction(() => document.querySelectorAll('#dispatch-results-list .dispatch-result-row').length === 12, null, { timeout: 5000 })
+    if (await page.textContent('#project-task-receipt .project-task-receipt-title') !== '已完成「登录修复」') return fail('the receipt lost its outcome when its row left the recent list')
+    // Leave the dialog as the rest of this check expects to find it.
+    await page.click('#close-orchestration')
+    // An already-read result is not news again after a restart: the read state is persisted.
+    // The harness serves a fresh shim per page load, so a restart is a new page seeded with the
+    // key this frame wrote.
+    const seenKeys = await page.evaluate(() => window.__smoke.storage.get('alma.dispatch.seen.v1'))
+    if (!Array.isArray(seenKeys) || !seenKeys.some(key => key.startsWith('project:pt1:'))) return fail(`the read result was not persisted: ${JSON.stringify(seenKeys)}`)
+    const reopened = await browser.newPage({ viewport: { width: 420, height: 760 } })
+    reopened.on('pageerror', error => errors.push(error.message))
+    try {
+      await reopened.goto(`${origin}/chat.html?mode=orchestration&seen=${encodeURIComponent(seenKeys.find(key => key.startsWith('project:pt1:')))}`, { waitUntil: 'load' })
+      await reopened.evaluate(() => {
+        const results = [{ id: 'pt1', kind: 'project', threadId: 'pt1', title: '登录修复', status: 'done', error: '', completedAt: 1 }]
+        window.__smoke.dispatchResults = results
+        window.__smoke.pushEvent('alma.dispatch.results', results)
+      })
+      if (await reopened.locator('#dispatch-unread').isVisible()) return fail('an already-read result was announced again after a restart')
+      // A genuinely new result on the same restarted frame is still announced.
+      await reopened.evaluate(() => {
+        const fresh = [{ id: 'pt2', kind: 'project', threadId: 'pt2', title: '新任务', status: 'done', error: '', completedAt: 2 }]
+        window.__smoke.dispatchResults = fresh
+        window.__smoke.pushEvent('alma.dispatch.results', fresh)
+      })
+      if (await reopened.textContent('#dispatch-unread') !== '1') return fail('a new result was not announced after a restart')
+    } finally {
+      await reopened.close()
+    }
     // A different model Alma really used is named beside the request.
     await revealExplorer()
     await page.click('#open-orchestration')

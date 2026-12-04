@@ -1047,7 +1047,7 @@ export type AlmaRequests = {
   'alma.status': { input: { threadId: string }; output: AlmaRun }
   'alma.thread.create': { input: { title: string; workspaceId?: string; model?: string }; output: AlmaThread }
   'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[]; projectTaskTitle?: string }; output: AlmaSend }
-  'alma.dispatch.results': { input: undefined; output: AlmaDispatchResult[] }
+  'alma.dispatch.results': { input: Record<string, never>; output: AlmaDispatchResult[] }
   // Inspect local paths before sending: the composer shows a chip per file with its size and whether
   // it will go as an image or a file, and drops the ones that cannot be attached.
   'alma.attachment.inspect': { input: { paths: string[] }; output: AlmaAttachmentInspection }

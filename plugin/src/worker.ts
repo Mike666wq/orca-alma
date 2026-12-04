@@ -4321,7 +4321,12 @@ async function recordApprovalAuto(orca: OrcaWorkerApi, match: ApprovalMatch): Pr
   })
 }
 
-type StoredDispatch = AlmaDispatchResult | (Pick<AlmaDispatchResult, 'id' | 'kind' | 'threadId' | 'title'> & { status: 'pending' })
+type PendingDispatch = Pick<AlmaDispatchResult, 'id' | 'kind' | 'threadId' | 'title'> & { status: 'pending' }
+// A terminal result is committed to storage before it is announced. `announced` stays false until the
+// panel post and the desktop notification have both landed, so a service switch or a worker restart in
+// between cannot swallow a completion for good: the next reconciliation announces it instead.
+type TerminalDispatch = AlmaDispatchResult & { announced?: boolean }
+type StoredDispatch = TerminalDispatch | PendingDispatch
 
 export default function activate(orca: OrcaWorkerApi): void {
   disposePrevious?.()
@@ -4351,7 +4356,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let runningCount = 0
   const tracked = new Set<string>()
   const dispatches = new Map<string, Promise<Map<string, StoredDispatch>>>()
-  const checkingDispatches = new Set<string>()
+  const checkingRows = new Set<string>()
   const terminalProjectReads = new Map<StoredDispatch, AlmaDispatchResult['status']>()
   let dispatchScope = ''
   let dispatchWrites = Promise.resolve()
@@ -4736,9 +4741,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const dispatchKey = (scope: string) => `dispatches:v1:${encodeURIComponent(scope)}`
   const dispatchId = (row: StoredDispatch) => `${row.kind}:${row.id}`
+  // What the panel reads never carries the bookkeeping flag.
+  const toResult = (row: TerminalDispatch): AlmaDispatchResult => ({
+    id: row.id, kind: row.kind, threadId: row.threadId, title: row.title,
+    status: row.status, error: row.error, completedAt: row.completedAt
+  })
   const recentDispatches = (rows: Map<string, StoredDispatch>) => [...rows.values()]
-    .filter((row): row is AlmaDispatchResult => row.status !== 'pending')
+    .filter((row): row is TerminalDispatch => row.status !== 'pending')
     .sort((a, b) => b.completedAt - a.completedAt)
+    .map(toResult)
 
   function dispatchHistory(scope: string) {
     let history = dispatches.get(scope)
@@ -4750,11 +4761,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
           if (typeof entry.id !== 'string' || typeof entry.threadId !== 'string' || typeof entry.title !== 'string') continue
           if (entry.kind !== 'project' && entry.kind !== 'personal') continue
-          if (entry.status !== 'pending' && (
-            !['done', 'failed', 'stopped', 'unavailable'].includes(String(entry.status)) ||
-            typeof entry.completedAt !== 'number' || typeof entry.error !== 'string'
-          )) continue
-          const row = entry as StoredDispatch
+          if (entry.status !== 'pending') {
+            if (!['done', 'failed', 'stopped', 'unavailable'].includes(String(entry.status))) continue
+            if (typeof entry.completedAt !== 'number' || typeof entry.error !== 'string') continue
+          }
+          // Rows written before this flag existed were announced by the version that wrote them;
+          // treating them as pending would replay every stored result on the first upgrade.
+          const base = { id: entry.id, kind: entry.kind as AlmaDispatchResult['kind'], threadId: entry.threadId, title: entry.title }
+          const row: StoredDispatch = entry.status === 'pending'
+            ? { ...base, status: 'pending' }
+            : {
+                ...base,
+                status: String(entry.status) as AlmaDispatchResult['status'],
+                error: String(entry.error),
+                completedAt: Number(entry.completedAt),
+                announced: entry.announced === true
+              }
           rows.set(dispatchId(row), row)
         }
         return rows
@@ -4782,10 +4804,34 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function saveDispatches(scope: string, rows: Map<string, StoredDispatch>) {
     for (const row of recentDispatches(rows).slice(12)) rows.delete(dispatchId(row))
+    // Pending rows are bounded as well, oldest first: a row is added when Alma accepts it, and the
+    // map keeps insertion order. Without a bound a dispatch Alma can never settle would grow the
+    // stored blob by one row per task for as long as the plugin lives.
+    const pendingRows = [...rows.values()].filter(item => item.status === 'pending')
+    for (const row of pendingRows.slice(0, Math.max(0, pendingRows.length - 40))) {
+      rows.delete(dispatchId(row))
+      terminalProjectReads.delete(row)
+      orca.log(`stopped tracking an Alma dispatch that never settled: ${row.kind} ${row.id}`)
+    }
     // Serialize writes so a slower storage update cannot overwrite a newer terminal result.
     dispatchWrites = dispatchWrites.then(() => orca.storage.set(dispatchKey(scope), json([...rows.values()])))
       .catch(error => { orca.log(`could not save Alma dispatches: ${errorText(error).slice(0, 160)}`) })
     return dispatchWrites
+  }
+
+  // Run `task` over `items` with at most `limit` in flight, keeping the results in input order. One
+  // dispatch Alma is slow to answer must not hold every other dispatch's outcome behind it.
+  async function mapLimited<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
+    const results: R[] = new Array(items.length)
+    let next = 0
+    const run = async () => {
+      while (next < items.length) {
+        const index = next++
+        results[index] = await task(items[index])
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run))
+    return results
   }
 
   async function trackDispatch(base: string, row: StoredDispatch) {
@@ -4814,49 +4860,74 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  // Settle one dispatch: read it, apply the project two-read rule, and commit a terminal result.
+  // Each row takes its own lock, so a read that hangs delays only that row's outcome and not the
+  // others' — and a later cycle cannot race this one into a duplicate result.
+  async function settleDispatch(base: string, scope: string, key: string, row: PendingDispatch): Promise<TerminalDispatch | null> {
+    const lock = `${scope}|${key}`
+    if (checkingRows.has(lock)) return null
+    checkingRows.add(lock)
+    try {
+      const rows = await dispatchHistory(scope)
+      const live = rows.get(key)
+      if (live !== row) { terminalProjectReads.delete(row); return null }
+      const result = await dispatchOutcome(base, row)
+      if (stopped || dispatchScope !== scope) return null
+      if (rows.get(key) !== row) { terminalProjectReads.delete(row); return null }
+      if (row.kind === 'project') {
+        // Like `alma thread wait`, confirm a quiescent result twice. A queued continuation can
+        // start just after a generation finishes, even though the catalog already looks idle.
+        const previous = terminalProjectReads.get(row)
+        terminalProjectReads.delete(row)
+        if (result && result.status !== 'unavailable' && result.status !== previous) {
+          terminalProjectReads.set(row, result.status)
+          return null
+        }
+      }
+      if (!result) return null
+      const settled: TerminalDispatch = { ...result, announced: false }
+      rows.set(key, settled)
+      return settled
+    } finally {
+      checkingRows.delete(lock)
+    }
+  }
+
   async function reconcileDispatches(base: string) {
     const scope = serviceKey(base)
     const current = () => !stopped && dispatchScope === scope
     const stillConfigured = async () => scope === serviceKey(await baseUrl(orca)) && current()
-    if (!current() || checkingDispatches.has(scope)) return
-    checkingDispatches.add(scope)
-    try {
-      const rows = await dispatchHistory(scope)
-      const finished: AlmaDispatchResult[] = []
-      for (const [key, row] of rows) {
-        if (!current()) break
-        if (row.status !== 'pending') continue
-        const result = await dispatchOutcome(base, row)
-        if (!current()) break
-        if (rows.get(key) !== row) { terminalProjectReads.delete(row); continue }
-        if (row.kind === 'project') {
-          // Like `alma thread wait`, confirm a quiescent result twice. A queued continuation can
-          // start just after a generation finishes, even though the catalog already looks idle.
-          const previous = terminalProjectReads.get(row)
-          terminalProjectReads.delete(row)
-          if (result && result.status !== 'unavailable' && result.status !== previous) {
-            terminalProjectReads.set(row, result.status)
-            continue
-          }
-        }
-        if (!result) continue
-        rows.set(key, result)
-        finished.push(result)
-      }
-      if (!finished.length) return
-      await saveDispatches(scope, rows)
-      if (!await stillConfigured()) return
+    if (!current()) return
+    // The cycle itself is not locked: each row carries its own lock inside settleDispatch, so a
+    // read still outstanding from an earlier cycle cannot keep the other rows from settling now.
+    const rows = await dispatchHistory(scope)
+      const pending = [...rows].filter((entry): entry is [string, PendingDispatch] => entry[1].status === 'pending')
+      // One slow or unsettleable dispatch must not delay the others' outcomes behind it.
+      const settled = (await mapLimited(pending, 4, ([key, row]) => settleDispatch(base, scope, key, row)))
+        .filter((row): row is TerminalDispatch => row !== null)
+      // Commit first, then announce. Anything already committed but not yet announced is picked up
+      // here too, so a switch away and back (or a worker restart) still reports the completion.
+      const unannounced = [...rows.values()].some(row => row.status !== 'pending' && !(row as TerminalDispatch).announced)
+      if (!settled.length && !unannounced) return
+      if (settled.length) await saveDispatches(scope, rows)
+      const pendingAnnouncements = [...rows.values()]
+        .filter((row): row is TerminalDispatch => row.status !== 'pending' && !(row as TerminalDispatch).announced)
+        .sort((a, b) => a.completedAt - b.completedAt)
+      if (!pendingAnnouncements.length || !await stillConfigured()) return
       orca.panels.post('alma.dispatch.results', recentDispatches(rows))
-      if ((await orca.settings.get('notifyOnDone')) === false) return
-      for (const row of finished) {
-        if (row.status === 'unavailable') continue
+      const notify = (await orca.settings.get('notifyOnDone')) !== false
+      for (const row of pendingAnnouncements) {
+        // A result whose address is no longer configured stays unannounced for its own service
+        // rather than being delivered to whichever service is current now.
         if (!await stillConfigured()) break
-        const title = row.status === 'done' ? 'Alma 任务完成' : row.status === 'failed' ? 'Alma 任务失败' : 'Alma 任务已停止'
-        await orca.host.call('notifications.show', { title, body: row.title.slice(0, 180) }).catch(() => {})
+        if (notify && row.status !== 'unavailable') {
+          const title = row.status === 'done' ? 'Alma 任务完成' : row.status === 'failed' ? 'Alma 任务失败' : 'Alma 任务已停止'
+          await orca.host.call('notifications.show', { title, body: row.title.slice(0, 180) }).catch(() => {})
+        }
+        if (!current()) break
+        row.announced = true
       }
-    } finally {
-      checkingDispatches.delete(scope)
-    }
+      await saveDispatches(scope, rows)
   }
 
   function refreshCatalog(): Promise<AlmaCatalog> {

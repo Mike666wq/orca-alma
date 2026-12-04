@@ -34,6 +34,10 @@ const compact = matchMedia('(max-width: 630px)')
 const viewKey = 'alma.chat.view.v2'
 const legacyKey = 'alma.chat.view.v1'
 const draftPrefix = 'alma.chat.draft.v1:'
+// Which dispatch results have already been shown in 编排. Shared by both surfaces: a result read in
+// the sidebar is not news again in the editor tab, and neither is it news after a restart.
+const seenKey = 'alma.dispatch.seen.v1'
+const seenLimit = 200
 const draftLimit = 150000
 const state = {
   catalog: { threads: [], workspaces: [] }, catalogReady: false, models: [], modelError: '', online: null,
@@ -4426,15 +4430,28 @@ function renderDispatchUnread() {
 }
 
 function acknowledgeDispatches() {
-  state.seenDispatches = new Set(state.dispatchResults.map(dispatchResultKey))
+  const keys = state.dispatchResults.map(dispatchResultKey)
+  if (!keys.length) return
+  // Keep the newest keys only, so the stored list cannot grow without bound.
+  const seen = new Set([...state.seenDispatches, ...keys])
+  state.seenDispatches = new Set([...seen].slice(-seenLimit))
   renderDispatchUnread()
+  void host.storage.set(seenKey, json([...state.seenDispatches])).catch(() => {})
+}
+
+// The receipt keeps its own outcome: a result that has aged out of the capped recent list can no
+// longer make a finished task read as 已开始.
+function applyReceiptResult(results) {
+  const receipt = state.orchestrationDialog.projectTask.receipt
+  if (!receipt) return
+  const result = results.find(item => item.kind === 'project' && item.threadId === receipt.thread.id)
+  if (result && JSON.stringify(result) !== JSON.stringify(receipt.result)) receipt.result = result
 }
 
 function applyDispatchResults(results) {
   if (!Array.isArray(results) || JSON.stringify(results) === JSON.stringify(state.dispatchResults)) return
   state.dispatchResults = results
-  const currentKeys = new Set(results.map(dispatchResultKey))
-  state.seenDispatches = new Set([...state.seenDispatches].filter(key => currentKeys.has(key)))
+  applyReceiptResult(results)
   renderDispatchUnread()
   renderProjectTaskReceipt()
   const list = $('dispatch-results-list')
@@ -4479,7 +4496,9 @@ function renderProjectTaskReceipt() {
   const rows = []
   if (task.receipt) {
     const receipt = task.receipt
-    const result = state.dispatchResults.find(item => item.kind === 'project' && item.threadId === receipt.thread.id)
+    // The receipt remembers its own outcome, so a row that has aged out of the capped recent list
+    // cannot make a finished task read as 已开始 again.
+    const result = receipt.result
     rows.push(make('div', `${dispatchStatusLabels[result?.status] || '已开始'}「${receipt.title}」`, 'project-task-receipt-title'))
     if (result?.error) rows.push(make('div', result.error, 'project-task-receipt-meta'))
     const where = projectFor(receipt.workspaceId)?.name || receipt.projectName
@@ -4644,7 +4663,12 @@ async function startProjectTask() {
     task.receipt = {
       thread, title: thread.title || name, workspaceId: thread.workspaceId || project,
       projectName: projectFor(thread.workspaceId)?.name || '', requested: model,
-      accepted: typeof accepted?.model === 'string' ? accepted.model : ''
+      accepted: typeof accepted?.model === 'string' ? accepted.model : '',
+      // The outcome is kept on the receipt itself. 最近派发结果 holds only the newest twelve, so a
+      // finished task must not fall back to 已开始 once its own row has aged out of that list.
+      // Adopt a result that already arrived while the send was in flight, or no later push would
+      // change the list again and the receipt would stay on 已开始.
+      result: state.dispatchResults.find(item => item.kind === 'project' && item.threadId === thread.id) || null
     }
     task.error = ''
     // The task leaves the form only once Alma took it.
@@ -9877,8 +9901,8 @@ async function initialize() {
   // that get() would then never settle. The chat does not read the document, so only ask for it (the
   // subscription signal) and never let it hold up the composer.
   if (host.document) void host.document.get().catch(() => {})
-  const [saved, settings] = await Promise.all([
-    loadPersisted(), host.settings.get().catch(() => ({}))
+  const [saved, settings, seen] = await Promise.all([
+    loadPersisted(), host.settings.get().catch(() => ({})), host.storage.get(seenKey).catch(() => null)
   ])
   state.project = saved.view?.project ?? settings.defaultProject ?? ''
   state.selected = saved.view?.selected ?? ''
@@ -9887,6 +9911,8 @@ async function initialize() {
   state.listedSelection = Boolean(state.selected)
   state.drafts = saved.drafts
   state.defaultModel = settings.defaultModel || ''
+  // Read before the first results snapshot is applied, so a result already read is not announced again.
+  if (Array.isArray(seen)) state.seenDispatches = new Set(seen.filter(key => typeof key === 'string').slice(-seenLimit))
   state.initialized = true
   state.historyLoading = !!state.selected
   showContext()

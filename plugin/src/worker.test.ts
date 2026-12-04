@@ -514,6 +514,150 @@ test('dispatch outcomes follow the configured service even when its catalog is u
   assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Other task' }])
 })
 
+test('a result committed but not announced is announced once the service is reachable again', async () => {
+  const endedAt = '2026-12-02T11:00:00Z'
+  const terminal = ok({ busy: false, state: 'done', endedAt })
+  const result = { kind: 'project', id: 't2', threadId: 't2', title: 'Docs', status: 'done', error: '', completedAt: Date.parse(endedAt) }
+  let status = terminal
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t2\/send$/, () => ok({ ok: true }, 202)],
+    [/^GET \/api\/threads\/t2\/run-status$/, () => status]
+  ], { pollSeconds: 60 })
+  const { worker, host } = entry
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await worker.request('alma.send', { threadId: 't2', prompt: 'Build the docs', projectTaskTitle: 'Docs' })
+    // The second read settles the result and the worker commits it.
+    assert.deepEqual(await refreshDispatches(entry), [])
+    await worker.request('alma.catalog')
+    await setImmediate()
+    assert.deepEqual(await worker.request('alma.dispatch.results'), [result])
+    assert.deepEqual(posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload)), [[result]])
+    assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Docs' }])
+
+    // A further reconciliation must not announce it again: the flag was persisted with the row.
+    await worker.request('alma.catalog')
+    await setImmediate()
+    assert.equal(posts(entry, 'alma.dispatch.results').length, 1)
+    assert.equal(host.callsOf('notifications.show').length, 1)
+    const stored = Object.values(host.data().storage).flat().find(row => (row as any).id === 't2') as any
+    assert.equal(stored.announced, true)
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+})
+
+test('a completion announced while the address is elsewhere is delivered when it is switched back', async () => {
+  const other = 'http://other.test'
+  const endedAt = '2026-12-02T11:00:00Z'
+  const terminal = ok({ busy: false, state: 'done', endedAt })
+  const result = { kind: 'project', id: 't2', threadId: 't2', title: 'Docs', status: 'done', error: '', completedAt: Date.parse(endedAt) }
+  let release!: (value: Route) => void
+  const delayed = new Promise<Route>(resolve => { release = resolve })
+  let reads = 0
+  const entry = await mount([
+    [/^GET \/api\/workspaces$/, (_body, url) => url.origin === other ? ok({ error: 'Catalog unavailable' }, 503) : ok(workspaces)],
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t2\/send$/, () => ok({ ok: true }, 202)],
+    [/^GET \/api\/threads\/t2\/run-status$/, () => ++reads === 1 ? terminal : delayed]
+  ], { pollSeconds: 60 })
+  const { worker, host } = entry
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await worker.request('alma.send', { threadId: 't2', prompt: 'Build the docs', projectTaskTitle: 'Docs' })
+    await worker.request('alma.catalog')
+    await setImmediate()
+    // The settling read is still in flight when the address moves to another Alma.
+    host.respond('settings.get', { settings: { baseUrl: other } })
+    release(terminal)
+    await setImmediate()
+    // Committed, but nothing was announced: it belongs to a service that is no longer current.
+    // No catalog refresh has run yet, so no empty list has been posted either.
+    assert.deepEqual(posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload)), [])
+    assert.deepEqual(host.callsOf('notifications.show'), [])
+
+    // Switching back must still report it, exactly once.
+    host.respond('settings.get', { settings: { baseUrl: base } })
+    await worker.request('alma.catalog')
+    await setImmediate()
+    assert.deepEqual(await worker.request('alma.dispatch.results'), [result])
+    const announced = posts(entry, 'alma.dispatch.results').map(payload => JSON.parse(payload))
+    assert.deepEqual(announced.at(-1), [result])
+    assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Docs' }])
+
+    await worker.request('alma.catalog')
+    await setImmediate()
+    assert.equal(posts(entry, 'alma.dispatch.results').length, announced.length)
+    assert.equal(host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+})
+
+test('one unsettleable dispatch does not hold another dispatch behind it', async () => {
+  const endedAt = '2026-12-02T11:00:00Z'
+  let releaseSlow!: () => void
+  const slow = new Promise<Route>(resolve => { releaseSlow = () => resolve(ok({ busy: true, state: 'running' })) })
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/t1\/send$/, () => ok({ ok: true }, 202)],
+    [/^POST \/api\/threads\/t2\/send$/, () => ok({ ok: true }, 202)],
+    [/^GET \/api\/threads\/t1\/run-status$/, () => slow],
+    [/^GET \/api\/threads\/t2\/run-status$/, () => ok({ busy: false, state: 'done', endedAt })]
+  ], { pollSeconds: 60 })
+  const { worker, host } = entry
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await worker.request('alma.send', { threadId: 't1', prompt: 'Slow task', projectTaskTitle: 'Slow' })
+    await worker.request('alma.send', { threadId: 't2', prompt: 'Fast task', projectTaskTitle: 'Fast' })
+    // t2's read settles and is confirmed while t1's read is still outstanding.
+    const first = refreshDispatches(entry)
+    await setImmediate()
+    assert.deepEqual(await first, [])
+    await worker.request('alma.catalog')
+    await setImmediate()
+    const settled = [{ kind: 'project', id: 't2', threadId: 't2', title: 'Fast', status: 'done', error: '', completedAt: Date.parse(endedAt) }]
+    assert.deepEqual(await worker.request('alma.dispatch.results'), settled)
+    assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Alma 任务完成', body: 'Fast' }])
+
+    releaseSlow()
+    await worker.request('alma.catalog')
+    await setImmediate()
+    assert.deepEqual(await worker.request('alma.dispatch.results'), settled)
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+})
+
+test('pending dispatches are bounded so an unsettleable one cannot grow the store', async () => {
+  const entry = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/threads\/.*\/send$/, () => ok({ ok: true }, 202)],
+    [/^GET \/api\/threads\/.*\/run-status$/, () => ok({ busy: true, state: 'running' })]
+  ], { pollSeconds: 60 })
+  const { worker, host } = entry
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    for (let index = 0; index < 45; index++) {
+      await worker.request('alma.send', { threadId: `pending-${index}`, prompt: 'Never settles', projectTaskTitle: `Task ${index}` })
+    }
+    const stored = Object.values(host.data().storage).flat() as any[]
+    const pending = stored.filter(row => row.status === 'pending')
+    assert.equal(pending.length, 40)
+    // The oldest are dropped, the newest kept.
+    assert.ok(!pending.some(row => row.id === 'pending-0'))
+    assert.ok(pending.some(row => row.id === 'pending-44'))
+    assert.equal(host.callsOf('notifications.show').length, 0)
+  } finally {
+    await worker.deactivate()
+    mock.timers.reset()
+  }
+})
+
 test('socket events refresh the named thread and the catalog; unrelated or malformed events do nothing', async () => {
   const entry = await mount(catalogRoutes())
   const { worker, calls } = entry
