@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh-CN.md) · [Main README](../README.md)
+
 # Alma as an ACP agent (experimental, standalone 0.80.0)
 
 Use this standalone stdio entry point with any editor or client that lets you add a custom [Agent Client Protocol](https://agentclientprotocol.com/) command. Starting in **0.80.0**, Alma Console (`plugin/`) no longer embeds or invokes internal ACP — the Orca plugin talks solely to Alma's native HTTP + WebSocket API, while `acp/` is completely self-contained (`acp/server.mjs` + `acp/agent.mjs`).

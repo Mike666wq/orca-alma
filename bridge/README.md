@@ -1,3 +1,5 @@
+**English** | [简体中文](README.zh-CN.md) · [Main README](../README.md)
+
 # alma-orca-bridge
 
 An MCP (Model Context Protocol) server, over stdio, that exposes the local `alma` CLI as

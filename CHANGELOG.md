@@ -1,3 +1,5 @@
+**English** | [简体中文](CHANGELOG.zh-CN.md)
+
 # Alma Console release history
 
 [Back to the user guide](README.md)
@@ -416,7 +418,7 @@ Verification on 2026-12-26 covered 231 plugin tests, 47 offline browser checks, 
 ### 0.48.0 — every running loop in one place
 
 - **循环** in the rail footer opens a dialog listing every loop timer Alma is running, across all
-  threads (see [循环总览](README.md#循环总览)). Each row shows the thread title, the prompt, `每 <interval> ·
+  threads (see [循环总览](docs/reference.md#循环总览)). Each row shows the thread title, the prompt, `每 <interval> ·
   已运行 N 次 · 下次 <time>` and a two-click **停止循环** that calls `alma.thread.loop.stop` and
   re-reads the list; a stop in flight disables every stop button. The summary reads
   `N 个循环正在运行`, an empty list says so, and a failed read shows Alma's error with 重试.
@@ -478,7 +480,7 @@ Verification on 2026-12-26 covered 231 plugin tests, 47 offline browser checks, 
 - A read-only **运行** chip now sits next to the context meter. It appears only when the selected
   thread has something to watch, reads **运行中 · 改动 N** while work is in progress and
   **运行 · 改动 N** once it is idle, and opens a popover with 状态, 文件改动, 最近写入,
-  正在运行的子代理 and 任务编队 (see [Run supervision](README.md#run-supervision)).
+  正在运行的子代理 and 任务编队 (see [Run supervision](docs/reference.md#run-supervision)).
 - One new worker request, `alma.thread.activity`, fans out to Alma's
   `GET /api/threads/:id/run-status` and `/diff-stats` (both required — a failure fails the read
   so a misleading picture is never drawn) plus `/file-writes`, `/subagents/live` and
@@ -565,7 +567,7 @@ The bridge reads the thread back after a model-selected spawn, compares the reco
 keeps the thread id, a failed read-back as unconfirmed, and adds the read-only
 `alma_bridge_info` for spotting a stale MCP process. The approval card labels Alma's own
 grant 「本会话始终允许」. Details are in [Optional MCP bridge](README.md#optional-mcp-bridge-for-agents-orca-launches)
-and [Project approval rules](README.md#project-approval-rules).
+and [Project approval rules](docs/reference.md#project-approval-rules).
 
 ### 0.41.0 — model-selected MCP dispatch and board create, rename and delete
 
@@ -744,7 +746,7 @@ and [Project approval rules](README.md#project-approval-rules).
   archived says the directory still cannot show it.
 - Four worker requests were added: `alma.thread.delete`, `alma.trash.list`,
   `alma.trash.restore` and `alma.trash.purge`. Each validates the id before calling Alma, maps
-  404s and unreadable answers to the messages in [回收站](README.md#回收站-trash), and schedules the
+  404s and unreadable answers to the messages in [回收站](docs/reference.md#回收站-trash), and schedules the
   existing directory refresh after a successful delete, restore or purge.
 - Verified 2026-12-02 from this tree with mock hosts, fixtures and the live read-only smoke:
   - `orca plugin test plugin --json`: **153 tests passed**, none failed or skipped. Four are
