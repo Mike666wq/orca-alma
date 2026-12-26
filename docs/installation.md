@@ -10,12 +10,12 @@
 
 ---
 
-## 方式一：安装 v0.80.1 正式版（推荐）
+## 方式一：安装 v0.80.2 正式版（推荐）
 
 在终端运行：
 
 ```bash
-orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.2/plugin
 ```
 
 > 也可以在 Orca 的 **Settings → Plugins** 社区目录中查找 **Alma Console** 安装（目录收录与版本同步以实际展示为准）。
@@ -51,7 +51,7 @@ orca plugin install .local/alma-console
 
 ## 升级说明
 
-### 从 0.70.0 升级到 0.80.1
+### 从 0.70.0 升级到 0.80.2
 
 - 相比 0.70.0，插件新增了三项工作区权限：`workspace:read`、`workspace:write`、`workspace:create`。
 - 因为权限集合发生变化，执行 `orca plugin update <plugin-key>` 时 Orca 会再次要求你核对并确认新指纹。
@@ -66,7 +66,7 @@ orca plugin install .local/alma-console
 
 ## 权限与安全说明
 
-安装 0.80.1 时，Orca 会请求确认以下授权：
+安装 0.80.2 时，Orca 会请求确认以下授权：
 
 | 授权项 | Orca 平台层面的含义 | 本插件的实际行为 |
 | --- | --- | --- |

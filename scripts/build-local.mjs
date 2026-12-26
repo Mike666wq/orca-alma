@@ -16,7 +16,7 @@
  * generated .orca/ (typings, screenshots), any other dot-directory, node_modules,
  * editor/OS droppings and *.log. The script lists what it skipped.
  *
- * plugin/src/alma-brand.png is bundled by default (upstream Alma MIT icon) and referenced
+ * plugin/src/alma-brand.png is bundled by default (original geometric console icon) and referenced
  * by chat.html as well as top-level icon, contributes.newFiles[].icon, and
  * contributes.customEditors[].icon. Passing --alma-icon <png> overrides src/alma-brand.png
  * in the generated bundle only (never modifying plugin/). When the override PNG is eligible

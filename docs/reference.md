@@ -4,7 +4,7 @@
 
 Chat with [Alma](#what-alma-is) in the [Orca](https://github.com/stablyai/orca) sidebar or an editor tab. Inspect changes from a reply, jump to a source line and draft a review comment in the same conversation.
 
-**[v0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)** (standalone ACP `0.80.0` · optional MCP bridge `0.70.0`) · [Standalone Alma ACP agent](../acp/README.md) · [中文安装与审查指南](../REVIEW.md) · [Worktrees and code review](#worktrees-and-code-review) · [Changelog](../CHANGELOG.md)
+**[v0.80.2](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.2)** (standalone ACP `0.80.0` · optional MCP bridge `0.70.0`) · [Standalone Alma ACP agent](../acp/README.md) · [中文安装与审查指南](../REVIEW.md) · [Worktrees and code review](#worktrees-and-code-review) · [Changelog](../CHANGELOG.md)
 
 The [latest published release](https://github.com/Mike666wq/orca-alma/releases/latest) can differ from the version on this branch. To try the code here, [install the plugin from this checkout](#install-the-plugin-no-bridge). The optional [MCP bridge](../bridge/README.md) lets agents launched by Orca call Alma tools.
 
@@ -12,7 +12,7 @@ The [latest published release](https://github.com/Mike666wq/orca-alma/releases/l
 orca-alma/
 ├── plugin/            the Orca plugin for a running Alma service (HTTP + WebSocket only)
 │   ├── orca-plugin.json
-│   ├── THIRD_PARTY_NOTICES.md  upstream MIT attribution for bundled Alma brand icon
+│   ├── THIRD_PARTY_NOTICES.md  unofficial notice and historical attribution
 │   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs),
 │                      bundled brand icon (src/alma-brand.png), modular UI components
 │                      (model-picker.mjs, tool-groups.mjs, composer-ui.mjs,
@@ -172,7 +172,7 @@ edits run without asking again; new access does not.
 The toolbar above the draft shows the bound or matched branch, a one-click **一键关联目录** button when the current Orca local directory is not yet linked to an Alma project, a terminal picker, **审查改动**, and session diff totals. Open the totals to inspect recent writes grouped by path. Open **审查改动** for the current working tree. The dock sits above the draft in a narrow pane and alongside the conversation at 1060 CSS pixels or wider. **弹出** and **停靠** move an open review without losing the note you are editing.
 
 - **Native HTTP + WebSocket only**: Starting in 0.80.0, Alma Console no longer includes an in-panel ACP toggle or in-process ACP execution. All turns use Alma's native HTTP and WebSocket APIs (upstream `source: 'acp'` tool approval risk detection is preserved). Editors with custom ACP command support can run the self-contained [standalone stdio agent](../acp/README.md) (`acp/server.mjs` + `acp/agent.mjs`, version `0.80.0`), which needs no MCP registration.
-- **Enhanced composer, brand icon, code copy & narrow-pane safety**: Bundled MIT-licensed official Alma icon (`src/alma-brand.png`) in the sidebar/drawer header and Orca manifest (`icon`, `contributes.newFiles[0].icon`, `contributes.customEditors[0].icon`, keeping `panels[0].icon` and `statusBarItems[0].icon` as `"bot"`) with clean `A` fallback on load failure; single-line rail footer (`编排` / `用量` / `更多`) and wide-screen composer bottom-right clearance so Orca's floating overlay never covers the Send button; one-click Markdown code block copy copying exact verbatim code with automatic `Range` selection fallback when clipboard permission is denied; grouped model picker by provider/family with search; `@` reference lookup via optional `/api/refs/search` inserting Alma's `@[label](alma://kind/id)` syntax (with cooldown recovery after transient failures and reset on reconnect); `/` slash menu combining skills and prompts with IME safety; clipboard image paste (chunked over Orca's 64 KiB frame lane, up to 4 MiB per image in transient worker memory, never persisted to storage, capturing draft/session context synchronously before async reads so session switches abort & unstage cleanly, disabling send for a draft only while its own attachment work is in flight) and strict local-only drag-and-drop (trusting only host-provided absolute `File.path` on real dropped `File` objects, never inferring paths from `text/uri-list` even when basenames match, staging dropped image bytes in chunks and opening manual path entry for non-image files without a trusted absolute `File.path`); synchronous rapid-send deduplication plus `selectionVersion` guards on `branchFrom`, `switchVersion`, `regenerate`, `generateThreadTitle`, and same-thread switch-out-and-back sends; client-side per-session input history (`Alt+↑/↓`, preserving unsent draft text); and collapsible other-session pending approvals/questions for narrow 320px panels.
+- **Enhanced composer, brand icon, code copy & narrow-pane safety**: Bundled original geometric console icon (`src/alma-brand.png`, source `docs/images/console-icon.svg`) in the sidebar/drawer header and Orca manifest (`icon`, `contributes.newFiles[0].icon`, `contributes.customEditors[0].icon`, keeping `panels[0].icon` and `statusBarItems[0].icon` as `"bot"`) with clean `A` fallback on load failure; single-line rail footer (`编排` / `用量` / `更多`) and wide-screen composer bottom-right clearance so Orca's floating overlay never covers the Send button; one-click Markdown code block copy copying exact verbatim code with automatic `Range` selection fallback when clipboard permission is denied; grouped model picker by provider/family with search; `@` reference lookup via optional `/api/refs/search` inserting Alma's `@[label](alma://kind/id)` syntax (with cooldown recovery after transient failures and reset on reconnect); `/` slash menu combining skills and prompts with IME safety; clipboard image paste (chunked over Orca's 64 KiB frame lane, up to 4 MiB per image in transient worker memory, never persisted to storage, capturing draft/session context synchronously before async reads so session switches abort & unstage cleanly, disabling send for a draft only while its own attachment work is in flight) and strict local-only drag-and-drop (trusting only host-provided absolute `File.path` on real dropped `File` objects, never inferring paths from `text/uri-list` even when basenames match, staging dropped image bytes in chunks and opening manual path entry for non-image files without a trusted absolute `File.path`); synchronous rapid-send deduplication plus `selectionVersion` guards on `branchFrom`, `switchVersion`, `regenerate`, `generateThreadTitle`, and same-thread switch-out-and-back sends; client-side per-session input history (`Alt+↑/↓`, preserving unsent draft text); and collapsible other-session pending approvals/questions for narrow 320px panels.
 
 ### Worktrees and code review
 
@@ -1704,6 +1704,10 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
+### 0.80.2 · 2026-12-26
+
+Alma Console 0.80.2 replaces the previously bundled upstream icon with an original geometric console icon (`docs/images/console-icon.svg` → `plugin/src/alma-brand.png`) and adds explicit unofficial community plugin disclosures in the manifest, READMEs, and notices. No functional, permission, ACP (`0.80.0`), or MCP bridge (`0.70.0`) changes.
+
 ### 0.80.1 · 2026-12-26
 
 Alma Console 0.80.1 ships with the experimental standalone ACP adapter at 0.80.0 and the optional MCP bridge at 0.70.0. On macOS, 244 plugin tests, 51 offline browser checks and 7 simulated ACP tests passed. Orca loaded both panel widths, and all 8 read-only compatibility probes succeeded. See the [release history](../CHANGELOG.md).
@@ -1749,16 +1753,14 @@ What stays off GitHub and why:
 ## License
 
 [MIT](../LICENSE). This repository is an **unofficial** Orca plugin for Alma. The upstream Orca
-plugin schema is documented by Orca's own `orca plugin types` output. The bundled brand icon
-`plugin/src/alma-brand.png` is redistributed under the MIT License (`Copyright (c) 2025-2026 yetone`)
-from [`yetone/alma`](https://github.com/yetone/alma) commit
-`aa61d3deaf57b2aedbd0801feb6077d09041b94d` (`desktop-native/resources/icon.png`, git blob
-`82f5d87cb7b00f7285dc6104940ecf68b490c067`); see [`plugin/THIRD_PARTY_NOTICES.md`](../plugin/THIRD_PARTY_NOTICES.md)
-for the full upstream license text and provenance.
+plugin schema is documented by Orca's own `orca plugin types` output. Starting in v0.80.2, `plugin/src/alma-brand.png` is an original geometric console icon
+(source at `docs/images/console-icon.svg`) licensed under this repository's MIT License.
+The upstream `yetone/alma` icon is no longer distributed; see
+[`plugin/THIRD_PARTY_NOTICES.md`](../plugin/THIRD_PARTY_NOTICES.md) for historical attribution.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0`, `v0.69.1`, `v0.69.2`, `v0.70.0` and `v0.80.1`. For a new version, run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0`, `v0.69.1`, `v0.69.2`, `v0.70.0`, `v0.80.1` and `v0.80.2`. For a new version, run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

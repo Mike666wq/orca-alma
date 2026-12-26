@@ -6,7 +6,7 @@
 
 > **重要边界说明**：
 > - **实验性模块**：仅面向需要外部 ACP 客户端接入的用户。
-> - **与 Orca 插件完全解耦**：自 `0.80.0` 起，Alma Console（`plugin/`，当前 `0.80.1`）已彻底移除内置 ACP，仅走 Alma 原生 HTTP + WebSocket API。
+> - **与 Orca 插件完全解耦**：自 `0.80.0` 起，Alma Console（`plugin/`，当前 `0.80.2`）已彻底移除内置 ACP，仅走 Alma 原生 HTTP + WebSocket API。
 > - **无法在 Orca 内注册**：本入口不能注册为 Orca 插件或 Orca 内置 Agent；日常在 Orca 中使用 Alma 无需配置本目录。
 
 ---
@@ -14,7 +14,7 @@
 ## 版本关系
 
 - 独立 ACP 适配层：`0.80.0`（完全自包含在 `acp/server.mjs` + `acp/agent.mjs`，无需 `npm install`）
-- Alma Console 插件：`0.80.1`（见 [中文主页](../README.zh-CN.md)）
+- Alma Console 插件：`0.80.2`（见 [中文主页](../README.zh-CN.md)）
 - 可选 MCP Bridge：`0.70.0`（见 [bridge/README.zh-CN.md](../bridge/README.zh-CN.md)）
 
 ---

@@ -7008,7 +7008,7 @@ async function checkComposer080() {
     if ((await page.locator('#approvals .approval').count()) !== 2) return fail('clicking other-session approval toggle did not expand cards')
     await qToggle.click()
     if ((await page.locator('#questions .question').count()) !== 2) return fail('clicking other-session question toggle did not expand cards')
-    // 6. Official brand icon loads cleanly with transparent bg and degrades cleanly to A fallback on error.
+    // 6. Alma Console plugin icon loads cleanly with transparent bg and degrades cleanly to A fallback on error.
     const brandLoaded = await page.evaluate(() => {
       const imgs = [...document.querySelectorAll('.brand-mark .brand-img')]
       if (!imgs.length) return false
@@ -7017,7 +7017,7 @@ async function checkComposer080() {
         return img.complete && img.naturalWidth > 0 && !mark?.classList.contains('is-fallback') && getComputedStyle(mark).backgroundColor === 'rgba(0, 0, 0, 0)'
       })
     })
-    if (!brandLoaded) return fail('official brand icon did not load cleanly with transparent background')
+    if (!brandLoaded) return fail('plugin console icon did not load cleanly with transparent background')
     const brandFallbackOk = await page.evaluate(() => {
       const img = document.querySelector('.brand-mark-narrow .brand-img') || document.querySelector('.brand-img')
       const mark = img?.closest('.brand-mark')

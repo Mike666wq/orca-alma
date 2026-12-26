@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "id": "alma-console",
   "name": "Alma Console",
-  "version": "0.80.1",
+  "version": "0.80.2",
   "icon": "src/alma-brand.png",
-  "description": "Chat with Alma in Orca, start tasks in Git worktrees, review changes and jump to source lines or native file diffs.",
+  "description": "Unofficial community plugin for Alma in Orca. Not affiliated with or endorsed by Alma or yetone. Chat with local Alma, use Git worktrees, and review code.",
   "engines": {
     "orca": ">=1.4.276"
   },

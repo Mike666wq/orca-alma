@@ -5,7 +5,7 @@
 这是一个通过 stdio 运行的**可选** MCP（Model Context Protocol）服务器，将本机 `alma` CLI 包装为 **76 个工具**，供 Claude Code、Codex 或 Orca 启动的 Agent 调用 Alma。
 
 > **重要说明**：
-> - **日常使用 Alma Console 插件不需要它**：Orca 插件本体（`v0.80.1`）直接通过 HTTP + WebSocket 连接 Alma，完全不依赖本桥接服务。
+> - **日常使用 Alma Console 插件不需要它**：Orca 插件本体（`v0.80.2`）直接通过 HTTP + WebSocket 连接 Alma，完全不依赖本桥接服务。
 > - **版本独立**：本桥接服务保持 `0.70.0`（76 个工具，功能未变）；独立 ACP 适配层为 `0.80.0`。三者互不依赖。
 > - **高风险提示**：部分工具会执行代码、修改文件或删除会话，且目前不带 MCP 安全注解。注册前请先阅读 [工具风险审查（bridge/REVIEW.md）](REVIEW.md)。
 

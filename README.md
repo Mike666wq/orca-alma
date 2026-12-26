@@ -8,9 +8,9 @@
 
 Chat with your local [Alma](https://github.com/yetone/alma) directly inside the [Orca](https://github.com/stablyai/orca) sidebar or an editor tab. Start tasks in isolated Git worktrees, inspect changes from a reply, jump to a source line, and draft review comments in the same conversation.
 
-> **Unofficial plugin notice**: This repository is a community-maintained Orca plugin and is not affiliated with or published by Alma's author. Alma itself and its MIT-licensed brand icon are created by **yetone** ([`yetone/alma`](https://github.com/yetone/alma)). This repository does not bundle Alma; it connects to your local Alma service over HTTP + WebSocket.
+> **Unofficial community plugin notice**: This repository is an **unofficial community plugin** for Orca. It is **not affiliated with, sponsored by, or endorsed by Alma or yetone**. Thanks to **yetone** ([`yetone/alma`](https://github.com/yetone/alma)) for creating Alma. This repository does not bundle Alma; it connects to your local Alma service over HTTP + WebSocket.
 
-**[v0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)** (standalone ACP `0.80.0` · optional MCP bridge `0.70.0`) · [Full Technical Reference](docs/reference.md) · [简体中文主页](README.zh-CN.md) · [Changelog](CHANGELOG.md)
+**[v0.80.2](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.2)** (standalone ACP `0.80.0` · optional MCP bridge `0.70.0`) · [Full Technical Reference](docs/reference.md) · [简体中文主页](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
 ![Alma Console workbench](docs/images/workbench.png)
 
@@ -49,10 +49,10 @@ The plugin UI strings are in Chinese.
 
 ## Install the plugin (no bridge)
 
-Start your local Alma service first, then install the **v0.80.1** release tag:
+Start your local Alma service first, then install the **v0.80.2** release tag:
 
 ```bash
-orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.2/plugin
 ```
 
 Or build a clean local bundle from this checkout (omitting developer tests and smoke files):
@@ -64,7 +64,7 @@ orca plugin install .local/alma-console
 
 You can also find **Alma Console** in Orca's community plugin catalog (catalog sync timing depends on the directory).
 
-> **Upgrading from 0.70.0**: v0.80.1 adds `workspace:read`, `workspace:write`, and `workspace:create` for worktree selection, source jumps, and creating worktrees on request. Orca will ask you to review and approve the updated grants.
+> **Upgrading from 0.70.0**: v0.80.2 adds `workspace:read`, `workspace:write`, and `workspace:create` for worktree selection, source jumps, and creating worktrees on request. Orca will ask you to review and approve the updated grants.
 
 Confirm installation with `orca plugin list` (status should be `running`).
 
@@ -132,4 +132,4 @@ By default the plugin only communicates with your local Alma service (`http://12
 
 ## License
 
-Code in this repository is licensed under the [MIT License](LICENSE). The bundled official Alma icon (`plugin/src/alma-brand.png`) is redistributed under the MIT License (`Copyright (c) 2025-2026 yetone`); see [plugin/THIRD_PARTY_NOTICES.md](plugin/THIRD_PARTY_NOTICES.md).
+Code and the original geometric console icon (`plugin/src/alma-brand.png`, source at `docs/images/console-icon.svg`) in this repository are licensed under the [MIT License](LICENSE). The upstream `yetone/alma` icon is no longer distributed; see [plugin/THIRD_PARTY_NOTICES.md](plugin/THIRD_PARTY_NOTICES.md) for historical attribution.

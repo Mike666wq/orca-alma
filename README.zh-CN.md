@@ -10,13 +10,13 @@
 
 [安装与升级](docs/installation.md) · [日常使用](docs/usage.md) · [工作树与代码审查](docs/review.md) · [常见问题](docs/troubleshooting.md)
 
-这是社区维护的非官方插件。请先安装并启动 **yetone** 开源的 Alma。日常聊天只需要 Orca 和 Alma，无需额外配置 ACP 或 MCP。
+> **非官方声明**：本项目是社区维护的**非官方** Orca 插件，**未获 Alma 或 yetone 背书，与 Alma / yetone 无任何隶属关系**。感谢 **yetone**（[`yetone/alma`](https://github.com/yetone/alma)）创作并开源 Alma；本仓库不包含 Alma 客户端本体，请先在本机安装并启动 Alma。日常聊天只需要 Orca 和 Alma，无需额外配置 ACP 或 MCP。
 
-**当前正式版**：[v0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)（独立 ACP 适配层 `0.80.0` · 可选 MCP Bridge `0.70.0`）· [中文更新日志](CHANGELOG.zh-CN.md) · [English Reference](docs/reference.md)
+**当前正式版**：[v0.80.2](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.2)（独立 ACP 适配层 `0.80.0` · 可选 MCP Bridge `0.70.0`）· [中文更新日志](CHANGELOG.zh-CN.md) · [English Reference](docs/reference.md)
 
 ![在工作台里同时查看对话和购物车代码的改动](docs/images/workbench.png)
 
-*图中使用虚构的示例商店。两张截图均由 v0.80.1 的真实界面加载离线示例数据生成。*
+*图中使用虚构的示例商店。两张截图均由 v0.80.2 的真实界面加载离线示例数据生成。*
 
 ---
 
@@ -31,15 +31,15 @@
 
 先在本机启动 Alma（默认监听 `http://127.0.0.1:23001`），并确保 Orca 版本 **≥ 1.4.276**（工作树与审查流程已在 1.4.323 验证）。
 
-**命令行安装 v0.80.1 正式版：**
+**命令行安装 v0.80.2 正式版：**
 
 ```bash
-orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.2/plugin
 ```
 
 第一次安装时，Orca 通常会返回退出码 `3`，并列出权限和确认命令。核对发布者、仓库及权限后，再运行它给出的完整命令。也可以在 Orca 社区目录搜索 **Alma Console**，安装前核对目录中的版本。
 
-> **从 0.70.0 升级提示**：v0.80.1 相比 0.70.0 新增了 `workspace:read`、`workspace:write`、`workspace:create` 三项工作区权限，用于查询工作树/终端、打开源码与按需新建工作树。升级时 Orca 会再次要求确认授权。
+> **从 0.70.0 升级提示**：v0.80.2 相比 0.70.0 新增了 `workspace:read`、`workspace:write`、`workspace:create` 三项工作区权限，用于查询工作树/终端、打开源码与按需新建工作树。升级时 Orca 会再次要求确认授权。
 
 完整安装方式（含本地构建、更新、停用开发覆盖与卸载）见 [安装与升级指南](docs/installation.md)。
 
@@ -56,7 +56,7 @@ orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
 
 | 文档 | 内容概览 |
 | --- | --- |
-| [安装与升级指南](docs/installation.md) | 从零安装 v0.80.1、本地构建、升级授权变化、权限说明、卸载与退出开发模式 |
+| [安装与升级指南](docs/installation.md) | 从零安装 v0.80.2、本地构建、升级授权变化、权限说明、卸载与退出开发模式 |
 | [日常使用指南](docs/usage.md) | 侧栏与 `.alma-chat`、模型选择、审批与追问、中文输入、`@` / `/`、附件与拖放限制、快捷键、管理入口（编排/用量/更多） |
 | [工作树与代码审查](docs/review.md) | 工作树隔离（跳过初始化脚本）、本轮改动与当前工作区、行级批注、源码跳转与原生 Diff 限制 |
 | [常见问题与排查](docs/troubleshooting.md) | 离线/端口排查、接口自检、0.70.0 升级授权、附件拖放失败、开发模式覆盖冲突 |
@@ -87,4 +87,4 @@ orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
 ## 反馈、原作与许可
 
 - **问题反馈**：请先在面板点击 **更多 → 自检** 确认接口状态，再到 [GitHub Issues](https://github.com/Mike666wq/orca-alma/issues) 提交复现步骤与 Orca / Alma 版本。
-- **开源许可**：本仓库代码采用 [MIT License](LICENSE)。内置官方图标 `plugin/src/alma-brand.png` 源自 [`yetone/alma`](https://github.com/yetone/alma)（MIT 许可，`Copyright (c) 2025-2026 yetone`），完整来源与声明见 [plugin/THIRD_PARTY_NOTICES.md](plugin/THIRD_PARTY_NOTICES.md)。
+- **开源许可**：本仓库代码及原创几何控制台图标（`plugin/src/alma-brand.png`，矢量源文件 `docs/images/console-icon.svg`）均采用 [MIT License](LICENSE)。上游 `yetone/alma` 图标已不再随包分发，历史说明见 [plugin/THIRD_PARTY_NOTICES.md](plugin/THIRD_PARTY_NOTICES.md)。

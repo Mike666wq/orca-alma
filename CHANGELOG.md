@@ -4,6 +4,13 @@
 
 [Back to the user guide](README.md)
 
+## 0.80.2 · 2026-12-26
+
+- Replaced the Alma app icon with an [original console icon](docs/images/console-icon.svg) in the catalog, workbench and sidebar. The previous icon is no longer bundled. See [historical attribution](plugin/THIRD_PARTY_NOTICES.md).
+- The catalog description and both READMEs now identify Alma Console as an unofficial community plugin with no affiliation with or endorsement by Alma or yetone.
+- Added regression checks for the listing disclosure and icon to prevent the old image from being reintroduced.
+- No new permissions, dependencies or feature changes since 0.80.1. The plugin name and ID are unchanged. Standalone ACP stays at 0.80.0 and the optional MCP bridge stays at 0.70.0.
+
 ## 0.80.1 · 2026-12-26
 
 This release brings worktree selection, source navigation, native file diffs and draft review comments to users of 0.70.0. It includes the sidebar, composer and compatibility updates described below. Review the new `workspace:read`, `workspace:write` and `workspace:create` permissions before upgrading. The standalone ACP adapter is experimental. The optional MCP bridge remains at 0.70.0.

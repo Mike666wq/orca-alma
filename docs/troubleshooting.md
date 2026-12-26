@@ -18,7 +18,7 @@
 
 - **退出码 `3`（`approval_required` / `approval_stale`）**：这是正常的授权确认步骤。复制 Orca 本次输出的完整 `--approve <fingerprint>` 命令再执行；如果本地重新构建或改过文件，旧指纹会失效，需重新运行一次不带 `--approve` 的命令获取新指纹。
 - **提示 `plugin_system_disabled`**：前往 Orca **Settings → Plugins**，点击 **Turn on plugins** 启用插件系统。
-- **从 0.70.0 升级失败或提示新权限**：0.80.1 新增了 `workspace:read`、`workspace:write`、`workspace:create` 三项权限，需重新执行授权确认。
+- **从 0.70.0 升级失败或提示新权限**：0.80.2（自 0.80.1 起）新增了 `workspace:read`、`workspace:write`、`workspace:create` 三项权限，需重新执行授权确认。
 
 ---
 

@@ -1,6 +1,8 @@
 [中文主页](README.zh-CN.md) · [English](README.md) · [中文更新日志](CHANGELOG.zh-CN.md)
 
-# 在 Orca 里使用 Alma Console（v0.80.1 快捷入口）
+# 在 Orca 里使用 Alma Console（v0.80.2 快捷入口）
+
+> 本插件为社区维护的非官方 Orca 插件，未获 Alma 或 yetone 背书，与其无隶属关系。
 
 本页保留为旧链接兼容入口。完整的中文文档已拆分为以下页面：
 
@@ -12,12 +14,12 @@
 
 ---
 
-## 快速安装 v0.80.1 正式版
+## 快速安装 v0.80.2 正式版
 
-适用版本：[Alma Console v0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)（独立 ACP 适配层 `0.80.0`，可选 MCP Bridge `0.70.0`）。先启动本机 Alma，再运行：
+适用版本：[Alma Console v0.80.2](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.2)（独立 ACP 适配层 `0.80.0`，可选 MCP Bridge `0.70.0`）。先启动本机 Alma，再运行：
 
 ```bash
-orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.2/plugin
 ```
 
 首次运行会退出码 `3` 并打印权限清单与 `--approve <fingerprint>` 命令，核对后再次执行即可。你也可以在 Orca 社区目录查找 **Alma Console**（目录同步时间以实际展示为准）。
@@ -29,8 +31,8 @@ orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
 ## 从源码临时加载开发版
 
 ```bash
-node scripts/build-local.mjs --without-mcp --out .local/alma-console-0.80.1 --validate
-orca plugin dev load .local/alma-console-0.80.1
+node scripts/build-local.mjs --without-mcp --out .local/alma-console-0.80.2 --validate
+orca plugin dev load .local/alma-console-0.80.2
 orca plugin list | grep alma-console
 ```
 

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -345,4 +346,28 @@ test('build-local.mjs keeps top-level icon by default and strips top-level + con
     rmSync(outDefaultAbs, { recursive: true, force: true })
     rmSync(outIneligibleAbs, { recursive: true, force: true })
   }
+})
+
+test('manifest carries unofficial disclaimer and original icon distinct from removed upstream asset', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+  const manifest = JSON.parse(readFileSync(join(repoRoot, 'plugin/orca-plugin.json'), 'utf8'))
+  assert.equal(manifest.icon, 'src/alma-brand.png')
+  assert.equal(manifest.contributes.newFiles[0].icon, 'src/alma-brand.png')
+  assert.equal(manifest.contributes.customEditors[0].icon, 'src/alma-brand.png')
+  assert.equal(manifest.contributes.panels[0].icon, 'bot')
+  assert.equal(manifest.contributes.statusBarItems[0].icon, 'bot')
+  assert.match(manifest.description, /^Unofficial community plugin for Alma in Orca\. Not affiliated with or endorsed by Alma or yetone\./)
+
+  const png = readFileSync(join(repoRoot, 'plugin/src/alma-brand.png'))
+  assert.ok(png.length >= 45 && png.length <= 256 * 1024, 'icon PNG must be <= 256 KiB')
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+  assert.equal(png.toString('ascii', 12, 16), 'IHDR')
+  assert.equal(png.toString('ascii', png.length - 8, png.length - 4), 'IEND')
+  assert.equal(png.readUInt32BE(16), 512)
+  assert.equal(png.readUInt32BE(20), 512)
+
+  const sha256 = createHash('sha256').update(png).digest('hex')
+  assert.notEqual(sha256, '153b2379e92cf9e6f1158b5baf7d22102b100028e7e04c4ca79dd009a3e1dc00')
+  const gitBlobSha1 = createHash('sha1').update(`blob ${png.length}\0`).update(png).digest('hex')
+  assert.notEqual(gitBlobSha1, '82f5d87cb7b00f7285dc6104940ecf68b490c067')
 })
