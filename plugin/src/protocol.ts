@@ -1039,14 +1039,34 @@ export type AlmaQuestionAnswer = { selected: string[]; custom?: string }
 export type AlmaQuestionAction = 'accept' | 'decline' | 'cancel'
 export type AlmaQuestionDecision = { requestId: string; action: string; reason?: string }
 
-export type AlmaRequests = {
+export type AlmaReviewFile = {
+  revision: string
+  path: string
+  staged: boolean
+  additions: number
+  deletions: number
+  hunks: { line: number; endLine: number; patch: string }[]
+  canOpen: boolean
+  canDiff: boolean
+}
+
+export type AlmaReview = {
+  scope: 'turn' | 'workspace'
+  branch: string
+  root: string
+  workspaceId: string
+  notice?: string
+  files: AlmaReviewFile[]
+}
+
+export type AlmaRequests = import('./worktrees').TreeRequests & {
   'alma.catalog': { input: Record<string, never>; output: AlmaCatalog }
   'alma.models': { input: Record<string, never>; output: AlmaModel[] }
   'alma.history': { input: { threadId: string; before?: string }; output: AlmaHistory }
   'alma.search': { input: { query: string; limit?: number; workspaceId?: string }; output: AlmaSearchHit[] }
   'alma.status': { input: { threadId: string }; output: AlmaRun }
   'alma.thread.create': { input: { title: string; workspaceId?: string; model?: string }; output: AlmaThread }
-  'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[]; projectTaskTitle?: string }; output: AlmaSend }
+  'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[]; projectTaskTitle?: string; tree?: import('./worktrees').Selection }; output: AlmaSend }
   'alma.dispatch.results': { input: Record<string, never>; output: AlmaDispatchResult[] }
   // Inspect local paths before sending: the composer shows a chip per file with its size and whether
   // it will go as an image or a file, and drops the ones that cannot be attached.
@@ -1062,6 +1082,11 @@ export type AlmaRequests = {
   'alma.thread.favorite': { input: { threadId: string; favorite: boolean }; output: AlmaThread }
   'alma.thread.favoritePin': { input: { threadId: string; pinned: boolean; order: number | null }; output: AlmaThread }
   'alma.thread.sidebarPin': { input: { threadId: string; slot: number | null }; output: AlmaThread }
+  'alma.review.get': { input: { threadId: string; messageId?: string; path?: string }; output: AlmaReview }
+  'alma.review.open': {
+    input: { threadId: string; workspaceId: string; path: string; kind: 'source' | 'diff' | 'workspace'; line?: number; staged?: boolean; branch: string; revision?: string }
+    output: { opened: boolean }
+  }
   'alma.thread.open': { input: { threadId: string }; output: { opened: boolean } }
   // Deleting a conversation is Alma's own soft delete: the thread leaves the directory and waits in
   // its recycle bin. Nothing is erased until the person purges it from `alma.trash.purge`.

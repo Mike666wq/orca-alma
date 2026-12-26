@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "alma-console",
   "name": "Alma Console",
-  "version": "0.70.0",
-  "description": "Browse Alma projects, read and continue chats, choose models and track runs in an Orca sidebar or editor tab.",
+  "version": "0.71.0",
+  "description": "Chat with Alma in Orca, start tasks in Git worktrees, review changes and jump to source lines or native file diffs.",
   "engines": {
     "orca": ">=1.4.276"
   },
@@ -109,6 +109,9 @@
   "capabilities": [
     { "kind": "storage:own" },
     { "kind": "settings:own" },
-    { "kind": "notifications:show" }
+    { "kind": "notifications:show" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" }
   ]
 }

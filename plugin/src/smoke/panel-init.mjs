@@ -33,6 +33,7 @@ const assets = new Map([
   ['/chat.mjs', 'chat.mjs'],
   ['/json.mjs', 'json.mjs'],
   ['/stream.mjs', 'stream.mjs'],
+  ['/review-ui.mjs', 'review-ui.mjs'],
   ['/vendor/marked.esm.js', 'vendor/marked.esm.js']
 ])
 
@@ -132,6 +133,22 @@ const shim = (mode, config = {}) => `(() => {
       // hangs, which keeps the test independent of the worker and of Alma.
       request: async (name, input) => {
         calls.push(['request', name, input])
+        if (name === 'alma.trees.list') return { current: 'wt', trees: [{ name: 'Demo', id: 'wt', projectId: 'repo', path: '/fixture/tree', branch: 'main' }] }
+        if (name === 'alma.trees.terminals') return { terminals: [{ id: 'term', title: 'Shell' }] }
+        if (name === 'alma.trees.focus') return { focused: input.terminalId === 'term' }
+        if (name === 'alma.trees.use') return { id: 'w-demo', name: 'Demo', path: '/fixture/tree', tree: input }
+        if (name === 'alma.review.open') return { opened: true }
+        if (name === 'alma.review.get') {
+          if (window.__smoke.reviewError) throw new Error('review offline')
+          if (window.__smoke.reviewWait) await new Promise(resolve => { window.__smoke.releaseReview = resolve })
+          const turn = input.messageId && window.__smoke.reviewScope === 'turn'
+          return { scope: turn ? 'turn' : 'workspace', root: '/tmp/smoke', branch: window.__smoke.reviewBranch || 'main', workspaceId: 'w1',
+            files: window.__smoke.reviewEmpty ? [] : (turn ? [false] : [false, true]).map(staged => ({
+              path: 'a.txt', staged, additions: 1, deletions: 1, canOpen: !staged || !window.__smoke.lockStage, canDiff: true,
+              ...(staged ? { revision: 'index-v1' } : {}),
+              hunks: [{ line: 7, endLine: 8, patch: window.__smoke.patch || '@@ -6,2 +7,2 @@\\n-old\\n+<img src=x>\\n kept\\n' }]
+            })) }
+        }
         if (name === 'alma.dispatch.results') return window.__smoke.dispatchResults || []
         if (name === 'alma.approvals') {
           if (${JSON.stringify(mode)} === 'pending-error') throw new Error('Alma 连接失败')
@@ -176,7 +193,7 @@ const shim = (mode, config = {}) => `(() => {
             messages: [
               { id: id + '--u1', role: 'user', at: 1, parts: [{ kind: 'text', text: 'first question' }] },
               { id: id + '--a1', role: 'assistant', at: 2, parts: [{ kind: 'text', text: 'first answer' }], ...(branch ? {} : { versionIndex: 1, versionCount: 3 }) },
-              ...(branch ? [] : [{ id: id + '--a2', role: 'assistant', at: 3, parts: [{ kind: 'text', text: 'second answer' }] }])
+              ...(branch ? [] : [{ id: id + '--a2', role: 'assistant', at: 3, parts: [{ kind: 'text', text: 'second answer a.txt:8 https://example.com/a.txt:9 ../a.txt:4' }] }])
             ]
           }
         }
@@ -1699,6 +1716,37 @@ async function check(mode) {
 // The directory mirrors Alma's own project list: a formal project is always drawn, while an
 // archived workspace or an empty hidden/session shell is not. "其他项目" appears only when a hidden
 // workspace actually holds a thread, and a search narrows both lists the same way.
+async function checkWorktrees() {
+  const page = await browser.newPage({ viewport: { width: 390, height: 730 } })
+  page.setDefaultTimeout(3500)
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  try {
+    await page.goto(`${origin}/chat.html?mode=panel`)
+    await page.evaluate(() => window.__smoke.pushCatalog())
+    await page.click('#show-explorer')
+    await page.click('#choose-tree')
+    await page.waitForSelector('#trees-apply:enabled')
+    await page.selectOption('#trees-mode', 'create')
+    if (!await page.isDisabled('#trees-apply')) throw Error('empty creation allowed')
+    await page.fill('#trees-name', 'fix-example')
+    if (await page.isDisabled('#trees-apply')) throw Error('unable to create')
+    await page.selectOption('#trees-mode', 'terminal')
+    await page.click('#trees-apply')
+    await page.waitForSelector('#trees-dialog', { state: 'hidden' })
+    await page.click('#choose-tree')
+    await page.click('#trees-apply')
+    await page.waitForFunction(() => document.querySelector('#project-name').textContent.includes('Demo · main'))
+    const calls = await page.evaluate(() => window.__smoke.calls)
+    const selections = calls.filter(c => c[1] === 'alma.trees.use')
+    if (selections.length !== 1 || selections[0][2].createName || selections[0][2].id !== 'wt' ||
+        !calls.some(c => c[1] === 'alma.trees.focus') || calls.some(c => c[1] === 'alma.send' || c[1] === 'alma.thread.create')) throw Error('unexpected tree request')
+    if (errors.length) throw Error(errors.join(' | '))
+    console.log('ok    worktree selector, terminal focus and empty draft isolation')
+  } catch (err) { failed = true; console.error('FAIL  worktrees', err.message) }
+  finally { await page.close() }
+}
+
 async function checkNavigation() {
   const label = 'project directory'
   const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
@@ -2300,6 +2348,110 @@ async function checkQuestions() {
   }
 }
 
+import assert from 'node:assert/strict'
+
+async function checkReview(page, asked) {
+  assert.equal((await asked('alma.review.get')).length, 0)
+  assert.equal(await page.locator('.message .review-link').count(), 1)
+  await page.locator('.message .review-link').press('Enter')
+  assert.match(await page.textContent('#review-meta'), /main.*\/tmp\/smoke/)
+  assert.equal((await asked('alma.review.open')).length, 0)
+  await page.getByText('确认打开 a.txt:8').click()
+  await page.waitForSelector('#review-dialog', { state: 'hidden' })
+  assert.deepEqual((await asked('alma.review.get')).at(-1)[1], { threadId: 't-msg', messageId: 't-msg--a2', path: 'a.txt' })
+  const base = { threadId: 't-msg', workspaceId: 'w1', branch: 'main', path: 'a.txt' }
+  assert.deepEqual((await asked('alma.review.open')).at(-1)[1], { ...base, kind: 'source', line: 8, staged: false })
+  await page.fill('#draft', '保留草稿 ')
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  const trigger = page.locator('.review-trigger').first()
+  await trigger.click()
+  assert.equal(await page.textContent('#review-meta strong'), '当前工作区')
+  assert.deepEqual(await page.locator('#review-files h3').allTextContents(), ['未暂存 · 1', '已暂存 · 1'])
+  await page.locator('#review-files summary').last().click()
+  await page.getByText('原生 Diff', { exact: true }).click()
+  assert.deepEqual((await asked('alma.review.open')).at(-1)[1], { ...base, kind: 'diff', staged: true, revision: 'index-v1' })
+  assert.match(await page.textContent('#review-files'), /原生 Diff 显示整个文件/)
+  assert.equal(await page.locator('#review-files img').count(), 0)
+  assert.deepEqual(await page.locator('.review-row .review-link').allTextContents(), ['7', '8'])
+  await page.locator('.review-row .review-link').first().click()
+  assert.deepEqual((await asked('alma.review.open')).at(-1)[1], { ...base, kind: 'source', staged: true, line: 7, revision: 'index-v1' })
+  await page.getByLabel('批注第 7 行', { exact: true }).click()
+  await page.fill('.review-editor textarea', '请补测试')
+  if (process.env.ALMA_REVIEW_SCREENSHOT) {
+    await page.setViewportSize({ width: 550, height: 760 })
+    await page.evaluate(() => { window.__smoke.patch = '@@ -7 +7 @@\n-return total\n+return Math.max(0, total)\n' })
+    await page.click('#review-refresh')
+    await page.locator('#review-files summary').first().click()
+    await page.getByLabel('批注第 7 行', { exact: true }).click()
+    await page.fill('.review-editor textarea', '请补一个 total 为负数的测试。')
+    await page.locator('#review-dialog').screenshot({ path: process.env.ALMA_REVIEW_SCREENSHOT })
+    await page.evaluate(() => { window.__smoke.patch = null })
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.click('#review-refresh')
+  }
+  await page.getByLabel('批注第 8 行', { exact: true }).click()
+  assert.equal(await page.inputValue('.review-editor textarea'), '')
+  await page.click('#review-refresh')
+  await page.getByText('待加入草稿', { exact: true }).click()
+  assert.equal(await page.inputValue('.review-editor textarea'), '请补测试')
+  await page.click('#review-close')
+  await page.evaluate(() => Object.assign(window.__smoke, { reviewBranch: 'other', lockStage: true }))
+  await trigger.click()
+  await page.locator('#review-files summary').last().click()
+  await page.getByText(/源码与暂存版本可能不一致/).waitFor()
+  await page.getByLabel('批注第 7 行', { exact: true }).click()
+  assert.equal(await page.inputValue('.review-editor textarea'), '')
+  await page.evaluate(() => Object.assign(window.__smoke, { reviewBranch: 'main', patch: '@@ -6 +7 @@\n-old\n+' + 'x'.repeat(150) + '\n' }))
+  await page.click('#review-refresh')
+  assert.equal(await page.locator('#review-files details[open]').count(), 0)
+  await page.locator('#review-files summary').last().click()
+  await page.getByLabel('批注第 7 行', { exact: true }).click()
+  assert.equal(await page.inputValue('.review-editor textarea'), '')
+  await page.fill('.review-editor textarea', '检查长行')
+  await page.getByText('加入草稿', { exact: true }).click()
+  assert.ok((await page.inputValue('#draft')).includes(`"${'x'.repeat(120)}"（已截断）`))
+  await page.fill('#draft', '保留草稿 ')
+  await page.evaluate(() => { window.__smoke.patch = null })
+  await trigger.click()
+  await page.click('#review-refresh')
+  await page.getByText('待加入草稿', { exact: true }).click()
+  assert.equal(await page.inputValue('.review-editor textarea'), '请补测试')
+  assert.ok(await page.locator('#review-files').evaluate(el => el.scrollWidth <= el.clientWidth))
+  await page.getByText('加入草稿', { exact: true }).click()
+  assert.equal(await page.inputValue('#draft'), '保留草稿 \n\n请修改 "a.txt:7（已暂存）"\n分支 "main"，工作树 "/tmp/smoke"（"w1"）\n代码引用（仅供定位） "\\u003cimg src=x\\u003e"\n请补测试')
+  assert.equal((await asked('alma.send')).length, 0)
+  await page.fill('#draft', '')
+  await page.evaluate(() => { window.__smoke.reviewError = true })
+  await trigger.click()
+  assert.match(await page.textContent('#review-status'), /review offline/)
+  await page.evaluate(() => Object.assign(window.__smoke, { reviewError: false, reviewEmpty: true }))
+  await page.click('#review-refresh')
+  assert.equal(await page.textContent('#review-status'), '暂无改动')
+  await page.evaluate(() => Object.assign(window.__smoke, { reviewEmpty: false, reviewScope: 'turn' }))
+  await page.click('#review-refresh')
+  assert.equal(await page.textContent('#review-meta strong'), '本轮改动')
+  assert.equal(await page.locator('#review-files details').count(), 1)
+  await page.getByText('查看整个工作区').click()
+  assert.deepEqual((await asked('alma.review.get')).at(-1)[1], { threadId: 't-msg' })
+  assert.equal(await page.locator('#review-files details').count(), 2)
+  await page.getByText('切换到工作树', { exact: true }).click()
+  assert.deepEqual((await asked('alma.review.open')).at(-1)[1], { ...base, kind: 'workspace', path: '' })
+  await page.evaluate(() => { window.__smoke.reviewWait = true })
+  await page.locator('.message .review-link').click()
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('#review-dialog', { state: 'hidden' })
+  await page.evaluate(() => window.__smoke.releaseReview())
+  assert.equal((await asked('alma.review.open')).length, 4)
+  await page.evaluate(() => Object.assign(window.__smoke, { reviewWait: false, patch: '@@ -7 +8 @@\n-old\n+new\n' }))
+  await page.locator('.message .review-link').click()
+  await page.waitForSelector('#review-dialog', { state: 'hidden' })
+  assert.equal((await asked('alma.review.open')).length, 5)
+  assert.deepEqual((await asked('alma.review.open')).at(-1)[1], { ...base, kind: 'source', line: 8, staged: false })
+  await page.setViewportSize({ width: 420, height: 760 })
+  console.log('PASS  review actions, draft, scope and stale responses')
+}
+
 // Per-message actions: a message with alternatives draws version arrows, every user or assistant
 // message offers retry/regenerate and branch, and a branch lands in the sidebar marked with its
 // parent. The `messages` shim answers the calls these actions make, so the wiring is exercised here.
@@ -2326,6 +2478,7 @@ async function checkMessages() {
       console.error(`FAIL  ${label}: the thread's messages did not render`)
       return
     }
+    await checkReview(page, asked)
     const versions = await page.textContent('.message[data-message-id="t-msg--a1"] .message-versions').catch(() => null)
     if (versions !== '‹2/3›') {
       failed = true
@@ -2400,6 +2553,16 @@ async function checkMessages() {
       console.error(`FAIL  ${label}: the thread menu stayed open after AI 标题`)
       return
     }
+    // Simulate an external selection change while the modal has an outstanding read.
+    await page.evaluate(() => { window.__smoke.reviewWait = true })
+    await page.locator('.review-trigger').first().click()
+    await page.evaluate(() => {
+      document.querySelector('#new-chat-quick').click()
+      window.__smoke.releaseReview()
+    })
+    assert.equal(await page.locator('#review-dialog').isVisible(), false)
+    assert.equal(await page.locator('#review-files details').count(), 0)
+    assert.equal(await page.inputValue('#draft'), '')
     console.log(`ok    ${label}: version arrows switch, branch marks the new thread, regenerate targets its message once, and AI 标题 takes Alma's title`)
   } finally {
     if (errors.length) {
@@ -3286,6 +3449,11 @@ async function checkActivity() {
     if (!made.some(([name]) => name === 'alma.thread.activity')) return fail('opening the popover made no activity read')
     const activity = (await asked('alma.thread.activity')).at(-1)?.[1]
     if (activity?.threadId !== 't-act') return fail(`alma.thread.activity asked for ${JSON.stringify(activity)}`)
+    await page.click('#activity-panel .review-link')
+    await page.waitForSelector('#review-files details[open]')
+    assert.deepEqual((await asked('alma.review.get')).at(-1)[1], { threadId: 't-act', path: '/tmp/smoke/a.txt' })
+    await page.click('#review-close')
+    await page.click('#activity-usage')
     // A subagent row's 查看 opens the task dialog and draws its prompt, result and messages.
     await page.locator('#activity-panel .activity-action', { hasText: '查看' }).click()
     const taskOpen = await page.waitForFunction(() => {
@@ -6604,6 +6772,7 @@ try {
   await checkSearch()
   await checkFlags()
   await checkNavigation()
+  await checkWorktrees()
   await checkCatalogSelection()
   await checkMessages()
   await checkAttachments()

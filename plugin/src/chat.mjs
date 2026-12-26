@@ -1,5 +1,6 @@
 import { marked } from './vendor/marked.esm.js'
 import { json } from './json.mjs'
+import { createReview, linkReferences } from './review-ui.mjs'
 import { applyDelta, overlayMessage, startOverlay } from './stream.mjs'
 
 const host = window.orca
@@ -220,6 +221,15 @@ const button = (text, className, action) => {
   element.addEventListener('click', action)
   return element
 }
+const review = createReview({ $, make, button, call, state, draft, errorText,
+  bindTree(tree) {
+    const current = activeDraft().tree
+    if (current && (current.id !== tree.id || current.branch !== tree.branch || current.path !== tree.path)) return false
+    setDraft(draftKey(), { tree })
+    renderHeader()
+    return true
+  }
+})
 const currentProject = () => state.catalog.workspaces.find(project => project.id === state.project)
 const projectFor = id => state.catalog.workspaces.find(project => project.id === id)
 const selectedThread = () => state.catalog.threads.find(thread => thread.id === state.selected) || state.current
@@ -249,7 +259,7 @@ async function flush() {
   viewChanged = false
   const writes = keys.map(key => {
     const item = state.drafts[key]
-    return item && item.text.length <= draftLimit ? host.storage.set(draftPrefix + key, json({ text: item.text, model: item.model })) : host.storage.delete(draftPrefix + key)
+    return item && item.text.length <= draftLimit ? host.storage.set(draftPrefix + key, json({ text: item.text, model: item.model, tree: item.tree })) : host.storage.delete(draftPrefix + key)
   })
   if (view) writes.push(host.storage.set(viewKey, json({ project: state.project, selected: state.selected })))
   await Promise.allSettled(writes)
@@ -262,7 +272,7 @@ function setDraft(key, patch) {
   const before = JSON.stringify(state.drafts[key])
   const entry = { text: '', ...state.drafts[key], ...patch }
   delete state.drafts[key]
-  if (entry.text || entry.model !== undefined) state.drafts[key] = entry
+  if (entry.text || entry.model !== undefined || entry.tree) state.drafts[key] = entry
   if (before === JSON.stringify(state.drafts[key])) return
   if (state.initialized) {
     touched.set(key, Date.now())
@@ -7973,7 +7983,9 @@ function renderHeader() {
   const thread = selectedThread()
   const project = projectFor(thread?.workspaceId) || (!thread && (currentProject() || state.catalog.workspaces.find(item => item.default)))
   const status = state.online === false ? '离线' : state.run?.state
-  $('project-name').textContent = project?.name || (thread ? '未分类' : 'Alma')
+  const bound = activeDraft().tree
+  $('project-name').textContent = (project?.name || (thread ? '未分类' : 'Alma')) + (bound ? ` · ${bound.branch}` : '')
+  $('project-name').title = bound ? `${bound.branch} · ${bound.path}` : ''
   $('title').textContent = thread?.title || '新对话'
   $('title').title = thread?.title || ''
   const label = $('run-label')
@@ -8697,7 +8709,12 @@ function renderActivityPanel() {
     section('文件改动', null, [activityRow(`+${activity.diff.additions} −${activity.diff.deletions}，${activity.diff.filesChanged} 个文件`)])
   }
   section('最近写入', 'files', activity.files.map(file => {
-    const row = activityRow(make('span', file.type === 'edit' ? '编辑 ' : '写入 '), file.filePath)
+    const link = button(file.filePath, 'review-link', () => {
+      toggleActivityPanel(false)
+      $('activity-usage').focus()
+      void review.show({ path: file.filePath })
+    })
+    const row = activityRow(make('span', file.type === 'edit' ? '编辑 ' : '写入 '), link)
     if (file.bytes !== null) row.append(make('small', ` ${file.bytes} B`))
     return row
   }))
@@ -9218,7 +9235,7 @@ async function respondQuestion(entry, action) {
 }
 
 const safeTags = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL'.split(' '))
-function renderMarkdown(text) {
+function renderMarkdown(text, messageId) {
   const source = document.createElement('template')
   source.innerHTML = marked.parse(text, { breaks: true })
   function renderNode(node) {
@@ -9229,6 +9246,12 @@ function renderMarkdown(text) {
     const element = document.createElement(node.tagName.toLowerCase())
     if (node.tagName === 'A') {
       const url = node.getAttribute('href') || ''
+      const location = messageId && /^(?:\.\/)?((?!\/\/)[^?#:\\]+?)(?:#L|:)([1-9]\d{0,6})(?:-L?\d+)?$/.exec(url)
+      if (location && !location[1].split('/').includes('..')) {
+        const target = button(node.textContent || url, 'review-link', () => review.show({ messageId, path: location[1], line: +location[2] }))
+        target.title = url
+        return target
+      }
       if (/^https?:\/\//i.test(url)) {
         element.href = url
         element.addEventListener('click', event => {
@@ -9243,6 +9266,7 @@ function renderMarkdown(text) {
   }
   const output = make('div')
   output.append(...Array.from(source.content.childNodes, renderNode))
+  if (messageId) linkReferences(output, button, (path, line) => review.show({ messageId, path, line }))
   return output
 }
 
@@ -9317,7 +9341,7 @@ function messageView(message) {
   element.append(headline)
   const states = { 'output-available': '完成', 'output-error': '失败', 'input-available': '执行中', 'input-streaming': '准备中', 'approval-requested': '等待批准', 'output-denied': '已拒绝' }
   for (const part of message.parts) {
-    if (part.kind === 'text') element.append(renderMarkdown(part.text))
+    if (part.kind === 'text') element.append(renderMarkdown(part.text, message.role === 'assistant' ? message.id : null))
     else if (part.kind === 'attachment') element.append(attachmentView(part))
     else element.append(make('div', `${part.kind === 'tool' ? '工具' : '附件'} · ${part.text}${states[part.state] ? ` · ${states[part.state]}` : ''}`, 'part'))
   }
@@ -9354,7 +9378,11 @@ function messageActions(message) {
     const branch = button('分支', 'message-action', () => void branchFrom(message))
     branch.disabled = locked
     branch.title = '从这条消息创建分支会话'
-    row.append(retry, branch)
+    row.append(retry)
+    if (message.role === 'assistant' && !streaming) {
+      row.append(button('查看改动', 'message-action review-trigger', () => void review.show({ messageId: message.id })))
+    }
+    row.append(branch)
   }
   return row.children.length ? row : null
 }
@@ -9487,6 +9515,7 @@ function renderStream() {
 }
 
 function switchContext(project, id = '', thread = null, listed = false) {
+  review.close()
   state.selectionVersion++
   state.project = project
   state.selected = id
@@ -9757,6 +9786,7 @@ async function sendMessage() {
   let version = state.selectionVersion
   let id = state.selected
   const project = state.project
+  const tree = activeDraft().tree
   const model = activeDraft().model ?? (!id ? state.defaultModel : '')
   const paths = files.map(item => item.path)
   state.sending = true
@@ -9771,15 +9801,15 @@ async function sendMessage() {
       const previous = key
       key = `thread:${id}`
       addThread(thread)
-      setDraft(key, { text, ...(model && { model }) })
-      setDraft(previous, { text: '' })
+      setDraft(key, { text, tree, ...(model && { model }) })
+      setDraft(previous, { text: '', tree: undefined })
       if (paths.length) { state.attach[key] = files; delete state.attach[previous] }
       if (version === state.selectionVersion) {
         switchContext(project, id, thread, true)
         version = state.selectionVersion
       }
     }
-    const accepted = await call('alma.send', { threadId: id, prompt: text, ...(model && { model }), ...(paths.length && { attachments: paths }) })
+    const accepted = await call('alma.send', { threadId: id, tree, prompt: text, ...(model && { model }), ...(paths.length && { attachments: paths }) })
     // The model stays chosen for this thread, so a follow-up sends with the same one.
     setDraft(key, { text: '' })
     delete state.attach[key]
@@ -9922,6 +9952,101 @@ async function initialize() {
 $('show-explorer').onclick = () => setExplorer(true)
 $('hide-explorer').onclick = $('scrim').onclick = () => setExplorer(false)
 $('new-chat').onclick = $('new-chat-quick').onclick = newChat
+
+// Resolve the worktree only on request. Never move an existing conversation or send its draft.
+function bindWorktrees() {
+  const modal = $('trees-dialog'), list = $('trees-list'), mode = $('trees-mode')
+  const apply = $('trees-apply'), cancel = $('trees-cancel'), name = $('trees-name'), terminal = $('trees-terminal')
+  const note = $('trees-note'), error = $('trees-error')
+  let trees = [], epoch = 0, saving = false, selection = 0, truncated = false
+  const selected = () => trees.find(tree => tree.id === list.value)
+  const params = ({ id, path, branch }) => ({ id, path, branch })
+  const fail = reason => {
+    error.textContent = reason?.message || String(reason)
+    error.hidden = false
+  }
+  const update = async () => {
+    const serial = ++epoch, tree = selected(), create = mode.value === 'create', focus = mode.value === 'terminal'
+    $('trees-path').textContent = tree?.path || ''
+    $('trees-name-label').hidden = !create
+    $('trees-terminal-label').hidden = !focus
+    apply.textContent = create ? '创建并关联' : focus ? '前往终端' : '新建会话'
+    note.textContent = (truncated ? 'Orca 仅返回了部分工作树。' : '') + (create
+      ? '从该分支的已提交版本创建工作树，跳过安装脚本。未提交的修改会留在原目录。'
+      : focus ? '只切换到该终端，不发送命令或聊天记录。' : '自动匹配本地 Alma 项目，找不到时会关联此目录。首次发送时创建会话。')
+    error.hidden = true
+    terminal.replaceChildren()
+    apply.disabled = !tree || focus || (create && (!tree.projectId || !tree.branch || !name.value.trim()))
+    if (!tree || !focus) return
+    try {
+      const data = await call('alma.trees.terminals', params(tree))
+      if (!modal.open || serial !== epoch) return
+      data.terminals.forEach((term, i) => terminal.add(new Option(term.title || `终端 ${i + 1}`, term.id)))
+      if (!terminal.length) fail('所选工作树中没有打开的终端。')
+      else apply.disabled = false
+    } catch (err) { if (serial === epoch) fail(err) }
+  }
+  $('choose-tree').onclick = async () => {
+    if (saving || modal.open) return
+    const serial = ++epoch
+    selection = state.selectionVersion
+    mode.value = 'use'
+    name.value = ''
+    trees = []
+    list.replaceChildren()
+    list.disabled = mode.disabled = apply.disabled = true
+    error.hidden = true
+    $('trees-path').textContent = ''
+    $('trees-name-label').hidden = $('trees-terminal-label').hidden = true
+    note.textContent = '正在读取本机 Orca 工作树…'
+    modal.showModal()
+    try {
+      const result = await call('alma.trees.list')
+      if (!modal.open || serial !== epoch) return
+      trees = result.trees
+      truncated = result.truncated
+      if (!trees.length) throw new Error('请先在 Orca 中添加本地 Git 仓库。')
+      for (const tree of trees) list.add(new Option(`${tree.name} · ${tree.branch || 'HEAD'}${tree.id === result.current ? '（当前）' : ''}`, tree.id))
+      const preferred = trees.find(tree => tree.path === projectFor(state.project)?.path) || trees.find(tree => tree.id === result.current)
+      if (preferred) list.value = preferred.id
+      list.disabled = mode.disabled = false
+      await update()
+    } catch (err) { if (serial === epoch) { note.textContent = ''; fail(err) } }
+  }
+  list.onchange = mode.onchange = name.oninput = update
+  modal.oncancel = event => { if (saving) event.preventDefault() }
+  modal.onclose = () => { epoch++ }
+  cancel.onclick = () => modal.close()
+  apply.onclick = async () => {
+    const tree = selected()
+    if (!tree || saving || apply.disabled) return
+    const inputs = [apply, cancel, list, mode, name, terminal]
+    inputs.forEach(item => { item.disabled = true })
+    error.hidden = true
+    saving = true
+    try {
+      if (mode.value === 'terminal') {
+        const result = await call('alma.trees.focus', { ...params(tree), terminalId: terminal.value })
+        if (!result.focused) throw new Error('终端已变动，请重新选择。')
+        modal.close()
+        return
+      }
+      const project = await call('alma.trees.use', { ...params(tree), ...(mode.value === 'create' && { createName: name.value.trim() }) }, { timeoutMs: 90000 })
+      modal.close()
+      if (selection !== state.selectionVersion) { showFeedback('项目已关联，当前会话已变动，请从项目列表打开。'); return }
+      state.catalog.workspaces = [project, ...state.catalog.workspaces.filter(item => item.id !== project.id)]
+      setExplorer(false, false)
+      setDraft(`new:${project.id}`, { tree: project.tree })
+      switchContext(project.id)
+      showFeedback(`工作树 · ${project.tree.branch} · ${project.path}`)
+      draft.focus()
+    } catch (err) { fail(err) } finally {
+      saving = false
+      inputs.forEach(item => { item.disabled = false })
+    }
+  }
+}
+bindWorktrees()
 $('thread-search').oninput = () => { renderNavigation(); scheduleSearch() }
 $('thread-search').addEventListener('keydown', event => {
   if (event.key !== 'Enter') return
@@ -10391,7 +10516,7 @@ document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || connectionsDialog.open || extensionsDialog.open || vitalsDialog.open) return
+  if (event.key !== 'Escape' || $('trees-dialog').open || $('review-dialog').open || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || connectionsDialog.open || extensionsDialog.open || vitalsDialog.open) return
   if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }

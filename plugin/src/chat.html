@@ -17,7 +17,7 @@
         </div>
       </header>
       <div class="explorer-tools">
-        <button type="button" class="new-chat" id="new-chat">＋ 新建会话</button>
+        <div class="chat-start"><button type="button" class="new-chat" id="new-chat">＋ 新建会话</button><button type="button" id="choose-tree" class="new-chat" title="在 Orca 工作树中开始新会话或切换终端">工作树</button></div>
         <label class="search"><span aria-hidden="true">⌕</span><input id="thread-search" type="search" aria-label="搜索会话" placeholder="搜索会话标题"></label>
       </div>
       <nav id="navigation" aria-label="Alma 项目">
@@ -131,6 +131,21 @@
       </footer>
     </main>
   </div>
+  <dialog id="trees-dialog" aria-labelledby="trees-title">
+    <h2 id="trees-title">在 Orca 工作树中开发</h2>
+    <label>本地工作树<select id="trees-list"></select></label>
+    <p id="trees-path" dir="auto"></p>
+    <label>操作<select id="trees-mode">
+      <option value="use">在所选工作树中新建会话</option>
+      <option value="create">从所选分支创建独立工作树</option>
+      <option value="terminal">切换到已有终端</option>
+    </select></label>
+    <label hidden id="trees-name-label">新工作树名称<input id="trees-name" autocomplete="off" maxlength="64" placeholder="例如 fix-login"></label>
+    <label hidden id="trees-terminal-label">终端<select id="trees-terminal"></select></label>
+    <p id="trees-note"></p>
+    <div class="dialog-error" role="alert" id="trees-error" hidden></div>
+    <div class="dialog-actions"><button type="button" id="trees-cancel">取消</button><button type="button" class="send" id="trees-apply">新建会话</button></div>
+  </dialog>
   <dialog id="edit-dialog">
     <form id="edit-form">
       <h2 id="edit-title"></h2>
@@ -809,6 +824,16 @@
       <span id="agent-task-hint" class="project-hint"></span>
       <button type="button" id="agent-task-resume">继续任务</button>
     </div>
+  </dialog>
+  <dialog id="review-dialog" aria-labelledby="review-title">
+    <header class="project-dialog-head">
+      <h2 id="review-title">查看改动</h2>
+      <button type="button" id="review-refresh">刷新</button>
+      <button type="button" id="review-close" aria-label="关闭审查" autofocus>×</button>
+    </header>
+    <div id="review-meta"></div>
+    <div id="review-status" role="status"></div>
+    <div id="review-files"></div>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

@@ -40,6 +40,11 @@ button:disabled { cursor: default; opacity: .5; }
 .icon { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: 6px; color: var(--muted); font-size: 15px; line-height: 1; }
 .icon:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .explorer-tools { display: grid; gap: 6px; padding: 2px 8px 6px; }
+.chat-start { display: flex; align-items: center; justify-content: space-between; }
+.chat-start #choose-tree { background: var(--accent-soft); color: var(--accent); font-size: 12px; }
+#trees-dialog p { color: var(--muted); margin: 6px 0; font-size: 12px; overflow-wrap: anywhere; }
+#trees-dialog label, #trees-dialog select { min-width: 0; max-width: 100%; }
+#trees-dialog #trees-path { font: 11px/1.5 ui-monospace, monospace; }
 .new-chat { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 6px; color: var(--muted); text-align: left; font-size: 12.5px; font-weight: 550; }
 .new-chat:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
 .search { display: flex; align-items: center; min-width: 0; gap: 6px; padding: 4px 7px; border: 1px solid transparent; border-radius: 6px; background: color-mix(in srgb, var(--canvas) 42%, transparent); color: var(--muted); font-size: 12px; }
@@ -1124,3 +1129,30 @@ dialog input, dialog select { width: 100%; background: var(--canvas); border: 1p
   /* One tile per row on the narrowest panel: a 72px thumbnail plus a readable name never overflows. */
   .gallery-grid { grid-template-columns: 1fr; }
 }
+
+/* Chat review shares the sidebar and editor theme. */
+.message.assistant .message-meta, .message.assistant .message-actions { flex-wrap: wrap; }
+.review-link, .review-trigger { color: var(--accent); }
+.review-link { padding: 0; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; text-align: left; }
+#review-dialog { width: min(760px, calc(100% - 16px)); padding: 12px; font-size: 12px; overflow-wrap: anywhere; }
+#review-dialog[open] { display: flex; flex-direction: column; gap: 6px; }
+#review-dialog header { margin: 0; flex-wrap: wrap; }
+#review-title { margin: 0 auto 0 0; font-size: 14px; }
+#review-meta, #review-status { color: var(--muted); max-height: 20vh; overflow: auto; flex: none; }
+#review-status:empty, #review-meta:empty { display: none; }
+#review-meta strong, #review-dialog button { color: var(--accent); }
+#review-dialog button { padding: 3px 6px; }
+#review-files { overflow: auto; min-height: 0; }
+#review-files h3 { margin: 8px 0 4px; color: var(--muted); font-size: 11px; }
+#review-files details { border-top: 1px solid var(--line); padding-bottom: 3px; }
+#review-files summary { padding: 6px 2px; cursor: pointer; }
+#review-files summary:hover { background: var(--hover); }
+.review-add { color: var(--good); }
+.review-delete { color: var(--danger); }
+.review-hunk { margin: 4px 0; background: var(--canvas); border-radius: 6px; }
+.review-row { display: grid; grid-template-columns: 5ch minmax(0, 1fr) auto; align-items: start; gap: 5px; font: 11px/1.6 var(--orca-font-mono, monospace); }
+.review-row:is(.review-add, .review-delete) { background: color-mix(in srgb, currentColor 8%, transparent); }
+.review-row code { white-space: pre-wrap; tab-size: 2; padding: 3px 0; }
+.review-row > span, #review-dialog .review-row .review-link { padding: 3px 0; text-align: right; }
+.review-editor { padding: 6px; background: var(--accent-soft); }
+.review-editor textarea { display: block; width: 100%; padding: 6px; resize: vertical; background: var(--canvas); border: 1px solid var(--border); border-radius: 5px; }

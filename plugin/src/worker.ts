@@ -1,8 +1,10 @@
+import { createReview } from './review'
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, stat } from 'node:fs/promises'
 import { homedir, platform } from 'node:os'
 import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { localProject, registerTreeHandlers, requireLocalAlma, resolveTree } from './worktrees'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaAgentTask, AlmaAgentTaskDetail, AlmaAgentTaskRecent, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules, AlmaApprovalScope,
@@ -93,6 +95,7 @@ async function api<T>(base: string, path: string, method = 'GET', body?: object,
   try {
     response = await fetch(base + path, {
       method,
+      redirect: 'error',
       signal: AbortSignal.timeout(timeout),
       ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(json(body)) })
     })
@@ -4973,6 +4976,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     return catalogRefresh
   }
 
+  registerTreeHandlers(orca, async () => {
+    const base = await baseUrl(orca)
+    requireLocalAlma(base)
+    return {
+      projects: async () => {
+        const rows = await api<unknown>(base, '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true')
+        if (!Array.isArray(rows)) throw new Error('Alma 项目列表不可用')
+        return rows.filter(localProject).map(mapWorkspace)
+      },
+      register: async (name, path) => {
+        const raw = await api(base, '/api/workspaces', 'POST', { name, path })
+        if (!localProject(raw)) throw new Error('Alma 返回了非本机项目。')
+        const project = mapWorkspace(raw)
+        scheduleRefresh()
+        return project
+      }
+    }
+  })
   orca.panels.handle('alma.catalog', refreshCatalog)
   orca.panels.handle('alma.dispatch.results', async () => {
     const scope = selectDispatchScope(await baseUrl(orca))
@@ -5056,9 +5077,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   // A text-only turn keeps the HTTP path: it is what every earlier version used, and it answers with
   // the model Alma really picked. Attachments cannot ride that route (it builds a single text part),
   // so those turns go over the thread socket with the parts Alma's own window sends.
-  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments, projectTaskTitle }) => {
+  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments, projectTaskTitle, tree }) => {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ')
+    if (tree) {
+      requireLocalAlma(base)
+      const current = await api<any>(base, threadPath(id) + '?tail=1')
+      if (current.id !== id || !current.workspaceId || !localProject(current)) throw new Error('会话已变动，请重新选择工作树。')
+      const project = await api<any>(base, '/api/workspaces/' + encodeURIComponent(current.workspaceId))
+      if (!localProject(project) || project.id !== current.workspaceId || project.path !== tree.path) throw new Error('会话项目已变动，请重新选择工作树。')
+      await resolveTree(orca.host, tree)
+    }
     const message = optional(prompt, '消息')
     const pick = optional(model, '模型')
     const paths = Array.isArray(attachments) ? attachments.filter(path => typeof path === 'string' && path.trim()) : []
@@ -5217,6 +5246,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     scheduleRefresh()
     return { threadId: id }
   })
+  const review = createReview(orca.host, () => baseUrl(orca))
+  orca.panels.handle('alma.review.get', review.get)
+  orca.panels.handle('alma.review.open', review.open)
   orca.panels.handle('alma.thread.open', async ({ threadId }) => {
     await openInAlma(required(threadId, '会话 '))
     return { opened: true }
