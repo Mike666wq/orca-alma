@@ -1,19 +1,49 @@
-# 在 Orca 里查看 Alma 改了哪些代码
+# 在 Orca 里使用 Alma Console（0.80.1）
 
-本指南适用于 `main` 分支的 Alma Console 0.71.0。社区目录和 [GitHub 正式版](https://github.com/Mike666wq/orca-alma/releases/latest) 可能晚于主分支。详见 [更新日志](CHANGELOG.md)。
+本指南适用于 [Alma Console 0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)。独立 ACP 适配器为实验版 0.80.0，可选 MCP Bridge 仍为 0.70.0。社区目录更新可能稍晚，详见[更新日志](CHANGELOG.md)。
 
-## 安装主分支版本
+## 安装正式版
 
-先启动本机 Alma。需要试用主分支时，在仓库根目录运行以下命令。构建会写入单独的本地目录。
+启动本机 Alma，在 Orca 社区目录选择 Alma Console，或使用下面的命令安装此版本。
 
 ```bash
-node scripts/build-local.mjs --without-mcp --out .local/alma-console-0.71.0 --validate
-orca plugin install .local/alma-console-0.71.0
+orca plugin install https://github.com/Mike666wq/orca-alma/tree/v0.80.1/plugin
 ```
 
-Orca 提示需要授权时，先核对来源和下方的三项新增权限，再按终端提示操作。已有本地安装请先核对原安装目录和 MCP 配置，避免覆盖自定义设置。详见 [安装与授权](README.md#approval-flow-exact) 和 [桥接说明](bridge/README.md)。这次插件更新无需升级 MCP Bridge。
+从 0.70.0 升级新增 `workspace:read`、`workspace:write` 和 `workspace:create` 三项权限，用于查看项目、打开文件或终端以及创建工作树。请核对 Orca 的授权提示。创建工作树可能触发项目配置的初始化脚本。
+
+## 从源码临时加载
+
+先启动本机 Alma。在包含 0.80.1 的源码仓库根目录运行以下命令。开发模式临时覆盖同名安装，运行 `orca plugin dev unload local.alma-console` 可退出开发模式。
+
+```bash
+node scripts/build-local.mjs --without-mcp --out .local/alma-console-0.80.1 --validate
+orca plugin dev load .local/alma-console-0.80.1
+orca plugin list | grep alma-console
+```
+
+0.80.1 相比 0.80.0 / 0.72.0 **没有新增插件权限或运行时依赖**，也无需升级独立 [ACP 代理](acp/README.md)（0.80.0）或可选 [MCP Bridge](bridge/README.md)（0.70.0）。详见 [安装与授权](README.md#approval-flow-exact)。
+
+## 0.80.1 视觉、交互与稳定性更新
+
+- **内置官方 MIT 品牌图标**：源码与默认构建现已直接内置上游 `yetone/alma`（MIT 许可，见 `plugin/THIRD_PARTY_NOTICES.md`）官方图标 `plugin/src/alma-brand.png`，并写入顶层 `icon`、`contributes.newFiles[0].icon` 与 `contributes.customEditors[0].icon`（`panels.icon` 与 `statusBarItems.icon` 保持 `bot`）。面板与窄栏抽屉顶部透明底展示官方图标 + `Alma` 字标，加载异常时自动回退为清晰的 `A` 标记；`--alma-icon` 覆盖时若 PNG 不满足清单规范则自动仅用于界面并剥离顶层与贡献清单 `icon` 字段。
+- **布局打磨与代码块一键复制**：左侧栏底部 `编排` / `用量` / `更多` 单行防折行；宽屏输入区右下角预留安全边距，避免被 Orca 浮层遮挡发送按钮，同时精简占位提示与快捷键提示；Markdown 回复中的代码块新增右上角一键 **复制** 按钮（逐字复制原始代码，无外部依赖），剪贴板权限受限时自动选中代码块文本并提示手动复制。
+- **异步草稿、附件、分支与发送竞态加固**：剪贴板粘贴/拖放图片在 `FileReader` 与异步 `await` 之前同步捕获 `{ draftKey, selectionVersion }`，跨会话切换时自动中止并撤销远端暂存；仅在当前草稿有附件处理中时禁用当前草稿发送，不阻塞其他会话；拖放仅信任宿主在真实 `File` 对象上提供的绝对 `File.path`，绝不从 `text/uri-list` 或外部字符串推断路径（无有效绝对路径的非图片文件自动打开手动路径输入，图片仍走分片暂存）；`branchFrom` / `switchVersion` / `regenerate` / `generateThreadTitle` 均按 `selectionVersion` 与 `threadId` 校验，迟到分支仅更新目录不抢焦点或清空新建草稿；`sendMessage` 切出再切回原会话时不会清空新编辑的草稿或新增附件，并入口同步加锁防双击/连按重复发送，且失败或切换会话后绝不误清草稿；跨会话切换自动关闭附件浮层并清理错误；`@` 引用检索遇到瞬时错误改为短冷却恢复并在重连时重置。
+
+## 0.80.0 架构与输入交互变化
+
+- **Console 仅使用 Alma 原生 HTTP + WebSocket**：移除了面板内置 ACP 开关与进程内 ACP 发送分支，仅保留上游 Alma 工具审批中的 `source: 'acp'` 风险识别。独立 stdio ACP 代理已完全自包含在 `acp/`（`acp/server.mjs` + `acp/agent.mjs`），见 [独立 ACP 说明](acp/README.md)。
+- **输入区与阅读体验**：
+  - 模型选择器按提供方与模型家族分组，支持搜索与键盘导航。
+  - 连续工具调用自动折叠为可展开组，突出显示「执行中 / 失败 / 待审批」状态，不引入额外模型调用。
+  - 支持 `@` 引用检索（对接可选 `/api/refs/search`，严格校验原生 `alma://` URI 并按 `@[label](alma://kind/id)` 格式插入，接口不可用时自动静默降级）、`/` 技能与提示词快捷菜单（兼容中文输入法，等待或空结果按回车不误发）、剪贴板图片粘贴（按 64 KiB 通道分片暂存于 worker 内存，单张上限 4 MB，魔数校验、不落盘持久化，达到数量/总量上限时明确拒绝并引导，不静默驱逐其他草稿图片；发送前清理过期项，发送失败保留以便重试）与本地文件拖放（拒绝远端主机名或带凭据的 `file://` URI）、以及会话内 `Alt+↑/↓` 客户端输入历史（保留当前未发送内容，不伪造未验证的思考强度或服务端队列接口）。
+  - 选定会话时，当前会话的待审批与提问完整展示，其他会话的提醒自动折叠为带计数的可展开按钮以适配 320px 窄栏，同时保留跨会话操作与原有安全校验；无宿主主题变量时 `:root` 浅色模式自动回退到浅色背景。
+  - 侧栏底部低频管理入口收进「更多」（关闭内部弹窗后焦点自动回到可见的「更多」触发按钮），并新增只读「接口兼容性自检」（不发消息、不写入状态）。
+- **项目匹配与行范围跳转**：按 Orca 当前本地 Git 工作树（校验 `realpath` 与分支）唯一匹配已有 Alma 项目，工作树无效、列表截断、多项目歧义或非本机时绝不建议自动关联；未匹配时提供「一键关联目录」，异步返回时再次核对 `treeMatchSeq`、当前草稿改动及目标草稿内容（`tree`/`text`/`attachments`/`model`），绝不静默重绑或覆盖草稿。支持常见行号与行范围格式（如 `src/app.ts:10-20`、`src/app.ts#L10-L20`）；因 Orca 原生源码跳转仅支持起始行，界面会明确提示起始行与完整引用范围。
 
 ## 从聊天打开代码
+
+点输入框上方的 **审查改动**，窄侧栏会在输入框上方展开，宽工作台会在右侧并排显示。点 **弹出** 或 **停靠** 切换布局，正在编辑的批注会保留。旁边的 **会话** 数字是累计改动统计，点开能看按路径合并的最近写入。终端图标可以聚焦已有终端。
 
 1. 在 Orca 中添加本地 Git 仓库。Alma 项目目录要和 Orca 的工作树根目录一致。侧栏和 `.alma-chat` 工作台都有相同的审查入口。
 2. 点击助手回复下的 **查看改动**，或从活动面板的 **最近写入** 打开单个文件。看到 `src/cart.ts:42` 或带行号的本地 Markdown 链接也可以直接点。

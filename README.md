@@ -2,17 +2,21 @@
 
 Chat with [Alma](#what-alma-is) in the [Orca](https://github.com/stablyai/orca) sidebar or an editor tab. Inspect changes from a reply, jump to a source line and draft a review comment in the same conversation.
 
-**0.71.0 on `main`** · [中文安装与审查指南](REVIEW.md) · [Worktrees and code review](#worktrees-and-code-review) · [Changelog](CHANGELOG.md)
+**[v0.80.1](https://github.com/Mike666wq/orca-alma/releases/tag/v0.80.1)** (standalone ACP `0.80.0` · optional MCP bridge `0.70.0`) · [Standalone Alma ACP agent](acp/README.md) · [中文安装与审查指南](REVIEW.md) · [Worktrees and code review](#worktrees-and-code-review) · [Changelog](CHANGELOG.md)
 
 The [latest published release](https://github.com/Mike666wq/orca-alma/releases/latest) can differ from the version on this branch. To try the code here, [install the plugin from this checkout](#install-the-plugin-no-bridge). The optional [MCP bridge](bridge/README.md) lets agents launched by Orca call Alma tools.
 
 ```
 orca-alma/
-├── plugin/            the Orca plugin for a running Alma service
+├── plugin/            the Orca plugin for a running Alma service (HTTP + WebSocket only)
 │   ├── orca-plugin.json
+│   ├── THIRD_PARTY_NOTICES.md  upstream MIT attribution for bundled Alma brand icon
 │   └── src/           worker (src/worker.ts), UI (src/chat.html + src/chat.mjs),
-│                      streamed-reply overlay (src/stream.mjs), shared types
-├── bridge/            optional MCP server: 76 tools that drive the alma CLI (needs Node + alma)
+│                      bundled brand icon (src/alma-brand.png), modular UI components
+│                      (model-picker.mjs, tool-groups.mjs, composer-ui.mjs,
+│                      compat-check.mjs, review-ui.mjs, stream.mjs)
+├── acp/               self-contained standalone ACP v1 stdio agent (0.80.0; server.mjs + agent.mjs)
+├── bridge/            optional MCP server: 76 tools that drive the alma CLI (unchanged at 0.70.0)
 ├── REVIEW.md          Chinese setup and review guide
 ├── CHANGELOG.md       version history and verification notes
 ├── scripts/
@@ -161,6 +165,13 @@ edits run without asking again; new access does not.
 
 ## Using it
 
+### Composer, worktrees and standalone ACP
+
+The toolbar above the draft shows the bound or matched branch, a one-click **一键关联目录** button when the current Orca local directory is not yet linked to an Alma project, a terminal picker, **审查改动**, and session diff totals. Open the totals to inspect recent writes grouped by path. Open **审查改动** for the current working tree. The dock sits above the draft in a narrow pane and alongside the conversation at 1060 CSS pixels or wider. **弹出** and **停靠** move an open review without losing the note you are editing.
+
+- **Native HTTP + WebSocket only**: Starting in 0.80.0, Alma Console no longer includes an in-panel ACP toggle or in-process ACP execution. All turns use Alma's native HTTP and WebSocket APIs (upstream `source: 'acp'` tool approval risk detection is preserved). Editors with custom ACP command support can run the self-contained [standalone stdio agent](acp/README.md) (`acp/server.mjs` + `acp/agent.mjs`, version `0.80.0`), which needs no MCP registration.
+- **Enhanced composer, brand icon, code copy & narrow-pane safety**: Bundled MIT-licensed official Alma icon (`src/alma-brand.png`) in the sidebar/drawer header and Orca manifest (`icon`, `contributes.newFiles[0].icon`, `contributes.customEditors[0].icon`, keeping `panels[0].icon` and `statusBarItems[0].icon` as `"bot"`) with clean `A` fallback on load failure; single-line rail footer (`编排` / `用量` / `更多`) and wide-screen composer bottom-right clearance so Orca's floating overlay never covers the Send button; one-click Markdown code block copy copying exact verbatim code with automatic `Range` selection fallback when clipboard permission is denied; grouped model picker by provider/family with search; `@` reference lookup via optional `/api/refs/search` inserting Alma's `@[label](alma://kind/id)` syntax (with cooldown recovery after transient failures and reset on reconnect); `/` slash menu combining skills and prompts with IME safety; clipboard image paste (chunked over Orca's 64 KiB frame lane, up to 4 MiB per image in transient worker memory, never persisted to storage, capturing draft/session context synchronously before async reads so session switches abort & unstage cleanly, disabling send for a draft only while its own attachment work is in flight) and strict local-only drag-and-drop (trusting only host-provided absolute `File.path` on real dropped `File` objects, never inferring paths from `text/uri-list` even when basenames match, staging dropped image bytes in chunks and opening manual path entry for non-image files without a trusted absolute `File.path`); synchronous rapid-send deduplication plus `selectionVersion` guards on `branchFrom`, `switchVersion`, `regenerate`, `generateThreadTitle`, and same-thread switch-out-and-back sends; client-side per-session input history (`Alt+↑/↓`, preserving unsent draft text); and collapsible other-session pending approvals/questions for narrow 320px panels.
+
 ### Worktrees and code review
 
 1. Add your local Git repository to Orca. Use the same worktree root for the Alma project. Choose **工作树** beside **新建会话** to reuse a tree, create a new one from a committed branch or focus a terminal. Ordinary chats leave Git alone.
@@ -225,13 +236,18 @@ shapes (`{type: "file", mediaType, url, filename}` for an image, `{type: "text",
 the chosen model, exactly as Alma's own composer would send it. Text-only messages still take
 the plain HTTP path.
 
-In the transcript an image draws as a thumbnail with its filename. The frame's content policy
-allows only `data:` images, so the worker fetches the gallery copy
-(`/api/gallery/cache/<file>`) and hands the panel a `data:` URL, capped at 600 KiB; a larger or
-missing image falls back to a filename chip. Other attachments keep the one-line
-`附件 · <path>` note Alma records for them. Pending chips are kept in memory only: storage
-refuses values over 256 KiB and the draft is written on every keystroke, so attachments do not
-survive closing the panel — which is the right outcome for a stale path.
+In the transcript an image draws as a thumbnail with its filename. Orca's isolated guest
+content policy sets `img-src 'self' data: blob:` — allowing bundled `'self'` assets (such as
+`src/alma-brand.png`), `data:` URLs, and `blob:` URLs, but not external or `http://127.0.0.1`
+URLs — so the worker fetches the gallery copy (`/api/gallery/cache/<file>`) and hands the panel
+a `data:` URL, capped at 600 KiB; a larger or missing image falls back to a filename chip.
+Other attachments keep the one-line `附件 · <path>` note Alma records for them. Drag-and-drop
+only trusts host-provided absolute `File.path` on real dropped `File` objects (never inferring
+local paths from `text/uri-list` or external strings); dropped or pasted images stage their
+bytes in chunks, while non-image files without a trusted absolute `File.path` open the manual
+path entry popover. Pending chips are kept in memory only: storage refuses values over 256 KiB
+and the draft is written on every keystroke, so attachments do not survive closing the panel —
+which is the right outcome for a stale path.
 
 ### Searching messages
 
@@ -1585,19 +1601,19 @@ destination only when it is empty or was generated by a previous run.
 
 What the script does and does not do:
 
-- Copies `plugin/` minus the developer files above — `*.test.ts`/`*.spec.ts`, `src/smoke/`,
+- Copies `plugin/` (including the bundled MIT-licensed `src/alma-brand.png` and `THIRD_PARTY_NOTICES.md`) minus the developer files above — `*.test.ts`/`*.spec.ts`, `src/smoke/`,
   `.orca/` — and also `node_modules/`, any other dot-directory, `.DS_Store`, `*.log`; a
   symbolic link in `plugin/` stops the build instead of being skipped — and prints what it
-  left out. Writes the manifest as plain JSON — the tracked manifest, plus the one
-  `mcpServers` entry and, when an eligible `--alma-icon` is given, `icon` on the `alma-chat`
-  new-file and custom-editor contributions:
+  left out. Writes the manifest as plain JSON — the tracked manifest (which already points
+  top-level `icon`, `contributes.newFiles[0].icon`, and `contributes.customEditors[0].icon` at
+  `src/alma-brand.png`), plus the one `mcpServers` entry when building with MCP:
   `{ "name": "alma", "command": "node", "args": ["<checkout>/bridge/server.mjs"] }`. The text
   is re-serialized, so compare parsed JSON rather than diffs; this prints nothing:
 
   ```bash
-  diff <(jq -S 'del(.contributes.mcpServers, .contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
+  diff <(jq -S 'del(.icon, .contributes.mcpServers, .contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
              .local/alma-console/orca-plugin.json) \
-       <(jq -S 'del(.contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
+       <(jq -S 'del(.icon, .contributes.newFiles[].icon, .contributes.customEditors[].icon)' \
              plugin/orca-plugin.json)
   ```
 
@@ -1615,21 +1631,17 @@ What the script does and does not do:
   the environment is copied. `ALMA_ORCA_NODE=/abs/path/node` pins the interpreter instead of
   `node` on PATH.
 - Never runs `orca` unless `--validate` is given, and then only the offline `plugin validate`.
-- `--without-mcp` produces a clean copy with the tracked manifest, byte for byte (plus the
-  marker), unless an eligible `--alma-icon` adds the two icon fields.
-- `--alma-icon /path/to/icon.png` adds a local PNG to the generated bundle and uses it in
-  the Workbench project rail and the sidebar project drawer (`src/chat.css`). When the PNG
-  also meets Orca's manifest-icon rule — square, at least 128×128 and at most 256 KiB
-  (Orca accepts PNG or WebP; this script accepts PNG) — its relative path is written to
-  `contributes.newFiles[].icon`, beside the **Alma 会话工作台** item in the tab-bar **+**
-  menu, and to `contributes.customEditors[].icon`, on the editor tab of a `.alma-chat` file.
-  A valid PNG that is smaller, non-square or over 256 KiB is used in the CSS only; the
-  manifest gets no `icon` fields and the build still validates. The source and builds
-  without this option use the letter mark. On the development Mac, the classic portrait came
-  from
-  `/Applications/Alma.app/Contents/Resources/alma-server/resources/AppIcons/Assets.xcassets/AppIcon.appiconset/64-mac.png`;
-  the 0.3.2 tab, menu and editor-tab icons use the 128×128 `128-mac.png` from the same
-  `AppIcon.appiconset`.
+- `--without-mcp` produces a clean copy with the tracked manifest (including the bundled
+  `src/alma-brand.png` and its top-level + contribution manifest icon fields), unless an
+  ineligible `--alma-icon` override strips those manifest `icon` fields.
+- `--alma-icon /path/to/icon.png` overrides the bundled `src/alma-brand.png` in the generated
+  bundle. When the override PNG meets Orca's manifest-icon rule — square, at least 128×128
+  and at most 256 KiB (Orca accepts PNG or WebP; this script accepts PNG) — the manifest
+  keeps `icon: "src/alma-brand.png"` on top-level `icon`, `contributes.newFiles[0]`, and
+  `contributes.customEditors[0]` (leaving `panels[0].icon` and `statusBarItems[0].icon` as
+  `"bot"`). When the override PNG is valid but smaller, non-square, or over 256 KiB, the
+  script uses it in the UI only and strips all three manifest `icon` fields so the build still
+  validates cleanly.
 
 To update an existing installation from the same bundle directory, rebuild it and run
 `orca plugin update local.alma-console`. Orca keeps the existing approval when the update
@@ -1654,7 +1666,7 @@ code you trust.
 | Command | Covers | Does not cover |
 |---|---|---|
 | `(cd bridge && npm ci)` | Installs exactly `package-lock.json` (lockfile v3, public registry, integrity for every package, no install scripts). Two runs produce identical `node_modules/.package-lock.json`. | Runtime behaviour of the server. |
-| `node scripts/build-local.mjs --validate` | Copies `plugin/` into `.local/`, writes the manifest with the bridge entry (and, for an eligible `--alma-icon`, the two icon fields), applies the write rules above, then runs the offline `validate` on the result. | Installing; anything executed. |
+| `node scripts/build-local.mjs --validate` | Copies `plugin/` into `.local/`, writes the manifest with the bridge entry (and, for an eligible `--alma-icon`, the top-level and contribution icon fields), applies the write rules above, then runs the offline `validate` on the result. | Installing; anything executed. |
 | `orca plugin validate plugin --json` | Manifest schema, `engines.orca` floor, every named file, each literal `orca.host.call` name; reports `needsApproval` and the grants. | Anything executed. |
 | `orca plugin inspect plugin --json` | The install content hash and file count. | — |
 | `orca plugin check plugin --json` | Validation plus a static check of the custom editor (`src/chat.html`, `src/chat.mjs`, `src/vendor/marked.esm.js`): syntax, missing files, refused imports. | The `ui: "html"` panel is not rendered; the worker is not mounted; no network. |
@@ -1690,7 +1702,11 @@ See [Status and roadmap](#status-and-roadmap) for the observed results.
 
 ## Status and roadmap
 
-### 0.71.0 on main
+### 0.80.1 · 2026-12-26
+
+Alma Console 0.80.1 ships with the experimental standalone ACP adapter at 0.80.0 and the optional MCP bridge at 0.70.0. On macOS, 244 plugin tests, 51 offline browser checks and 7 simulated ACP tests passed. Orca loaded both panel widths, and all 8 read-only compatibility probes succeeded. See the [release history](CHANGELOG.md).
+
+### Previous checks on the 0.71.0 development snapshot
 
 On 2026-12-26, 231 plugin tests and 47 offline browser checks passed. TypeScript and Orca plugin checks passed too. On macOS with Orca 1.4.323, a real chat opened the correct branch, source lines and native file diff. Worktree creation and draft insertion were verified in isolated tests. See the [Chinese walkthrough](REVIEW.md) and [previous verification records](CHANGELOG.md).
 
@@ -1720,7 +1736,7 @@ Opening review reads local Git patches, including non-ignored untracked files. A
 What stays off GitHub and why:
 
 - `.local/` (ignored) — the generated install bundle, the pinned MCP entry with this
-  checkout's absolute path, the local brand icon taken from the installed Alma.app, desktop
+  checkout's absolute path, optional local `--alma-icon` overrides, desktop
   screenshots and test fixtures. Desktop captures can show local project names.
 - Alma data — projects, threads and drafts created while testing (for example the
   `orca-desktop-031` and `orca-smoke-*` projects) live in the local Alma, not in this
@@ -1730,13 +1746,17 @@ What stays off GitHub and why:
 
 ## License
 
-[MIT](LICENSE). The upstream Orca plugin schema is documented by Orca's own `orca plugin types`
-output; the classic Alma portrait used for local builds belongs to Alma and is **not**
-included in this repository — builds on other machines render the letter mark.
+[MIT](LICENSE). This repository is an **unofficial** Orca plugin for Alma. The upstream Orca
+plugin schema is documented by Orca's own `orca plugin types` output. The bundled brand icon
+`plugin/src/alma-brand.png` is redistributed under the MIT License (`Copyright (c) 2025-2026 yetone`)
+from [`yetone/alma`](https://github.com/yetone/alma) commit
+`aa61d3deaf57b2aedbd0801feb6077d09041b94d` (`desktop-native/resources/icon.png`, git blob
+`82f5d87cb7b00f7285dc6104940ecf68b490c067`); see [`plugin/THIRD_PARTY_NOTICES.md`](plugin/THIRD_PARTY_NOTICES.md)
+for the full upstream license text and provenance.
 
 ## Publishing checklist
 
-Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0`, `v0.69.1`, `v0.69.2` and `v0.70.0`. For a new version, run the verification table above,
+Released so far: `v0.3.2`, `v0.3.3`, `v0.4.0`, `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.8.0`, `v0.9.0`, `v0.10.0`, `v0.11.0`, `v0.12.0`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, `v0.20.0`, `v0.21.0`, `v0.22.0`, `v0.23.0`, `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.27.0`, `v0.28.0`, `v0.29.0`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.35.0`, `v0.36.0`, `v0.36.1`, `v0.37.0`, `v0.37.1`, `v0.38.0`, `v0.39.0`, `v0.40.0`, `v0.41.0`, `v0.42.0`, `v0.43.0`, `v0.44.0`, `v0.45.0`, `v0.46.0`, `v0.47.0`, `v0.48.0`, `v0.49.0`, `v0.50.0`, `v0.51.0`, `v0.52.0`, `v0.53.0`, `v0.54.0`, `v0.55.0`, `v0.56.0`, `v0.57.0`, `v0.58.0`, `v0.59.0`, `v0.60.0`, `v0.61.0`, `v0.62.0`, `v0.63.0`, `v0.64.0`, `v0.65.0`, `v0.66.0`, `v0.67.0`, `v0.68.0`, `v0.69.0`, `v0.69.1`, `v0.69.2`, `v0.70.0` and `v0.80.1`. For a new version, run the verification table above,
 bump `plugin/orca-plugin.json`, update the status line and the version's section here, commit
 and push `main`, tag the version, and create the GitHub release. Before a catalog listing,
 optionally add `license`, `repository`, `homepage` and `author` to the manifest and print the

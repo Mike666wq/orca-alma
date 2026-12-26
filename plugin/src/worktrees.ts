@@ -7,11 +7,18 @@ import { checkBranch } from './reviewGit'
 export type Tree = { id: string; projectId: string; name: string; branch: string; path: string }
 export type Selection = Pick<Tree, 'id' | 'branch' | 'path'>
 export type BoundProject = AlmaWorkspace & { tree: Selection }
+export type TreeMatchResult = {
+  currentTree: Tree | null
+  matchedProject: AlmaWorkspace | null
+  ambiguous: boolean
+  reason: string
+}
 export const localProject = (row: any) => !!row && !row.archivedAt && !row.isArchived && !row.deletedAt &&
   !row.remoteHostId && !row.isRemote && !row.remoteId &&
   !row.sshHost && !row.sshConnectionId && (row.hostId == null || row.hostId === 'local')
 export type TreeRequests = {
   'alma.trees.list': { input: Record<string, never>; output: { trees: Tree[]; current: string; truncated: boolean } }
+  'alma.trees.match': { input: Record<string, never>; output: TreeMatchResult }
   'alma.trees.use': { input: Selection & { createName?: string }; output: BoundProject }
   'alma.trees.terminals': { input: Selection; output: { terminals: { id: string; title?: string }[]; truncated: boolean } }
   'alma.trees.focus': { input: Selection & { terminalId: string }; output: { focused: boolean } }
@@ -89,6 +96,49 @@ export async function useTree(host: Host, input: Selection & { createName?: stri
   }
 }
 
+export async function matchCurrentTree(host: Host, projects: () => Promise<AlmaWorkspace[]>): Promise<TreeMatchResult> {
+  const context = await host.call('workspace.readContext', {}).catch(() => null)
+  const { trees, truncated } = await listTrees(host)
+  if (truncated) {
+    return { currentTree: null, matchedProject: null, ambiguous: true, reason: 'Orca 工作区列表已截断，请手动选择工作树' }
+  }
+  const id = typeof context?.workspaceId === 'string' ? context.workspaceId : ''
+  const treeMatches = id ? trees.filter(row => row.id === id) : []
+  if (!treeMatches.length) {
+    return { currentTree: null, matchedProject: null, ambiguous: false, reason: '当前 Orca 未聚焦本地 Git 工作树' }
+  }
+  if (treeMatches.length > 1) {
+    return { currentTree: null, matchedProject: null, ambiguous: true, reason: 'Orca 工作树列表存在重复项，请手动选择' }
+  }
+  const currentTree = treeMatches[0]
+  let real = ''
+  try {
+    real = await checkTree(currentTree)
+  } catch (error) {
+    return {
+      currentTree: null,
+      matchedProject: null,
+      ambiguous: false,
+      reason: error instanceof Error ? error.message : '当前工作树无效，请手动选择'
+    }
+  }
+  const matches: AlmaWorkspace[] = []
+  for (const project of await projects()) {
+    if (!localProject(project) || !project.path || !isAbsolute(project.path)) continue
+    const projectReal = await realpath(project.path).catch(() => '')
+    if (projectReal && projectReal === real) matches.push(project)
+  }
+  if (matches.length > 1) {
+    return { currentTree: null, matchedProject: null, ambiguous: true, reason: '多个 Alma 项目指向同一本地目录，请手动选择' }
+  }
+  return {
+    currentTree: { ...currentTree, path: real },
+    matchedProject: matches[0] || null,
+    ambiguous: false,
+    reason: matches[0] ? '' : '当前 Orca 目录尚未关联 Alma 项目'
+  }
+}
+
 export function registerTreeHandlers(orca: OrcaWorkerApi, service: () => Promise<{
   projects: () => Promise<AlmaWorkspace[]>; register: (name: string, path: string) => Promise<AlmaWorkspace>
 }>) {
@@ -98,6 +148,10 @@ export function registerTreeHandlers(orca: OrcaWorkerApi, service: () => Promise
     await service()
     const context = await host.call('workspace.readContext', {})
     return { ...await listTrees(host), current: context?.workspaceId || '' }
+  })
+  orca.panels.handle('alma.trees.match', async () => {
+    const { projects } = await service()
+    return matchCurrentTree(host, projects)
   })
   orca.panels.handle('alma.trees.use', async input => {
     if (using) throw new Error('正在关联另一个工作树，请稍后再试。')

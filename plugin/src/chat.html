@@ -10,7 +10,7 @@
   <div class="workspace">
     <aside id="explorer" aria-label="项目与会话">
       <header class="explorer-bar">
-        <span class="brand"><span class="brand-mark" aria-hidden="true"><span class="brand-letter">A</span></span><span class="brand-name">Alma</span></span>
+        <span class="brand"><span class="brand-mark" aria-hidden="true"><img class="brand-img" src="./alma-brand.png" alt="" width="30" height="30" decoding="async"><span class="brand-letter" hidden>A</span></span><span class="brand-name">Alma</span></span>
         <div class="actions">
           <button type="button" id="refresh" class="icon" aria-label="刷新" title="刷新">↻</button>
           <button type="button" id="hide-explorer" class="icon narrow" aria-label="关闭导航" title="关闭导航">×</button>
@@ -25,32 +25,42 @@
         <div id="threads" class="project-list"></div>
       </nav>
       <footer class="connection">
-        <span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span>
-        <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排<span id="dispatch-unread" hidden></span></button>
-        <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
-        <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
-        <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
-        <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
-        <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
-        <button type="button" id="open-gallery" class="usage-link" aria-label="图片库" title="浏览 Alma 缓存的图片">图片</button>
-        <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
-        <button type="button" id="open-connections" class="usage-link" aria-label="连接" title="查看 Alma 的集成连接状态">连接</button>
-        <button type="button" id="open-extensions" class="usage-link" aria-label="扩展" title="查看 Alma 的插件与提示词应用">扩展</button>
-        <button type="button" id="open-vitals" class="usage-link" aria-label="状态" title="查看 Alma 当前的状态">状态</button>
+        <div class="connection-status"><span class="dot" id="connection-dot"></span><span id="connection">正在连接 Alma</span></div>
+        <div class="connection-links">
+          <button type="button" id="open-orchestration" class="usage-link" aria-label="编排" title="派发任务并监督 Alma 的后台运行">编排<span id="dispatch-unread" hidden></span></button>
+          <button type="button" id="open-usage" class="usage-link" aria-label="用量统计" title="用量统计">用量</button>
+          <details id="more-tools" class="more-tools">
+          <summary class="usage-link" aria-label="更多管理入口" title="更多 Alma 管理入口">更多</summary>
+          <div class="more-tools-menu" role="group" aria-label="更多工具">
+            <button type="button" id="open-trash" class="usage-link" aria-label="回收站" title="查看 Alma 回收站里的会话">回收站</button>
+            <button type="button" id="open-loops" class="usage-link" aria-label="循环" title="查看 Alma 中正在运行的循环">循环</button>
+            <button type="button" id="open-mcp" class="usage-link" aria-label="MCP 服务器" title="查看 Alma 配置的 MCP 服务器">MCP</button>
+            <button type="button" id="open-rearview" class="usage-link" aria-label="回顾" title="查看 Alma 倒后镜记录的最近回合">回顾</button>
+            <button type="button" id="open-gallery" class="usage-link" aria-label="图片库" title="浏览 Alma 缓存的图片">图片</button>
+            <button type="button" id="open-providers" class="usage-link" aria-label="模型供应商" title="查看 Alma 配置的模型供应商及其模型">模型</button>
+            <button type="button" id="open-connections" class="usage-link" aria-label="连接" title="查看 Alma 的集成连接状态">连接</button>
+            <button type="button" id="open-extensions" class="usage-link" aria-label="扩展" title="查看 Alma 的插件与提示词应用">扩展</button>
+            <button type="button" id="open-vitals" class="usage-link" aria-label="状态" title="查看 Alma 当前的状态">状态</button>
+            <button type="button" id="open-compat" class="usage-link" aria-label="接口自检" title="只读检查当前 Alma 接口兼容性">自检</button>
+          </div>
+          </details>
+        </div>
       </footer>
     </aside>
     <button class="scrim" type="button" id="scrim" aria-label="关闭导航"></button>
     <main>
       <header class="chat-header">
-        <button type="button" id="show-explorer" class="icon narrow" aria-label="项目与会话" title="项目与会话">☰</button>
+        <button type="button" id="show-explorer" class="icon narrow" aria-label="历史会话与项目" title="历史会话与项目"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7.5"/></svg></button>
+        <span class="brand-mark brand-mark-narrow narrow" aria-hidden="true"><img class="brand-img" src="./alma-brand.png" alt="" width="24" height="24" decoding="async"><span class="brand-letter" hidden>A</span></span>
         <div class="chat-heading">
           <div class="breadcrumb"><span id="project-name">Alma</span><span class="divider">/</span><span id="run-label" role="status">连接中</span></div>
           <h1 id="title">新对话</h1>
         </div>
         <div class="actions">
-          <button type="button" id="new-chat-quick" class="icon" aria-label="新建会话" title="新建会话">＋</button>
-          <button type="button" id="project-info" class="icon" aria-label="项目卡片与设置" title="项目卡片与设置" hidden>▤</button>
-          <button type="button" id="thread-actions" class="icon" aria-label="会话操作" aria-expanded="false" title="会话操作" hidden>···</button>
+          <button type="button" id="new-chat-quick" class="icon" aria-label="新建会话" title="新建会话"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg></button>
+          <button type="button" id="open-native-quick" class="icon" aria-label="在 Alma 客户端打开" title="在 Alma 客户端打开" hidden><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><path d="M9.5 2.5h4v4M13.5 2.5 7.5 8.5"/></svg></button>
+          <button type="button" id="project-info" class="icon" aria-label="项目卡片与设置" title="项目卡片与设置" hidden><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="11" height="10" rx="1.8"/><path d="M5.5 6.5h5M5.5 9.5h3.5"/></svg></button>
+          <button type="button" id="thread-actions" class="icon" aria-label="会话操作" aria-expanded="false" title="会话操作" hidden><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg></button>
           <div id="thread-menu" class="popover thread-menu" hidden>
             <button type="button" id="rename">重命名</button>
             <button type="button" id="ai-title">AI 标题</button>
@@ -78,16 +88,26 @@
       <button type="button" id="latest" class="latest" hidden>↓ 跳到最新消息</button>
       <footer class="composer-region">
         <form id="composer" aria-label="发送消息">
-          <div id="questions" class="questions" role="region" aria-label="等待回答" aria-live="polite" hidden></div>
-          <div id="approvals" class="approvals" role="region" aria-label="等待批准" aria-live="polite" hidden></div>
+          <div class="requests">
+            <div id="questions" class="questions" role="region" aria-label="等待回答" aria-live="polite" hidden></div>
+            <div id="approvals" class="approvals" role="region" aria-label="等待批准" aria-live="polite" hidden></div>
+          </div>
           <div id="feedback" class="feedback" role="status" hidden></div>
+          <div class="work-strip" role="group" aria-label="开发工具">
+            <button id="work-branch" type="button" title="在 Orca 工作树中新建会话"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="3" r="1.7"/><circle cx="4" cy="13" r="1.7"/><circle cx="12" cy="4" r="1.7"/><path d="M4 5v6m0 0c0-5 8 0 8-5"/></svg><span>工作树</span></button>
+            <button id="work-associate" type="button" class="work-associate" hidden title="将当前 Orca 本地目录一键关联为 Alma 项目">一键关联目录</button>
+            <button id="work-terminal" type="button" title="选择此工作树中的已有终端" aria-label="切换终端"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1" y="2" width="14" height="12" rx="2"/><path d="m4 5 3 3-3 3m4 0h4"/></svg></button>
+            <button id="work-review" type="button" aria-expanded="false" aria-controls="review-dialog" hidden>审查改动</button>
+            <button type="button" id="work-stats" hidden title="本会话累计变更，点击查看最近写入"><span></span> <span class="review-add"></span> <span class="review-delete"></span></button>
+          </div>
           <div class="composer">
+            <div id="composer-menu" class="popover composer-menu" role="listbox" aria-label="引用与快捷指令" hidden></div>
             <div id="attachments" class="attachments" role="list" aria-label="待发送附件" hidden></div>
-            <textarea id="draft" aria-label="消息" rows="2" maxlength="100000" placeholder="给 Alma 发消息…"></textarea>
+            <textarea id="draft" aria-label="消息" rows="2" maxlength="100000" placeholder="给 Alma 发消息…（@ 引用 · / 指令）"></textarea>
             <div class="composer-tools">
               <div class="composer-left">
-                <button type="button" id="attach" class="attach" aria-label="附加文件" aria-expanded="false" title="附加本地文件（路径）">＋ 附件</button>
-                <button type="button" id="open-prompts" class="attach prompts-open" title="从 Alma 的提示词库插入">提示词</button>
+                <button type="button" id="attach" class="attach" aria-label="附加文件" aria-expanded="false" title="附加本地文件（支持粘贴图片、拖入或输入路径）"><svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 5.5 6.3 10.7a1.8 1.8 0 0 1-2.6-2.6l5.8-5.8a3 3 0 0 1 4.2 4.2l-6 6a4.2 4.2 0 0 1-6-6L7 1.3"/></svg><span>附件</span></button>
+                <button type="button" id="open-prompts" class="attach prompts-open" title="从 Alma 的提示词库插入（或输入 / 快捷触发）">提示词</button>
                 <div id="attach-form" class="popover attach-form" hidden>
                   <label class="attach-field">
                     <span>本地文件路径</span>
@@ -95,14 +115,14 @@
                   </label>
                   <div id="attach-error" class="attach-error" role="alert" hidden></div>
                   <div class="attach-actions">
-                    <span class="attach-hint">图片会作为图片发送，其他文件作为附件</span>
+                    <span class="attach-hint">支持剪贴板粘贴图片、拖入或手动输入路径</span>
                     <button type="button" id="attach-add" class="attach-add">添加</button>
                   </div>
                 </div>
                 <div class="model-control">
                   <button type="button" id="choose-model" aria-label="选择模型" aria-expanded="false"><span id="model-label">Alma 默认模型</span><span aria-hidden="true">⌄</span></button>
                   <div id="model-picker" class="popover model-picker" hidden>
-                    <label class="search"><span aria-hidden="true">⌕</span><input id="model-search" type="search" aria-label="搜索模型" placeholder="搜索模型或提供方"></label>
+                    <label class="search"><span aria-hidden="true">⌕</span><input id="model-search" type="search" aria-label="搜索模型" placeholder="搜索模型、家族或提供方"></label>
                     <div id="models" class="model-list" aria-label="可用模型"></div>
                   </div>
                 </div>
@@ -114,7 +134,7 @@
             </div>
           </div>
           <div class="composer-hint">
-            <span>Enter 发送 <span>·</span> Shift + Enter 换行 <span>·</span> 附件按本地路径读取</span>
+            <span>Enter 发送 <span>·</span> Shift+Enter 换行</span>
             <div class="activity-control"><button type="button" id="activity-usage" class="context-usage" aria-label="运行监督" aria-expanded="false" hidden><span id="activity-label">运行</span></button><div id="activity-panel" class="popover context-panel activity-panel" hidden></div></div>
             <div class="context-control">
               <button type="button" id="context-usage" class="context-usage" aria-label="上下文用量" aria-expanded="false" hidden>上下文 <span id="context-percent">–</span></button>
@@ -828,12 +848,28 @@
   <dialog id="review-dialog" aria-labelledby="review-title">
     <header class="project-dialog-head">
       <h2 id="review-title">查看改动</h2>
+      <button type="button" id="review-dock" aria-pressed="false">停靠</button>
       <button type="button" id="review-refresh">刷新</button>
       <button type="button" id="review-close" aria-label="关闭审查" autofocus>×</button>
     </header>
     <div id="review-meta"></div>
     <div id="review-status" role="status"></div>
     <div id="review-files"></div>
+  </dialog>
+  <dialog id="compat-dialog" aria-labelledby="compat-title">
+    <header class="project-dialog-head">
+      <div class="project-dialog-title">
+        <h2 id="compat-title">接口兼容性自检</h2>
+        <span id="compat-summary" class="project-path">只读探测，不发送消息、不写入状态</span>
+      </div>
+      <div class="actions">
+        <button type="button" id="compat-refresh" class="usage-link">重新检测</button>
+        <button type="button" id="compat-close" class="icon" aria-label="关闭" title="关闭">×</button>
+      </div>
+    </header>
+    <div id="compat-body" class="compat-body">
+      <div id="compat-list" class="compat-list" role="list"></div>
+    </div>
   </dialog>
   <script type="module" src="./chat.mjs"></script>
 </body>

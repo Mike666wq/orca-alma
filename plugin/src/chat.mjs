@@ -2,6 +2,10 @@ import { marked } from './vendor/marked.esm.js'
 import { json } from './json.mjs'
 import { createReview, linkReferences } from './review-ui.mjs'
 import { applyDelta, overlayMessage, startOverlay } from './stream.mjs'
+import { renderGroupedModels, bindModelPickerKeyboard } from './model-picker.mjs'
+import { segmentMessageParts, renderToolGroup } from './tool-groups.mjs'
+import { createComposerUI } from './composer-ui.mjs'
+import { renderCompatCheck } from './compat-check.mjs'
 
 const host = window.orca
 const $ = id => document.getElementById(id)
@@ -27,6 +31,7 @@ const tracesDialog = $('traces-dialog')
 const herdrScreenDialog = $('herdr-screen-dialog')
 const agentTaskDialog = $('agent-task-dialog')
 const orchestrationDialog = $('orchestration-dialog')
+const compatDialog = $('compat-dialog')
 const compact = matchMedia('(max-width: 630px)')
 // The sidebar and the editor frame share the plugin's storage but each keeps its own view, so the
 // view and every draft live under their own key, and a frame writes only what it changed. A frame
@@ -52,11 +57,12 @@ const state = {
   // still forgets a thread Alma 404s. A thread opened from a message search can name one Alma
   // hides from the catalog — an archived workspace is the usual case — and must stay on screen.
   listedSelection: false,
-  run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, edit: null, sentAt: 0,
+  run: null, lastModel: '', drafts: {}, defaultModel: '', sending: false, sendingKey: '', sendingVersion: -1, edit: null, sentAt: 0,
   feedback: '', feedbackError: false, initialized: false, load: null, loadAgain: false,
   historyLoading: false, historyError: '', saving: false, olderLoading: false, stream: null,
-  approvals: new Map(), approvalBusy: '', approvalRemember: null, approvalDeny: null, approvalsError: '',
-  questions: new Map(), questionBusy: '', questionsError: '',
+  approvals: new Map(), approvalBusy: '', approvalRemember: null, approvalDeny: null, approvalsError: '', otherApprovalsOpen: false,
+  questions: new Map(), questionBusy: '', questionsError: '', otherQuestionsOpen: false,
+  attachPending: new Map(),
   messageBusy: '',
   // Attachments the composer will send, keyed like a draft. They stay in memory only: a draft is
   // written to storage on every keystroke and storage refuses values over 256 KiB, so neither a path
@@ -3112,7 +3118,7 @@ function closeRearviewDialog() {
   state.rearview.loading = false
   state.rearview.error = ''
   rearviewDialog.close()
-  $('open-rearview').focus()
+  restoreDialogTriggerFocus($('open-rearview'))
 }
 
 // Alma's gallery cache, read-only and paged. Every tile draws a thumbnail from the shared image cache
@@ -3278,7 +3284,7 @@ function closeGalleryDialog() {
   dialogState.busyMore = false
   dialogState.failed = null
   galleryDialog.close()
-  $('open-gallery').focus()
+  restoreDialogTriggerFocus($('open-gallery'))
 }
 
 // Alma's own per-turn traces of one chat: one row per turn of its model loop, newest first, with the
@@ -7979,7 +7985,120 @@ function busy() {
   return !!(state.run?.busy ?? selectedThread()?.busy)
 }
 
+// Track the host's focused worktree without ever switching the chat or silently rebinding.
+let focusedTree = null
+let treeMatch = null
+let treeMatchSeq = 0
+let associatingTree = false
+const hasDraftContent = key => {
+  const item = state.drafts[key]
+  const files = state.attach[key]
+  return Boolean(item?.tree || (item?.text && item.text.trim()) || item?.model !== undefined || (Array.isArray(files) && files.length > 0))
+}
+async function refreshTreeMatch({ autoSelect = false } = {}) {
+  const seq = ++treeMatchSeq
+  const selVer = state.selectionVersion
+  let res = null
+  try {
+    res = await call('alma.trees.match', {})
+  } catch {
+    res = null
+  }
+  if (seq !== treeMatchSeq) return
+  treeMatch = res
+  if (res?.currentTree) {
+    focusedTree = { workspaceId: res.currentTree.id, branch: res.currentTree.branch }
+  }
+  // When uniquely matched on a blank new-chat context, suggest/select that project without touching existing sessions or drafts.
+  const targetKey = res?.matchedProject?.id ? `new:${res.matchedProject.id}` : ''
+  if (autoSelect && res?.matchedProject && !res.ambiguous && res.currentTree && targetKey
+      && selVer === state.selectionVersion && !state.selected && !state.project
+      && !draft.value.trim() && !activeAttachments().length && !activeDraft().tree && activeDraft().model === undefined
+      && !hasDraftContent(targetKey)) {
+    setDraft(targetKey, { tree: { id: res.currentTree.id, path: res.currentTree.path, branch: res.currentTree.branch } })
+    switchContext(res.matchedProject.id)
+    return
+  }
+  renderWorkStrip()
+}
+async function associateCurrentTree() {
+  const target = treeMatch?.currentTree
+  if (associatingTree || !target || treeMatch?.matchedProject || treeMatch?.ambiguous) return
+  const seq = treeMatchSeq
+  const selVer = state.selectionVersion
+  const wasSelected = state.selected
+  const hadDraft = !!draft.value.trim() || !!activeAttachments().length || !!activeDraft().tree || activeDraft().model !== undefined
+  associatingTree = true
+  $('work-associate').disabled = true
+  try {
+    // Reuse alma.trees.use so local Git/branch/realpath validations are never bypassed.
+    const project = await call('alma.trees.use', { id: target.id, path: target.path, branch: target.branch }, { timeoutMs: 90000 })
+    state.catalog.workspaces = [project, ...state.catalog.workspaces.filter(item => item.id !== project.id)]
+    const seqUnchanged = seq === treeMatchSeq
+    if (seqUnchanged) {
+      treeMatchSeq++
+      treeMatch = { currentTree: target, matchedProject: project, ambiguous: false, reason: '' }
+    }
+    const targetKey = `new:${project.id}`
+    const currentNowClean = seqUnchanged && selVer === state.selectionVersion && !wasSelected && !state.selected && !state.project
+      && !hadDraft && !draft.value.trim() && !activeAttachments().length && !activeDraft().tree && activeDraft().model === undefined
+    // Never move existing sessions/drafts, overwrite a populated target draft, or apply a stale async match.
+    if (currentNowClean && !hasDraftContent(targetKey)) {
+      setDraft(targetKey, { tree: project.tree })
+      switchContext(project.id)
+      showFeedback(`已将当前目录关联为 Alma 项目：${project.name}`)
+    } else {
+      renderNavigation()
+      renderWorkStrip()
+      showFeedback(`已将当前目录关联为 Alma 项目：${project.name}（当前会话与草稿未变动）`)
+    }
+  } catch (error) {
+    showFeedback(`关联目录失败：${errorText(error)}`, true)
+  } finally {
+    associatingTree = false
+    $('work-associate').disabled = false
+  }
+}
+$('work-associate').onclick = () => void associateCurrentTree()
+function renderWorkStrip() {
+  const boundTree = activeDraft().tree
+  const thread = selectedThread()
+  const matchedExisting = !boundTree && thread && treeMatch?.currentTree && treeMatch?.matchedProject && !treeMatch.ambiguous
+    && thread.workspaceId === treeMatch.matchedProject.id
+    ? treeMatch.currentTree
+    : null
+  const tree = boundTree || matchedExisting
+  const branch = $('work-branch')
+  const mismatch = boundTree && focusedTree && (boundTree.id !== focusedTree.workspaceId ||
+    (focusedTree.branch && boundTree.branch !== focusedTree.branch.replace(/^refs\/heads\//, '')))
+  branch.toggleAttribute('data-mismatch', !!mismatch)
+  branch.querySelector('span').textContent = tree ? `${tree.branch}${mismatch ? ' · 非当前' : ''}` : '工作树'
+  branch.title = boundTree
+    ? `会话绑定 ${boundTree.path} · ${boundTree.branch}${mismatch ? '，与 Orca 当前工作树不同' : ''}。选择工作树新建会话`
+    : matchedExisting
+      ? `已匹配本地工作树 ${matchedExisting.path} · ${matchedExisting.branch}（可用于终端与审查）`
+      : '选择 Orca 工作树，新建会话'
+  const associate = $('work-associate')
+  const canAssociate = state.online === true && !!treeMatch?.currentTree && !treeMatch.matchedProject && !treeMatch.ambiguous
+  associate.hidden = !canAssociate
+  if (canAssociate) {
+    associate.title = `将当前 Orca 目录（${treeMatch.currentTree.path} · ${treeMatch.currentTree.branch || 'HEAD'}）一键关联为 Alma 项目，不影响已有会话与草稿`
+  }
+  $('work-review').hidden = !state.selected
+  const stats = $('work-stats')
+  const diff = state.selected && state.activityKey === state.selected && state.activity?.diff
+  stats.hidden = !diff?.filesChanged
+  if (!stats.hidden) {
+    const [count, added, deleted] = stats.children
+    count.textContent = `会话 ${diff.filesChanged}`
+    added.textContent = `+${diff.additions}`
+    deleted.textContent = `−${diff.deletions}`
+    stats.title = `本会话累计 ${diff.filesChanged} 个文件，+${diff.additions} −${diff.deletions}。点击查看最近写入`
+  }
+}
+$('work-stats').onclick = () => toggleActivityPanel(true)
 function renderHeader() {
+  renderWorkStrip()
   const thread = selectedThread()
   const project = projectFor(thread?.workspaceId) || (!thread && (currentProject() || state.catalog.workspaces.find(item => item.default)))
   const status = state.online === false ? '离线' : state.run?.state
@@ -7993,6 +8112,7 @@ function renderHeader() {
   label.dataset.state = busy() ? 'running' : status || ''
   label.title = state.run?.error || ''
   $('thread-actions').hidden = !thread
+  $('open-native-quick').hidden = !thread || !/Mac/.test(navigator.platform)
   // The project button belongs to whichever project the header names, and needs no thread.
   const projectId = thread?.workspaceId || state.project || project?.id || ''
   $('project-info').hidden = !projectId
@@ -8011,25 +8131,24 @@ function modelName(key) {
 function renderModels() {
   const choice = activeDraft().model ?? (!state.selected ? state.defaultModel : '')
   const selectedModel = selectedThread()?.model
-  const items = []
-  const option = (key, label, description) => {
-    const item = button('', 'model-option', () => {
+  const query = $('model-search').value
+  renderGroupedModels({
+    container: $('models'),
+    models: state.models,
+    choice,
+    selectedModel,
+    modelName,
+    query,
+    error: state.modelError,
+    make,
+    button,
+    onSelect: key => {
       setDraft(draftKey(), { model: key })
       togglePicker(false)
       renderComposer()
       draft.focus()
-    })
-    item.setAttribute('aria-pressed', String(choice === key))
-    item.append(make('span', label), make('small', description))
-    return item
-  }
-  const query = $('model-search').value
-  if (!query) items.push(option('', selectedModel ? '沿用会话模型' : 'Alma 默认模型', selectedModel ? modelName(selectedModel) : '由 Alma 根据项目和设置选择'))
-  for (const model of state.models) {
-    if (searchMatch(`${model.name} ${model.provider} ${model.key}`, query)) items.push(option(model.key, model.name, model.provider))
-  }
-  if (state.modelError || !items.length) items.push(make('div', state.modelError || '没有匹配的模型', 'nav-empty'))
-  $('models').replaceChildren(...items)
+    }
+  })
 }
 
 function togglePicker(open) {
@@ -8143,23 +8262,120 @@ function fitDraft() {
 // Attachments: the frame cannot open a file dialog or read bytes (its request lane is 64 KiB), so the
 // composer takes local paths. The worker inspects them and, on send, reads and uploads the bytes;
 // here they are chips with a thumbnail for an image.
+function pendingAttachmentsCount(key = draftKey()) {
+  return state.attachPending.get(key) || 0
+}
+
+function beginAttachPending(key) {
+  if (!key) return
+  state.attachPending.set(key, pendingAttachmentsCount(key) + 1)
+  renderComposer()
+}
+
+function endAttachPending(key) {
+  if (!key) return
+  const next = pendingAttachmentsCount(key) - 1
+  if (next > 0) state.attachPending.set(key, next)
+  else state.attachPending.delete(key)
+  renderComposer()
+}
+
 function setAttachments(list) {
   state.attach[draftKey()] = list
   renderAttachments()
   renderComposer()
 }
 
+async function attachPaths(paths, ctx = { draftKey: draftKey(), selectionVersion: state.selectionVersion }) {
+  const targetKey = ctx.draftKey
+  const targetVersion = ctx.selectionVersion
+  const isCurrent = () => targetKey === draftKey() && targetVersion === state.selectionVersion
+  if (!isCurrent()) return false
+  const current = activeAttachments()
+  const unique = paths.map(p => String(p || '').trim()).filter(p => p && !current.some(item => item.path === p))
+  if (!unique.length) return false
+  const remaining = Math.max(0, 10 - current.length)
+  if (!remaining) { showFeedback('一次最多附加 10 个文件', true); return false }
+  beginAttachPending(targetKey)
+  try {
+    const result = await call('alma.attachment.inspect', { paths: unique.slice(0, remaining) })
+    if (!isCurrent()) return false
+    const added = Array.isArray(result?.attachments) ? result.attachments : []
+    if (added.length) setAttachments([...activeAttachments(), ...added].slice(0, 10))
+    const problem = result?.problems?.[0]
+    if (problem) showFeedback(problem.error || '部分文件无法附加', true)
+    return added.length > 0
+  } catch (error) {
+    if (isCurrent()) showFeedback(errorText(error), true)
+    return false
+  } finally {
+    endAttachPending(targetKey)
+  }
+}
+
+async function stageClipboardImage({ name, mediaType, base64, ctx }) {
+  const targetKey = ctx?.draftKey ?? draftKey()
+  const targetVersion = ctx?.selectionVersion ?? state.selectionVersion
+  const isCurrent = () => targetKey === draftKey() && targetVersion === state.selectionVersion
+  if (!isCurrent()) return false
+  if (activeAttachments().length >= 10) { showFeedback('一次最多附加 10 个文件', true); return false }
+  const chunkChars = 32768
+  const total = Math.max(1, Math.ceil(base64.length / chunkChars))
+  let token = ''
+  beginAttachPending(targetKey)
+  try {
+    let staged = null
+    for (let i = 0; i < total; i++) {
+      if (!isCurrent()) {
+        if (token) void call('alma.attachment.unstage', { token }).catch(() => {})
+        return false
+      }
+      const chunk = base64.slice(i * chunkChars, (i + 1) * chunkChars)
+      staged = await call('alma.attachment.stage', {
+        name,
+        mediaType,
+        base64: chunk,
+        ...(token && { token }),
+        chunkIndex: i,
+        chunkCount: total
+      })
+      if (staged?.token) token = staged.token
+    }
+    if (!staged?.token || staged.partial) return false
+    if (!isCurrent() || activeAttachments().length >= 10) {
+      void call('alma.attachment.unstage', { token: staged.token }).catch(() => {})
+      return false
+    }
+    setAttachments([...activeAttachments(), { token: staged.token, name: staged.name, size: staged.size, kind: 'image', mediaType: staged.mediaType }])
+    showFeedback(`已暂存剪贴板图片：${staged.name}`)
+    return true
+  } catch (error) {
+    if (token) void call('alma.attachment.unstage', { token }).catch(() => {})
+    if (isCurrent()) {
+      showFeedback(`剪贴板图片暂存失败：${errorText(error)}`, true)
+    }
+    return false
+  } finally {
+    endAttachPending(targetKey)
+  }
+}
+
 async function addAttachment() {
   const input = $('attach-path')
   const path = input.value.trim()
   if (!path) { input.focus(); return }
+  const targetKey = draftKey()
+  const targetVersion = state.selectionVersion
+  const isCurrent = () => targetKey === draftKey() && targetVersion === state.selectionVersion
   const current = activeAttachments()
   if (current.some(item => item.path === path)) { input.value = ''; return }
   if (current.length >= 10) { $('attach-error').hidden = false; $('attach-error').textContent = '一次最多附加 10 个文件'; return }
   $('attach-error').hidden = true
   $('attach-add').disabled = true
+  beginAttachPending(targetKey)
   try {
     const result = await call('alma.attachment.inspect', { paths: [path] })
+    if (!isCurrent()) return
     const found = result?.attachments?.[0]
     const problem = result?.problems?.[0]
     if (problem || !found) {
@@ -8167,19 +8383,28 @@ async function addAttachment() {
       $('attach-error').textContent = problem?.error || '无法附加这个文件'
       return
     }
+    if (activeAttachments().length >= 10) {
+      $('attach-error').hidden = false
+      $('attach-error').textContent = '一次最多附加 10 个文件'
+      return
+    }
     setAttachments([...activeAttachments(), found])
     input.value = ''
     toggleAttach(false)
   } catch (error) {
-    $('attach-error').hidden = false
-    $('attach-error').textContent = errorText(error)
+    if (isCurrent()) {
+      $('attach-error').hidden = false
+      $('attach-error').textContent = errorText(error)
+    }
   } finally {
+    endAttachPending(targetKey)
     $('attach-add').disabled = false
   }
 }
 
-function removeAttachment(path) {
-  setAttachments(activeAttachments().filter(item => item.path !== path))
+function removeAttachment(target) {
+  if (target?.token) void call('alma.attachment.unstage', { token: target.token }).catch(() => {})
+  setAttachments(activeAttachments().filter(item => target?.token ? item.token !== target.token : item.path !== (target?.path ?? target)))
 }
 
 // A local image has no gallery URL yet, so its chip shows a type glyph and its name. After a send the
@@ -8189,7 +8414,7 @@ function attachmentChip(item) {
   chip.append(make('span', item.kind === 'image' ? '▧' : '▤', 'attachment-icon'))
   chip.append(make('span', item.name, 'attachment-name'))
   chip.append(make('span', `${Math.max(1, Math.round(item.size / 1024))} KB`, 'attachment-size'))
-  const remove = button('×', 'attachment-remove', () => removeAttachment(item.path))
+  const remove = button('×', 'attachment-remove', () => removeAttachment(item))
   remove.setAttribute('aria-label', `移除 ${item.name}`)
   chip.append(remove)
   return chip
@@ -8209,15 +8434,19 @@ function toggleAttach(open) {
 }
 
 function renderComposer() {
+  renderWorkStrip()
   const model = activeDraft().model ?? (!state.selected ? state.defaultModel : '')
   const current = model || selectedThread()?.model || state.lastModel
+  const attachBusy = pendingAttachmentsCount(draftKey()) > 0
+  const sendingHere = state.sending && state.sendingKey === draftKey() && state.sendingVersion === state.selectionVersion
+  draft.readOnly = sendingHere
   $('model-label').textContent = modelName(current) || 'Alma 默认模型'
   $('choose-model').title = model ? `本轮使用 ${model}` : current || '选择本轮模型'
-  $('choose-model').disabled = !state.initialized || state.sending
-  $('attach').disabled = !state.initialized || state.sending
-  $('send').disabled = !state.initialized || state.online !== true || state.sending || busy()
+  $('choose-model').disabled = !state.initialized || sendingHere
+  $('attach').disabled = !state.initialized || sendingHere
+  $('send').disabled = !state.initialized || state.online !== true || state.sending || attachBusy || busy()
     || (!draft.value.trim() && !activeAttachments().length)
-  $('send').firstChild.textContent = state.sending ? '发送中 ' : '发送 '
+  $('send').firstChild.textContent = sendingHere ? '发送中 ' : attachBusy ? '处理附件… ' : '发送 '
   $('stop').hidden = !state.selected || !busy()
   $('stop').disabled = state.online !== true
   const feedback = $('feedback')
@@ -8348,6 +8577,7 @@ function toggleActivityPanel(open = $('activity-panel').hidden) {
 }
 
 function renderActivity() {
+  renderWorkStrip()
   const activity = state.activity
   const button = $('activity-usage')
   const visible = activityVisible(activity) || Boolean(state.activityError)
@@ -8708,14 +8938,24 @@ function renderActivityPanel() {
   if (activity.diff.filesChanged > 0) {
     section('文件改动', null, [activityRow(`+${activity.diff.additions} −${activity.diff.deletions}，${activity.diff.filesChanged} 个文件`)])
   }
-  section('最近写入', 'files', activity.files.map(file => {
+  const writes = new Map()
+  for (const file of activity.files) {
+    const previous = writes.get(file.filePath)
+    if (!previous) writes.set(file.filePath, { file, count: 1 })
+    else {
+      previous.count++
+      if (file.at > previous.file.at) previous.file = file
+    }
+  }
+  section('最近写入', 'files', [...writes.values()].map(({ file, count }) => {
     const link = button(file.filePath, 'review-link', () => {
       toggleActivityPanel(false)
       $('activity-usage').focus()
       void review.show({ path: file.filePath })
     })
     const row = activityRow(make('span', file.type === 'edit' ? '编辑 ' : '写入 '), link)
-    if (file.bytes !== null) row.append(make('small', ` ${file.bytes} B`))
+    if (count > 1) row.append(make('small', ` · ${count} 次`))
+    else if (file.bytes !== null) row.append(make('small', ` ${file.bytes} B`))
     return row
   }))
   section('正在运行的子代理', 'subagents', activity.subagents.map(item => activityRow(
@@ -8889,7 +9129,32 @@ function renderApprovals() {
   // The thread on screen first: its request is the one a send is waiting on.
   list.sort((a, b) => Number(b.threadId === state.selected) - Number(a.threadId === state.selected))
   container.hidden = false
-  const nodes = list.map(approvalCard)
+  const nodes = []
+  if (state.selected) {
+    const current = list.filter(item => item.threadId === state.selected)
+    const others = list.filter(item => item.threadId !== state.selected)
+    nodes.push(...current.map(approvalCard))
+    if (others.length) {
+      const open = state.otherApprovalsOpen
+      const toggle = button(
+        `其他会话待审批 (${others.length}) ${open ? '▾' : '▸'}`,
+        'pending-other-toggle',
+        () => {
+          state.otherApprovalsOpen = !state.otherApprovalsOpen
+          renderApprovals()
+        }
+      )
+      toggle.setAttribute('aria-expanded', String(open))
+      toggle.dataset.kind = 'approvals'
+      toggle.dataset.count = String(others.length)
+      nodes.push(toggle)
+      if (open) nodes.push(...others.map(approvalCard))
+    } else {
+      state.otherApprovalsOpen = false
+    }
+  } else {
+    nodes.push(...list.map(approvalCard))
+  }
   // A failed read is visible and retryable: otherwise a request waiting in Alma would look like none.
   if (state.approvalsError) {
     const notice = make('div', '', 'approval-load-error')
@@ -9128,7 +9393,32 @@ function renderQuestions() {
   // The thread on screen first: its question is the one a send is waiting on.
   list.sort((a, b) => Number(b.request.threadId === state.selected) - Number(a.request.threadId === state.selected))
   container.hidden = false
-  const nodes = list.map(questionCard)
+  const nodes = []
+  if (state.selected) {
+    const current = list.filter(entry => entry.request.threadId === state.selected)
+    const others = list.filter(entry => entry.request.threadId !== state.selected)
+    nodes.push(...current.map(questionCard))
+    if (others.length) {
+      const open = state.otherQuestionsOpen
+      const toggle = button(
+        `其他会话提问 (${others.length}) ${open ? '▾' : '▸'}`,
+        'pending-other-toggle',
+        () => {
+          state.otherQuestionsOpen = !state.otherQuestionsOpen
+          renderQuestions()
+        }
+      )
+      toggle.setAttribute('aria-expanded', String(open))
+      toggle.dataset.kind = 'questions'
+      toggle.dataset.count = String(others.length)
+      nodes.push(toggle)
+      if (open) nodes.push(...others.map(questionCard))
+    } else {
+      state.otherQuestionsOpen = false
+    }
+  } else {
+    nodes.push(...list.map(questionCard))
+  }
   if (state.questionsError) {
     const notice = make('div', '', 'approval-load-error')
     notice.append(make('span', `提问列表读取失败：${state.questionsError}`, 'approval-load-text'))
@@ -9234,6 +9524,33 @@ async function respondQuestion(entry, action) {
   }
 }
 
+async function copyCodeBlock(rawCode, codeEl, copyBtn) {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable')
+    await navigator.clipboard.writeText(rawCode)
+    copyBtn.textContent = '已复制'
+    copyBtn.dataset.state = 'copied'
+    setTimeout(() => {
+      copyBtn.textContent = '复制'
+      delete copyBtn.dataset.state
+    }, 1800)
+  } catch {
+    // Manual selection fallback when clipboard permission is denied or unavailable.
+    const target = codeEl || copyBtn.closest('.code-block')?.querySelector('pre')
+    if (target && typeof window.getSelection === 'function' && typeof document.createRange === 'function') {
+      const range = document.createRange()
+      range.selectNodeContents(target)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+    }
+    copyBtn.textContent = '已选中，请复制'
+    delete copyBtn.dataset.state
+    showFeedback('剪贴板权限受限，已选中代码块，请按 Cmd/Ctrl+C 复制')
+    setTimeout(() => { copyBtn.textContent = '复制' }, 2500)
+  }
+}
+
 const safeTags = new Set('A B BLOCKQUOTE BR CODE DEL DIV EM H1 H2 H3 H4 H5 H6 HR I LI OL P PRE S STRONG TABLE TBODY TD TH THEAD TR UL'.split(' '))
 function renderMarkdown(text, messageId) {
   const source = document.createElement('template')
@@ -9262,11 +9579,24 @@ function renderMarkdown(text, messageId) {
       }
     }
     element.append(...Array.from(node.childNodes, renderNode))
+    if (node.tagName === 'PRE') {
+      const rawCode = node.textContent || ''
+      const codeEl = element.querySelector('code') || element
+      const langMatch = /language-([a-zA-Z0-9_+#.-]+)/.exec(node.querySelector('code')?.className || '')
+      const wrapper = make('div', '', 'code-block')
+      const bar = make('div', '', 'code-block-bar')
+      bar.append(make('span', langMatch ? langMatch[1] : '代码', 'code-block-lang'))
+      const copyBtn = button('复制', 'code-copy', () => void copyCodeBlock(rawCode, codeEl, copyBtn))
+      copyBtn.setAttribute('aria-label', '复制代码')
+      bar.append(copyBtn)
+      wrapper.append(bar, element)
+      return wrapper
+    }
     return element
   }
   const output = make('div')
   output.append(...Array.from(source.content.childNodes, renderNode))
-  if (messageId) linkReferences(output, button, (path, line) => review.show({ messageId, path, line }))
+  if (messageId) linkReferences(output, button, (path, line, endLine) => review.show({ messageId, path, line, endLine }))
   return output
 }
 
@@ -9339,11 +9669,11 @@ function messageView(message) {
   const actions = messageActions(message)
   if (actions) headline.append(actions)
   element.append(headline)
-  const states = { 'output-available': '完成', 'output-error': '失败', 'input-available': '执行中', 'input-streaming': '准备中', 'approval-requested': '等待批准', 'output-denied': '已拒绝' }
-  for (const part of message.parts) {
-    if (part.kind === 'text') element.append(renderMarkdown(part.text, message.role === 'assistant' ? message.id : null))
-    else if (part.kind === 'attachment') element.append(attachmentView(part))
-    else element.append(make('div', `${part.kind === 'tool' ? '工具' : '附件'} · ${part.text}${states[part.state] ? ` · ${states[part.state]}` : ''}`, 'part'))
+  for (const segment of segmentMessageParts(message.parts)) {
+    if (segment.kind === 'tool-group') element.append(renderToolGroup(segment.items, { make }))
+    else if (segment.part?.kind === 'text') element.append(renderMarkdown(segment.part.text, message.role === 'assistant' ? message.id : null))
+    else if (segment.part?.kind === 'attachment') element.append(attachmentView(segment.part))
+    else if (segment.part) element.append(make('div', `附件 · ${segment.part.text || ''}`, 'part'))
   }
   messageViews.set(message.id, { signature, element })
   return element
@@ -9390,22 +9720,24 @@ function messageActions(message) {
 // Versions of one message slot; Alma switches the thread's active path, so the transcript is re-read.
 async function switchVersion(message, direction) {
   const id = state.selected
+  const version = state.selectionVersion
   if (!id || state.messageBusy) return
   state.messageBusy = message.id
   renderMessages('auto')
   try {
     await call('alma.message.version', { threadId: id, messageId: message.id, direction })
-    if (state.selected === id) await syncThread()
+    if (state.selectionVersion === version && state.selected === id) await syncThread()
   } catch (error) {
-    if (state.selected === id) showFeedback(errorText(error), true)
+    if (state.selectionVersion === version && state.selected === id) showFeedback(errorText(error), true)
   } finally {
-    state.messageBusy = ''
-    if (state.selected === id) renderMessages('auto')
+    if (state.messageBusy === message.id) state.messageBusy = ''
+    if (state.selectionVersion === version && state.selected === id) renderMessages('auto')
   }
 }
 
 async function regenerate(message) {
   const id = state.selected
+  const version = state.selectionVersion
   if (!id || state.messageBusy || busy()) return
   state.messageBusy = message.id
   renderMessages('auto')
@@ -9417,7 +9749,7 @@ async function regenerate(message) {
     const result = await call('alma.message.regenerate', {
       threadId: id, messageId: message.id, ...(model && { model })
     })
-    if (state.selected !== id) return
+    if (state.selectionVersion !== version || state.selected !== id) return
     state.lastModel = result?.model || state.lastModel
     state.run = { busy: true, state: 'running', optimistic: true }
     state.sentAt = Date.now()
@@ -9425,16 +9757,17 @@ async function regenerate(message) {
     jumpLatest()
     void syncThread()
   } catch (error) {
-    if (state.selected === id) showFeedback(errorText(error), true)
+    if (state.selectionVersion === version && state.selected === id) showFeedback(errorText(error), true)
   } finally {
-    state.messageBusy = ''
-    if (state.selected === id) renderMessages('auto')
+    if (state.messageBusy === message.id) state.messageBusy = ''
+    if (state.selectionVersion === version && state.selected === id) renderMessages('auto')
   }
 }
 
-// A branch is a new thread in the same project: list it, then open it the way a new chat opens.
+// A branch is a new thread in the same project: list it, then open it only if the user has not switched away.
 async function branchFrom(message) {
   const id = state.selected
+  const version = state.selectionVersion
   if (!id || state.messageBusy) return
   state.messageBusy = message.id
   renderMessages('auto')
@@ -9443,18 +9776,28 @@ async function branchFrom(message) {
     const thread = await call('alma.message.branch', { threadId: id, messageId: message.id })
     state.created.add(thread.id)
     addThread(thread)
+    if (state.selectionVersion !== version || state.selected !== id) return
     showFeedback(`已从这条消息创建分支：${thread.title}`)
     chooseThread(thread)
   } catch (error) {
-    showFeedback(errorText(error), true)
+    if (state.selectionVersion === version && state.selected === id) showFeedback(errorText(error), true)
   } finally {
-    state.messageBusy = ''
-    renderMessages('auto')
+    if (state.messageBusy === message.id) state.messageBusy = ''
+    if (state.selectionVersion === version && state.selected === id) renderMessages('auto')
   }
 }
 
 const nearBottom = () => transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 55
-const jumpLatest = () => { transcript.scrollTop = transcript.scrollHeight; $('latest').hidden = true }
+let unreadMessages = 0
+let lastRenderedCount = 0
+function updateLatestButton() {
+  const latest = $('latest')
+  const atBottom = nearBottom()
+  if (atBottom) unreadMessages = 0
+  latest.textContent = unreadMessages > 0 ? `↓ ${unreadMessages} 条新消息` : '↓ 跳到最新消息'
+  latest.hidden = atBottom
+}
+const jumpLatest = () => { unreadMessages = 0; transcript.scrollTop = transcript.scrollHeight; updateLatestButton() }
 function renderMessages(scroll = 'auto') {
   const follow = scroll === 'bottom' || (scroll === 'auto' && nearBottom())
   const oldTop = transcript.scrollTop
@@ -9484,10 +9827,14 @@ function renderMessages(scroll = 'auto') {
     if (!state.selected && !state.historyLoading) empty.append(button('浏览项目与会话', 'empty-button narrow', () => setExplorer(true)))
     root.replaceChildren(empty)
   }
+  if (!follow && scroll === 'auto') {
+    if (messages.length > lastRenderedCount) unreadMessages += messages.length - lastRenderedCount
+    else if (streamed && unreadMessages === 0) unreadMessages = 1
+  }
+  lastRenderedCount = messages.length
   if (follow) jumpLatest()
-  else if (scroll === 'prepend') transcript.scrollTop = oldTop + transcript.scrollHeight - oldHeight
-  else transcript.scrollTop = oldTop
-  $('latest').hidden = nearBottom()
+  else if (scroll === 'prepend') { transcript.scrollTop = oldTop + transcript.scrollHeight - oldHeight; updateLatestButton() }
+  else { transcript.scrollTop = oldTop; updateLatestButton() }
 }
 
 function showContext() {
@@ -9516,9 +9863,16 @@ function renderStream() {
 
 function switchContext(project, id = '', thread = null, listed = false) {
   review.close()
+  toggleAttach(false)
+  $('attach-error').hidden = true
+  unreadMessages = 0
+  lastRenderedCount = 0
+  composerUI?.closeMenu()
   state.selectionVersion++
   state.project = project
   state.selected = id
+  state.otherApprovalsOpen = false
+  state.otherQuestionsOpen = false
   state.listedSelection = Boolean(id) && listed
   state.current = thread
   state.history = []
@@ -9779,18 +10133,27 @@ async function loadOlder() {
 }
 
 async function sendMessage() {
-  const text = draft.value.trim()
-  const files = activeAttachments()
-  if ((!text && !files.length) || $('send').disabled) return
+  if (state.sending) return
   let key = draftKey()
+  if (pendingAttachmentsCount(key) > 0) return
+  const sentRawText = draft.value
+  const text = sentRawText.trim()
+  const files = [...activeAttachments()]
+  if ((!text && !files.length) || $('send').disabled) return
+  // Lock sending and disable #send synchronously before any await to prevent double-click / rapid-Enter duplicates.
   let version = state.selectionVersion
   let id = state.selected
+  state.sending = true
+  state.sendingKey = key
+  state.sendingVersion = version
+  $('send').disabled = true
+  renderComposer()
   const project = state.project
   const tree = activeDraft().tree
   const model = activeDraft().model ?? (!id ? state.defaultModel : '')
-  const paths = files.map(item => item.path)
-  state.sending = true
-  draft.readOnly = true
+  const paths = files.filter(item => item.path).map(item => item.path)
+  const stagedAttachments = files.filter(item => item.token).map(item => item.token)
+  const sentSet = new Set(files)
   showFeedback()
   try {
     if (!id) {
@@ -9801,22 +10164,47 @@ async function sendMessage() {
       const previous = key
       key = `thread:${id}`
       addThread(thread)
-      setDraft(key, { text, tree, ...(model && { model }) })
-      setDraft(previous, { text: '', tree: undefined })
-      if (paths.length) { state.attach[key] = files; delete state.attach[previous] }
+      setDraft(key, { text: sentRawText, tree, ...(model && { model }) })
+      if ((state.drafts[previous]?.text ?? '') === sentRawText) setDraft(previous, { text: '', tree: undefined })
+      if (files.length) {
+        state.attach[key] = [...files]
+        const prevRemaining = (state.attach[previous] || []).filter(item => !sentSet.has(item))
+        if (prevRemaining.length) state.attach[previous] = prevRemaining
+        else delete state.attach[previous]
+      }
       if (version === state.selectionVersion) {
         switchContext(project, id, thread, true)
         version = state.selectionVersion
+        state.sendingKey = key
+        state.sendingVersion = version
+        renderComposer()
       }
     }
-    const accepted = await call('alma.send', { threadId: id, tree, prompt: text, ...(model && { model }), ...(paths.length && { attachments: paths }) })
-    // The model stays chosen for this thread, so a follow-up sends with the same one.
-    setDraft(key, { text: '' })
-    delete state.attach[key]
-    if (version === state.selectionVersion) {
-      draft.value = ''
-      fitDraft()
+    const accepted = await call('alma.send', {
+      threadId: id,
+      tree,
+      prompt: text,
+      ...(model && { model }),
+      ...(paths.length && { attachments: paths }),
+      ...(stagedAttachments.length && { stagedAttachments })
+    })
+    composerUI?.recordSent(key, text)
+    // Clear only the exact sent text and attachments; never wipe newer text or attachments added after switching out and back.
+    const draftUnchanged = (state.drafts[key]?.text ?? '') === sentRawText
+    if (draftUnchanged) setDraft(key, { text: '' })
+    if (files.length && Array.isArray(state.attach[key])) {
+      const remaining = state.attach[key].filter(item => !sentSet.has(item))
+      if (remaining.length) state.attach[key] = remaining
+      else delete state.attach[key]
+    }
+    if (key === draftKey()) {
+      if (draftUnchanged && draft.value === sentRawText) {
+        draft.value = ''
+        fitDraft()
+      }
       renderAttachments()
+    }
+    if (version === state.selectionVersion && key === draftKey()) {
       state.lastModel = accepted.model || state.lastModel
       if (model && accepted.model && accepted.model !== model) showFeedback(`Alma 本轮实际使用 ${modelName(accepted.model)}`)
       else if (accepted.steered) showFeedback('Alma 已将消息加入当前运行')
@@ -9829,10 +10217,13 @@ async function sendMessage() {
       draft.focus()
     }
   } catch (error) {
-    if (version === state.selectionVersion) showFeedback(`发送未确认：${errorText(error)}。草稿已保留。`, true)
+    if (state.selectionVersion === version && key === draftKey()) {
+      showFeedback(`发送未确认：${errorText(error)}。草稿已保留。`, true)
+    }
   } finally {
     state.sending = false
-    draft.readOnly = false
+    state.sendingKey = ''
+    state.sendingVersion = -1
     renderComposer()
   }
 }
@@ -9843,6 +10234,7 @@ async function sendMessage() {
 let retitling = false
 async function generateThreadTitle() {
   const thread = selectedThread()
+  const version = state.selectionVersion
   if (!thread || retitling) return
   toggleThreadMenu(false)
   retitling = true
@@ -9853,15 +10245,17 @@ async function generateThreadTitle() {
     if (!title) throw new Error('Alma 没有返回标题')
     const updated = { ...thread, title }
     addThread(updated)
-    if (state.selected === updated.id) {
+    if (state.selectionVersion === version && state.selected === updated.id) {
       state.current = updated
       queueSave()
       renderNavigation()
       renderHeader()
+      showFeedback(`标题已更新：${title}`)
     }
-    showFeedback(`标题已更新：${title}`)
   } catch (error) {
-    showFeedback(`生成标题失败：${errorText(error)}`, true)
+    if (state.selectionVersion === version && state.selected === thread.id) {
+      showFeedback(`生成标题失败：${errorText(error)}`, true)
+    }
   } finally {
     retitling = false
   }
@@ -9946,7 +10340,7 @@ async function initialize() {
   state.initialized = true
   state.historyLoading = !!state.selected
   showContext()
-  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals(), refreshQuestions(), refreshDispatchResults()])
+  await Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshApprovals(), refreshQuestions(), refreshDispatchResults(), refreshTreeMatch({ autoSelect: true })])
 }
 
 $('show-explorer').onclick = () => setExplorer(true)
@@ -9986,11 +10380,11 @@ function bindWorktrees() {
       else apply.disabled = false
     } catch (err) { if (serial === epoch) fail(err) }
   }
-  $('choose-tree').onclick = async () => {
+  const openSelector = async (operation = 'use') => {
     if (saving || modal.open) return
     const serial = ++epoch
     selection = state.selectionVersion
-    mode.value = 'use'
+    mode.value = operation
     name.value = ''
     trees = []
     list.replaceChildren()
@@ -10007,12 +10401,19 @@ function bindWorktrees() {
       truncated = result.truncated
       if (!trees.length) throw new Error('请先在 Orca 中添加本地 Git 仓库。')
       for (const tree of trees) list.add(new Option(`${tree.name} · ${tree.branch || 'HEAD'}${tree.id === result.current ? '（当前）' : ''}`, tree.id))
-      const preferred = trees.find(tree => tree.path === projectFor(state.project)?.path) || trees.find(tree => tree.id === result.current)
+      const bound = activeDraft().tree
+      const preferred = trees.find(tree => tree.id === bound?.id && tree.path === bound.path && tree.branch === bound.branch)
+        || trees.find(tree => tree.path === projectFor(currentProjectId())?.path) || trees.find(tree => tree.id === result.current)
+      const current = trees.find(tree => tree.id === result.current)
+      focusedTree = current && { workspaceId: current.id, branch: current.branch }
+      renderWorkStrip()
       if (preferred) list.value = preferred.id
       list.disabled = mode.disabled = false
       await update()
     } catch (err) { if (serial === epoch) { note.textContent = ''; fail(err) } }
   }
+  $('choose-tree').onclick = $('work-branch').onclick = () => openSelector()
+  $('work-terminal').onclick = () => openSelector('terminal')
   list.onchange = mode.onchange = name.oninput = update
   modal.oncancel = event => { if (saving) event.preventDefault() }
   modal.onclose = () => { epoch++ }
@@ -10047,6 +10448,14 @@ function bindWorktrees() {
   }
 }
 bindWorktrees()
+// Older hosts may not expose the focus event. The worker always rechecks on send.
+try {
+  host.on?.('workspace.changed', ({ context }) => {
+    focusedTree = context
+    renderWorkStrip()
+    void refreshTreeMatch()
+  })
+} catch { /* Optional on old Orca versions. */ }
 $('thread-search').oninput = () => { renderNavigation(); scheduleSearch() }
 $('thread-search').addEventListener('keydown', event => {
   if (event.key !== 'Enter') return
@@ -10056,6 +10465,11 @@ $('thread-search').addEventListener('keydown', event => {
   openSearchHit(first)
 })
 $('model-search').oninput = renderModels
+bindModelPickerKeyboard({
+  searchInput: $('model-search'),
+  listEl: $('models'),
+  onClose: () => { togglePicker(false); $('choose-model').focus() }
+})
 $('choose-model').onclick = () => togglePicker($('model-picker').hidden)
 $('attach').onclick = () => toggleAttach($('attach-form').hidden)
 $('attach-add').onclick = () => void addAttachment()
@@ -10070,10 +10484,10 @@ $('attach-path').onkeydown = event => {
   }
 }
 $('thread-actions').onclick = () => toggleThreadMenu($('thread-menu').hidden)
-$('refresh').onclick = () => void Promise.all([refreshCatalog(), refreshModels(), syncThread()])
+$('refresh').onclick = () => void Promise.all([refreshCatalog(), refreshModels(), syncThread(), refreshTreeMatch()])
 $('older').onclick = () => void loadOlder()
 $('latest').onclick = jumpLatest
-transcript.onscroll = () => { $('latest').hidden = nearBottom() }
+transcript.onscroll = () => updateLatestButton()
 $('new-project').onclick = () => openEditor('project')
 $('project-info').onclick = () => openProjectDialog('card')
 $('open-project').onclick = () => openProjectDialog('card')
@@ -10134,7 +10548,15 @@ loopsDialog.addEventListener('cancel', () => {
   clearTimeout(loopsStopTimer)
   state.loopsDialog.stopId = ''
 })
-loopsDialog.addEventListener('close', () => $('open-loops').focus())
+const restoreDialogTriggerFocus = trigger => {
+  const more = $('more-tools')
+  if (trigger && more?.contains(trigger) && !more.open) {
+    more.querySelector('summary')?.focus()
+    return
+  }
+  trigger?.focus()
+}
+loopsDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-loops')))
 $('open-mcp').onclick = openMcpDialog
 $('close-mcp').onclick = closeMcpDialog
 $('mcp-refresh').onclick = () => void refreshMcpDialog()
@@ -10143,18 +10565,18 @@ mcpDialog.addEventListener('cancel', () => {
   state.mcp.openResources = {}
   state.mcp.reads = {}
 })
-mcpDialog.addEventListener('close', () => $('open-mcp').focus())
+mcpDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-mcp')))
 $('open-providers').onclick = openProvidersDialog
 $('close-providers').onclick = closeProvidersDialog
 $('providers-refresh').onclick = () => void refreshProvidersDialog()
 providersDialog.addEventListener('cancel', () => {
   state.providers.open = {}
 })
-providersDialog.addEventListener('close', () => $('open-providers').focus())
+providersDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-providers')))
 $('open-connections').onclick = openConnectionsDialog
 $('close-connections').onclick = closeConnectionsDialog
 $('connections-refresh').onclick = () => void refreshConnections()
-connectionsDialog.addEventListener('close', () => $('open-connections').focus())
+connectionsDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-connections')))
 $('open-extensions').onclick = openExtensionsDialog
 $('close-extensions').onclick = closeExtensionsDialog
 $('extensions-refresh').onclick = () => void refreshExtensionsDialog()
@@ -10165,21 +10587,21 @@ extensionsDialog.addEventListener('close', () => {
   state.extensions.request += 1
   state.extensions.loading = false
   state.extensions.open = false
-  $('open-extensions').focus()
+  restoreDialogTriggerFocus($('open-extensions'))
 })
 $('open-vitals').onclick = openVitalsDialog
 $('close-vitals').onclick = closeVitalsDialog
 $('vitals-refresh').onclick = () => void refreshVitals()
-vitalsDialog.addEventListener('close', () => $('open-vitals').focus())
+vitalsDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-vitals')))
 $('open-rearview').onclick = openRearviewDialog
 $('rearview-close').onclick = closeRearviewDialog
 $('rearview-refresh').onclick = () => void refreshRearviewDialog()
-rearviewDialog.addEventListener('close', () => $('open-rearview').focus())
+rearviewDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-rearview')))
 $('open-gallery').onclick = openGalleryDialog
 $('gallery-close').onclick = closeGalleryDialog
 $('gallery-refresh').onclick = () => void refreshGalleryDialog()
 $('gallery-more').onclick = () => void loadGallery({ more: true })
-galleryDialog.addEventListener('close', () => $('open-gallery').focus())
+galleryDialog.addEventListener('close', () => restoreDialogTriggerFocus($('open-gallery')))
 $('close-memories').onclick = closeMemoriesDialog
 $('memories-refresh').onclick = () => {
   // Refresh means the list: a leftover query would otherwise re-run a search and count another access.
@@ -10485,10 +10907,80 @@ $('edit-form').onsubmit = event => { event.preventDefault(); void submitEditor()
 dialog.addEventListener('cancel', event => { if (state.saving) event.preventDefault() })
 // Only macOS registers `alma://`; the worker refuses the deep link anywhere else, so do not offer it.
 $('open-native').hidden = !/Mac/.test(navigator.platform)
-$('open-native').onclick = () => {
+const openNativeThread = () => {
   toggleThreadMenu(false)
   if (state.selected) void call('alma.thread.open', { threadId: state.selected }).catch(error => showFeedback(errorText(error), true))
 }
+$('open-native').onclick = openNativeThread
+$('open-native-quick').onclick = openNativeThread
+
+// Strictly read-only API compatibility self-check dialog.
+async function runCompatCheck() {
+  $('compat-refresh').disabled = true
+  $('compat-summary').textContent = '正在只读检测接口兼容性…'
+  $('compat-list').replaceChildren()
+  try {
+    const result = await call('alma.compat.check', {})
+    renderCompatCheck({ listEl: $('compat-list'), summaryEl: $('compat-summary'), result, make })
+  } catch (error) {
+    renderCompatCheck({ listEl: $('compat-list'), summaryEl: $('compat-summary'), error: errorText(error), make })
+  } finally {
+    $('compat-refresh').disabled = false
+  }
+}
+$('open-compat').onclick = () => {
+  if (!compatDialog.open) compatDialog.showModal()
+  void runCompatCheck()
+}
+$('compat-refresh').onclick = () => void runCompatCheck()
+$('compat-close').onclick = () => compatDialog.close()
+$('more-tools')?.addEventListener('click', event => {
+  if (event.target.closest('button')) $('more-tools').open = false
+})
+
+function initBrandIcons() {
+  for (const img of document.querySelectorAll('.brand-mark .brand-img')) {
+    const mark = img.closest('.brand-mark')
+    const letter = mark?.querySelector('.brand-letter')
+    const showFallback = () => {
+      img.hidden = true
+      if (letter) letter.hidden = false
+      mark?.classList.add('is-fallback')
+    }
+    const showImage = () => {
+      img.hidden = false
+      if (letter) letter.hidden = true
+      mark?.classList.remove('is-fallback')
+    }
+    img.addEventListener('error', showFallback)
+    img.addEventListener('load', () => {
+      if (img.naturalWidth > 0) showImage()
+      else showFallback()
+    })
+    if (img.complete && img.naturalWidth === 0) showFallback()
+  }
+}
+initBrandIcons()
+
+const composerUI = createComposerUI({
+  draft,
+  composerBox: document.querySelector('.composer'),
+  menuEl: $('composer-menu'),
+  make,
+  button,
+  call,
+  getWorkspaceId: () => selectedThread()?.workspaceId || state.project || '',
+  getDraftKey: () => draftKey(),
+  getSelectionVersion: () => state.selectionVersion,
+  showFeedback,
+  onAttachPaths: (paths, ctx) => attachPaths(paths, ctx),
+  onStageImage: payload => stageClipboardImage(payload),
+  onBeginAttachmentWork: ctx => beginAttachPending(ctx.draftKey),
+  onEndAttachmentWork: ctx => endAttachPending(ctx.draftKey),
+  onOpenAttachFallback: () => toggleAttach(true),
+  onDraftChanged: () => { setDraft(draftKey(), { text: draft.value }); fitDraft(); renderComposer() }
+})
+
 $('stop').onclick = async () => {
   const id = state.selected
   if (!id) return
@@ -10503,6 +10995,7 @@ $('stop').onclick = async () => {
 $('composer').onsubmit = event => { event.preventDefault(); void sendMessage() }
 draft.oninput = () => { setDraft(draftKey(), { text: draft.value }); fitDraft(); renderComposer() }
 draft.onkeydown = event => {
+  if (composerUI.handleKeydown(event)) return
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault()
     void sendMessage()
@@ -10511,23 +11004,31 @@ draft.onkeydown = event => {
 document.addEventListener('pointerdown', event => {
   if (!event.target.closest('.model-control')) togglePicker(false)
   if (!event.target.closest('.composer-left')) toggleAttach(false)
+  if (!event.target.closest('.composer')) composerUI.closeMenu()
   if (!event.target.closest('.chat-header .actions')) toggleThreadMenu(false)
   if (!event.target.closest('.context-control')) toggleContextPanel(false)
   if (!event.target.closest('.activity-control')) toggleActivityPanel(false)
+  if (!event.target.closest('#more-tools') && $('more-tools')?.open) $('more-tools').open = false
 })
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || $('trees-dialog').open || $('review-dialog').open || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || connectionsDialog.open || extensionsDialog.open || vitalsDialog.open) return
-  if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
+  if (event.key !== 'Escape' || $('trees-dialog').open || $('review-dialog').open || compatDialog.open || dialog.open || projectDialog.open || skillsDialog.open || memoriesDialog.open || trashDialog.open || loopsDialog.open || mcpDialog.open || providersDialog.open || rearviewDialog.open || galleryDialog.open || tracesDialog.open || usageDialog.open || promptsDialog.open || orchestrationDialog.open || agentTaskDialog.open || connectionsDialog.open || extensionsDialog.open || vitalsDialog.open) return
+  if (!$('composer-menu').hidden) { composerUI.closeMenu(); draft.focus() }
+  else if (!$('model-picker').hidden) { togglePicker(false); $('choose-model').focus() }
   else if (!$('context-panel').hidden) { toggleContextPanel(false); $('context-usage').focus() }
   else if (!$('activity-panel').hidden) { toggleActivityPanel(false); $('activity-usage').focus() }
   else if (!$('attach-form').hidden) { toggleAttach(false); $('attach').focus() }
   else if (!$('thread-menu').hidden) { toggleThreadMenu(false); $('thread-actions').focus() }
+  else if ($('more-tools')?.open) { $('more-tools').open = false }
   else if (workspace.classList.contains('nav-open')) setExplorer(false)
 })
 compact.addEventListener('change', () => setExplorer(false, false))
-new ResizeObserver(() => {
-  document.querySelector('main').style.setProperty('--composer-height', `${document.querySelector('.composer-region').offsetHeight + 9}px`)
-}).observe(document.querySelector('.composer-region'))
+const transcriptBounds = new ResizeObserver(() => {
+  const main = document.querySelector('main')
+  const bottom = main.getBoundingClientRect().bottom - transcript.getBoundingClientRect().bottom
+  main.style.setProperty('--composer-height', `${bottom + 9}px`)
+})
+transcriptBounds.observe(transcript)
+transcriptBounds.observe(document.querySelector('main'))
 
 host.plugin.on('alma.catalog.changed', applyCatalog)
 host.plugin.on('alma.dispatch.results', results => {
@@ -10542,6 +11043,7 @@ host.plugin.on('alma.connection', ({ online, error }) => {
   const reconnected = online && state.online === false
   setOnline(online)
   $('connection').title = online ? '' : error || ''
+  if (online) composerUI?.resetAvailability()
   if (reconnected) void Promise.all([refreshModels(), syncThread(), refreshApprovals(), refreshQuestions()])
 })
 host.plugin.on('alma.thread.changed', ({ threadId }) => { if (state.selected === threadId) void syncThread() })

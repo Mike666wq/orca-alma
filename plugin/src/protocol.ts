@@ -1066,7 +1066,7 @@ export type AlmaRequests = import('./worktrees').TreeRequests & {
   'alma.search': { input: { query: string; limit?: number; workspaceId?: string }; output: AlmaSearchHit[] }
   'alma.status': { input: { threadId: string }; output: AlmaRun }
   'alma.thread.create': { input: { title: string; workspaceId?: string; model?: string }; output: AlmaThread }
-  'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[]; projectTaskTitle?: string; tree?: import('./worktrees').Selection }; output: AlmaSend }
+  'alma.send': { input: { threadId: string; prompt: string; model?: string; attachments?: string[]; stagedAttachments?: string[]; projectTaskTitle?: string; tree?: import('./worktrees').Selection }; output: AlmaSend }
   'alma.dispatch.results': { input: Record<string, never>; output: AlmaDispatchResult[] }
   // Inspect local paths before sending: the composer shows a chip per file with its size and whether
   // it will go as an image or a file, and drops the ones that cannot be attached.
@@ -1375,7 +1375,33 @@ export type AlmaRequests = import('./worktrees').TreeRequests & {
     input: { requestId: string; action: AlmaQuestionAction; answers?: AlmaQuestionAnswer[] }
     output: { ok: boolean }
   }
+  // Optional @ reference search backed by Alma /api/refs/search; degrades cleanly when unsupported.
+  'alma.refs.search': {
+    input: { query: string; workspaceId?: string }
+    output: AlmaRefSearch
+  }
+  // Transient in-memory staging for validated clipboard/dropped images when host lacks local paths.
+  // Supports chunked uploads under Orca's 64 KiB frame request limit.
+  'alma.attachment.stage': {
+    input: { name: string; mediaType: string; base64: string; token?: string; chunkIndex?: number; chunkCount?: number }
+    output: AlmaStagedAttachment | { token: string; partial: true; received: number; total: number }
+  }
+  'alma.attachment.unstage': {
+    input: { token: string }
+    output: { removed: boolean }
+  }
+  // Strictly read-only compatibility self-check; never writes data or sends messages.
+  'alma.compat.check': {
+    input: Record<string, never>
+    output: AlmaCompatReport
+  }
 }
+
+export type AlmaRefItem = { uri: string; kind: string; id: string; label: string; detail: string }
+export type AlmaRefSearch = { available: boolean; items: AlmaRefItem[] }
+export type AlmaStagedAttachment = { token: string; name: string; mediaType: string; size: number; kind: 'image' }
+export type AlmaCompatItem = { key: string; label: string; required: boolean; status: 'ok' | 'degraded' | 'unavailable'; detail: string }
+export type AlmaCompatReport = { baseUrl: string; checkedAt: number; items: AlmaCompatItem[] }
 
 export type AlmaEvents = {
   'alma.catalog.changed': AlmaCatalog

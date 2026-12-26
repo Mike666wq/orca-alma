@@ -7,6 +7,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { localProject, registerTreeHandlers, requireLocalAlma, resolveTree } from './worktrees'
 import type {
   AlmaAgents, AlmaAgentCli, AlmaAgentProfile, AlmaAgentTask, AlmaAgentTaskDetail, AlmaAgentTaskRecent, AlmaApproval, AlmaApprovalAction, AlmaApprovalDecision, AlmaAttachment,
+  AlmaCompatItem, AlmaCompatReport, AlmaRefItem, AlmaRefSearch, AlmaStagedAttachment,
   AlmaApprovalOperation, AlmaApprovalRule, AlmaApprovalRules, AlmaApprovalScope,
   AlmaAttachmentInspection, AlmaBoard, AlmaBoardCard, AlmaBoardCardChat, AlmaBoardCardRun, AlmaBoardCardSend, AlmaBoardCardRemove, AlmaBoardCounts, AlmaBoardRemove, AlmaBoards,
   AlmaMemory, AlmaMemories, AlmaEmbeddingModel, AlmaSwarm, AlmaSwarmCounts, AlmaSwarms,
@@ -5051,6 +5052,155 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { attachments, problems }
   })
   orca.panels.handle('alma.attachment.image', async ({ image }) => galleryImage(await baseUrl(orca), required(image, '图片')))
+  // Transient in-memory staging for validated clipboard/dropped images (never persisted to disk/storage).
+  // Supports chunked uploads under Orca's 64 KiB frame request limit with magic-byte and total-size checks.
+  const stagedImages = new Map<string, { name: string; mediaType: string; bytes: Buffer; at: number }>()
+  const pendingStaged = new Map<string, { name: string; mediaType: string; chunks: string[]; total: number; at: number }>()
+  const stagedImageMime = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+  const stagedImageLimit = 4 * 1024 * 1024
+  const stagedTotalLimit = 12 * 1024 * 1024
+  const stagedMaxCount = 5
+  const stagedMaxChunkChars = 48_000
+  const stagedMaxChunks = 180
+  const matchesImageMagic = (bytes: Buffer, mime: string) => {
+    if (mime === 'image/png') return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    if (mime === 'image/jpeg') return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+    if (mime === 'image/gif') return bytes.length >= 6 && bytes.subarray(0, 6).toString('ascii').startsWith('GIF8')
+    if (mime === 'image/webp') return bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+    return false
+  }
+  const pruneStagedImages = () => {
+    const now = Date.now()
+    for (const [k, v] of stagedImages) if (now - v.at > 10 * 60_000) stagedImages.delete(k)
+    for (const [k, v] of pendingStaged) if (now - v.at > 60_000) pendingStaged.delete(k)
+  }
+  const stagedTotalBytes = () => {
+    let sum = 0
+    for (const v of stagedImages.values()) sum += v.bytes.length
+    return sum
+  }
+  const finalizeStagedImage = (token: string, safeName: string, type: string, rawBase64: string): AlmaStagedAttachment => {
+    pruneStagedImages()
+    const bytes = Buffer.from(rawBase64, 'base64')
+    if (!bytes.length || bytes.length > stagedImageLimit) throw new Error('剪贴板图片为空或超过 4 MB 限制，请改用本地路径附件')
+    if (!matchesImageMagic(bytes, type)) throw new Error('图片内容与声明格式不匹配，已拒绝暂存')
+    if (stagedImages.size >= stagedMaxCount) {
+      throw new Error(`暂存图片已达上限（最多 ${stagedMaxCount} 张），请先发送或移除其他草稿中的暂存图片，或改用本地路径附件`)
+    }
+    if (stagedTotalBytes() + bytes.length > stagedTotalLimit) {
+      throw new Error('暂存图片总大小已达 12 MB 上限，请先发送或移除其他草稿中的暂存图片，或改用本地路径附件')
+    }
+    stagedImages.set(token, { name: safeName, mediaType: type, bytes, at: Date.now() })
+    return { token, name: safeName, mediaType: type, size: bytes.length, kind: 'image' }
+  }
+  orca.panels.handle('alma.attachment.stage', async ({ name, mediaType, base64, token: reqToken, chunkIndex, chunkCount }) => {
+    pruneStagedImages()
+    const type = String(mediaType || '').toLowerCase().trim()
+    if (!stagedImageMime.has(type)) throw new Error('仅支持 PNG、JPEG、WebP 或 GIF 图片')
+    if (typeof base64 !== 'string' || !base64.trim() || base64.length > stagedMaxChunkChars) {
+      throw new Error('单个图片分片无效或超过 64 KiB 通道限制')
+    }
+    const safeName = basename(String(name || 'image.png')).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'image.png'
+    const total = Number.isInteger(chunkCount) ? Number(chunkCount) : 1
+    const index = Number.isInteger(chunkIndex) ? Number(chunkIndex) : 0
+    if (total < 1 || total > stagedMaxChunks || index < 0 || index >= total) {
+      throw new Error('图片分片参数无效')
+    }
+    if (total === 1) {
+      const token = `staged-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      return finalizeStagedImage(token, safeName, type, base64)
+    }
+    if (index === 0) {
+      if (stagedImages.size >= stagedMaxCount) {
+        throw new Error(`暂存图片已达上限（最多 ${stagedMaxCount} 张），请先发送或移除其他草稿中的暂存图片，或改用本地路径附件`)
+      }
+      if (pendingStaged.size >= stagedMaxCount) {
+        throw new Error('正在上传的暂存图片过多，请稍候或先取消已有暂存图片')
+      }
+      const token = `staged-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      pendingStaged.set(token, { name: safeName, mediaType: type, chunks: [base64], total, at: Date.now() })
+      return { token, partial: true as const, received: 1, total }
+    }
+    const pending = typeof reqToken === 'string' ? pendingStaged.get(reqToken) : undefined
+    if (!pending || pending.total !== total || pending.chunks.length !== index) {
+      if (typeof reqToken === 'string') pendingStaged.delete(reqToken)
+      throw new Error('图片分片已过期或顺序异常，请重新粘贴')
+    }
+    pending.chunks.push(base64)
+    pending.at = Date.now()
+    if (pending.chunks.length < total) {
+      return { token: reqToken as string, partial: true as const, received: pending.chunks.length, total }
+    }
+    pendingStaged.delete(reqToken as string)
+    return finalizeStagedImage(reqToken as string, pending.name, pending.mediaType, pending.chunks.join(''))
+  })
+  orca.panels.handle('alma.attachment.unstage', async ({ token }) => {
+    const removedPending = typeof token === 'string' && pendingStaged.delete(token)
+    const removedStaged = typeof token === 'string' && stagedImages.delete(token)
+    return { removed: removedPending || removedStaged }
+  })
+  // Optional @ reference search via Alma /api/refs/search; strict alma:// URI validation, no meta leakage.
+  const validAlmaRefUri = /^alma:\/\/[A-Za-z0-9_.-]+\/[^\s\u0000-\u001f\u007f()[\]]+$/
+  orca.panels.handle('alma.refs.search', async ({ query, workspaceId }): Promise<AlmaRefSearch> => {
+    const base = await baseUrl(orca)
+    const q = typeof query === 'string' ? query.trim().slice(0, 120) : ''
+    const scope = optional(workspaceId, '项目')
+    const params = new URLSearchParams({ q })
+    if (scope) params.set('workspaceId', scope)
+    try {
+      const raw = await api<any>(base, `/api/refs/search?${params}`, 'GET', undefined, 4500)
+      const rows: any[] = Array.isArray(raw?.results) ? raw.results : []
+      const items: AlmaRefItem[] = []
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+        const uri = typeof row.uri === 'string' ? row.uri : ''
+        if (!uri || uri.length > 400 || !validAlmaRefUri.test(uri)) continue
+        const kind = activityText(row.kind, 32).replace(/[^A-Za-z0-9_.-]/g, '') || uri.slice(7).split('/')[0] || 'ref'
+        const id = activityText(row.id, 300) || uri.slice(7 + kind.length + 1)
+        const label = activityText(row.title ?? row.label ?? id, 160) || id
+        const detail = activityText(row.subtitle ?? '', 200)
+        items.push({ uri, kind, id, label, detail })
+        if (items.length >= 20) break
+      }
+      return { available: true, items }
+    } catch (error) {
+      if (error instanceof AlmaError && [404, 405, 501].includes(error.status)) return { available: false, items: [] }
+      return { available: false, items: [] }
+    }
+  })
+  // Strictly read-only compatibility self-check; never writes data or sends messages.
+  orca.panels.handle('alma.compat.check', async (): Promise<AlmaCompatReport> => {
+    const base = await baseUrl(orca)
+    const probes: { key: string; label: string; required: boolean; path: string; validate?: (v: any) => boolean }[] = [
+      { key: 'workspaces', label: '项目列表 (/api/workspaces)', required: true, path: '/api/workspaces?includeHiddenTemporary=true&includeWorktrees=true', validate: Array.isArray },
+      { key: 'models', label: '模型列表 (/api/models)', required: true, path: '/api/models', validate: v => Array.isArray(v?.data) },
+      { key: 'refs', label: '@ 引用搜索 (/api/refs/search)', required: false, path: '/api/refs/search?q=' },
+      { key: 'skills', label: '技能库 (/api/skills)', required: false, path: '/api/skills' },
+      { key: 'prompts', label: '提示词库 (/api/prompts)', required: false, path: '/api/prompts' },
+      { key: 'search', label: '会话搜索 (/api/search/threads)', required: false, path: '/api/search/threads?q=a&limit=1&metadataOnly=1' },
+      { key: 'todos', label: '会话待办 (/api/todos)', required: false, path: '/api/todos?threadId=compat-probe' },
+      { key: 'usage', label: '用量统计 (/api/usage/stats)', required: false, path: '/api/usage/stats?period=day' }
+    ]
+    const items: AlmaCompatItem[] = await Promise.all(probes.map(async probe => {
+      try {
+        const data = await api<any>(base, probe.path, 'GET', undefined, 4500)
+        if (probe.validate && !probe.validate(data)) {
+          return { key: probe.key, label: probe.label, required: probe.required, status: probe.required ? 'unavailable' : 'degraded', detail: '响应格式不符合预期' }
+        }
+        return { key: probe.key, label: probe.label, required: probe.required, status: 'ok', detail: '只读探测通过' }
+      } catch (error) {
+        const detail = errorText(error).slice(0, 120)
+        return {
+          key: probe.key,
+          label: probe.label,
+          required: probe.required,
+          status: probe.required ? 'unavailable' : 'degraded',
+          detail: probe.required ? detail : `已自动降级：${detail}`
+        }
+      }
+    }))
+    return { baseUrl: base, checkedAt: Date.now(), items }
+  })
   orca.panels.handle('alma.thread.create', async ({ title, workspaceId, model }) => {
     const base = await baseUrl(orca)
     const name = required(title, '标题')
@@ -5077,7 +5227,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // A text-only turn keeps the HTTP path: it is what every earlier version used, and it answers with
   // the model Alma really picked. Attachments cannot ride that route (it builds a single text part),
   // so those turns go over the thread socket with the parts Alma's own window sends.
-  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments, projectTaskTitle, tree }) => {
+  orca.panels.handle('alma.send', async ({ threadId, prompt, model, attachments, stagedAttachments, projectTaskTitle, tree }) => {
     const base = await baseUrl(orca)
     const id = required(threadId, '会话 ')
     if (tree) {
@@ -5091,9 +5241,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const message = optional(prompt, '消息')
     const pick = optional(model, '模型')
     const paths = Array.isArray(attachments) ? attachments.filter(path => typeof path === 'string' && path.trim()) : []
-    if (!message?.trim() && !paths.length) throw new Error('消息不能为空')
-    if (paths.length) {
-      if (paths.length > 10) throw new Error('一次最多附加 10 个文件')
+    const tokens = Array.isArray(stagedAttachments) ? stagedAttachments.filter(tok => typeof tok === 'string' && tok.trim()) : []
+    if (!message?.trim() && !paths.length && !tokens.length) throw new Error('消息不能为空')
+    if (paths.length + tokens.length > 0) {
+      if (paths.length + tokens.length > 10) throw new Error('一次最多附加 10 个文件')
       const files: AlmaAttachment[] = []
       for (const path of paths) {
         try {
@@ -5102,8 +5253,20 @@ export default function activate(orca: OrcaWorkerApi): void {
           throw new Error(`${path}：${errorText(error)}`)
         }
       }
+      pruneStagedImages()
+      const stagedItems: { token: string; name: string; mediaType: string; bytes: Buffer }[] = []
+      for (const token of tokens) {
+        const entry = stagedImages.get(token)
+        if (!entry) throw new Error('暂存图片已过期或已清除，请重新粘贴或改用本地路径附件')
+        stagedItems.push({ token, name: entry.name, mediaType: entry.mediaType, bytes: entry.bytes })
+      }
       const parts: object[] = message?.trim() ? [{ type: 'text', text: message.trim() }] : []
       for (const file of files) parts.push(await uploadAttachment(base, file))
+      for (const item of stagedItems) {
+        const uploaded = await upload<{ url?: unknown }>(base, '/api/attachments/image', item.bytes, { 'Content-Type': item.mediaType })
+        if (typeof uploaded?.url !== 'string' || !uploaded.url) throw new Error(`Alma 未返回图片地址（${item.name}）`)
+        parts.push({ type: 'file', mediaType: item.mediaType, url: uploaded.url, filename: item.name })
+      }
       const current = await openSocket(base)
       // `tools: ['__auto__']` is the thread's own tool selection; without it Alma runs the turn bare.
       const data = {
@@ -5114,6 +5277,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         userMessageMetadata: { sentAtTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
       }
       current.send(JSON.stringify({ type: 'generate_response', data }))
+      for (const item of stagedItems) stagedImages.delete(item.token)
       tracked.add(id)
       threadChanged(id)
       scheduleRefresh()
@@ -6157,6 +6321,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })().catch(() => {})
   disposePrevious = () => {
     stopped = true
+    stagedImages.clear()
     clearInterval(timer)
     clearTimeout(reconnectTimer)
     clearTimeout(approvalReconnectTimer)

@@ -13,9 +13,11 @@ Alma's HTTP + WebSocket API itself and does not use this bridge. Register the br
 you want agents to call Alma as a tool — and read [REVIEW.md](REVIEW.md) first: several tools
 are destructive or execute code, and none carries MCP annotations.
 
-## Compatibility with Alma Console 0.71.0
+## Compatibility with Alma Console 0.80.0
 
-The optional bridge stays at **0.70.0** with 76 tools. The plugin handles [worktree selection and code review](../README.md#worktrees-and-code-review) through the local Orca host and Git. Existing MCP registrations need no changes for this plugin update. Use [the Chinese guide](../REVIEW.md) for line comments and [the bridge review](REVIEW.md) for tool risks.
+The standalone [ACP agent](../acp/README.md) and Alma Console (`plugin/`) run independently of this MCP server. Starting in **0.80.0**, Alma Console talks solely to Alma's native HTTP + WebSocket API (with internal ACP removed) and requires no changes to MCP settings.
+
+The optional bridge stays at **0.70.0** with 76 tools and unchanged functionality. The plugin handles [worktree selection and code review](../README.md#worktrees-and-code-review) through the local Orca host and Git. Existing MCP registrations need no changes for this plugin update. Use [the Chinese guide](../REVIEW.md) for line comments and [the bridge review](REVIEW.md) for tool risks.
 
 ## Files
 

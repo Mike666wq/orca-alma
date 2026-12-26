@@ -2,7 +2,63 @@
 
 [Back to the user guide](README.md)
 
-## 0.71.0 · Unreleased on main
+## 0.80.1 · 2026-12-26
+
+This release brings worktree selection, source navigation, native file diffs and draft review comments to users of 0.70.0. It includes the sidebar, composer and compatibility updates described below. Review the new `workspace:read`, `workspace:write` and `workspace:create` permissions before upgrading. The standalone ACP adapter is experimental. The optional MCP bridge remains at 0.70.0.
+
+Verified on macOS with 244 plugin tests, 51 offline browser checks, 7 simulated ACP tests and 8 read-only Alma API probes. The 8 UI module tests are included in the plugin total. The plugin was also loaded in Orca at sidebar and workbench widths.
+
+- **Official MIT-licensed Alma brand icon & 0.80.1 manifest/build**:
+  - Bundled the upstream `yetone/alma` icon (`desktop-native/resources/icon.png`, commit `aa61d3deaf57b2aedbd0801feb6077d09041b94d`, git blob `82f5d87cb7b00f7285dc6104940ecf68b490c067`, MIT `Copyright (c) 2025-2026 yetone`) verbatim at `plugin/src/alma-brand.png` with full provenance and license attribution in `plugin/THIRD_PARTY_NOTICES.md`.
+  - Replaced the purple `A` monogram in the sidebar header and narrow drawer with the official transparent-background icon + `Alma` wordmark (gracefully degrading to a clean `A` fallback on load error).
+  - Updated `plugin/orca-plugin.json` to `0.80.1` with `icon: "src/alma-brand.png"` on top-level `icon`, `contributes.newFiles[0]`, and `contributes.customEditors[0]` (keeping `panels[0].icon: "bot"` and `statusBarItems[0].icon: "bot"`).
+  - Updated `scripts/build-local.mjs` so default builds bundle `src/alma-brand.png` and its manifest icon entries, while `--alma-icon <png>` overrides it and strips top-level `icon` plus contribution `icon` entries when the override PNG is ineligible (<128×128, non-square, or >256 KiB).
+- **Layout polish & one-click code block copy**:
+  - Kept sidebar footer links (`编排` / `用量` / `更多`) single-line without orphan wrapping.
+  - Added wide-screen (`>= 631px`) bottom-right clearance on `.composer-region` so Orca's floating overlay does not obscure the Send button, while keeping narrow panes compact and shortening composer placeholder and shortcut hints.
+  - Added a zero-dependency one-click **复制** button on Markdown fenced code blocks copying exact verbatim code, with automatic `Range` text selection + manual-copy hint fallback when clipboard permission is denied.
+- **Async draft, attachment, branch & send race hardening + regression coverage**:
+  - Captured `{ draftKey, selectionVersion }` synchronously on image paste/drop before `FileReader` or any `await`; aborts and calls `alma.attachment.unstage` if the active draft/session changes mid-flight, preventing stale feedback or focus jumps.
+  - Tracked per-draft in-flight attachment count so sending is disabled only for the draft with pending attachment work (never blocking other drafts/sessions).
+  - Restricted drag-and-drop local path attachment strictly to host-provided absolute `File.path` on real dropped `File` objects (never inferring paths from `text/uri-list`, even when basenames match); image bytes continue chunked staging while non-image files without a trusted absolute `File.path` open the manual path entry popover.
+  - Hardened `branchFrom`, `switchVersion`, `regenerate`, and `generateThreadTitle` with `selectionVersion` and `threadId` guards so late responses never steal focus, overwrite feedback, or destroy new-chat drafts (late branches and titles still update the sidebar catalog).
+  - Guarded `sendMessage` synchronously against rapid double-click / repeated Enter duplicates, and ensured finished or failed sends never clear a newly switched draft or newer edits/attachments made after switching out and back to the same thread while preserving failed drafts for retry.
+  - Closed the attach popover and cleared attach errors on session switch; switched `@` reference transient failures to a short cooldown instead of permanent lockout and reset availability on reconnect.
+  - Aligned `README.md` CSP documentation with Orca's isolated guest `img-src 'self' data: blob:` policy.
+  - Added PNG serving to `plugin/src/smoke/panel-init.mjs` and regression tests in `plugin/src/ui-modules.test.mjs` and `plugin/src/smoke/panel-init.mjs` covering delayed image read + session switch, rapid double-send, same-thread switch-out-and-back send preservation, late `branchFrom` focus-stealing protection, strict `File.path` drag-and-drop, `--alma-icon` top-level `icon` stripping, brand icon load/fallback, code block copy + permission-denied fallback, and wide/narrow layout checks.
+- **Unchanged boundaries**: Standalone `acp/` stays at `0.80.0`, optional `bridge/` MCP server stays at `0.70.0`, and plugin `id`, `engines.orca`, capabilities, and runtime dependencies are unchanged.
+
+## 0.80.0 · Development snapshot included in 0.80.1
+
+- **Removed internal ACP from Console & self-contained `acp/`**: Alma Console now communicates solely via Alma's native HTTP + WebSocket API. Removed the chat ACP toggle, internal ACP send/cancel/draft branches, and `acp` protocol field while preserving upstream `source: 'acp'` tool approval risk recognition. Migrated `plugin/src/acp-agent.mjs` into `acp/agent.mjs` so `acp/` is completely standalone.
+- **Redesigned layout & interaction (inspired by Alma Go+Mygo client)**:
+  - Streamlined sidebar default chat, header quick-open in native Alma (`#open-native-quick` on macOS), crisp SVG icons, refined light/dark theme (`light-dark(...)` light fallback when host theme variables are absent) and 320px narrow responsiveness (collapsing other-session pending approvals and questions behind expandable count toggles when a session is selected while keeping current-session alerts expanded), and folded low-frequency management entries into a **更多** (`#more-tools`) menu that restores visible focus to its summary trigger on dialog close without dropping any existing capabilities or the docked review split pane.
+  - Grouped model picker by provider and model family with search and keyboard navigation (`plugin/src/model-picker.mjs`).
+  - Collapsible consecutive tool call groups with prominent running / failed / pending-approval badges preserving message order and text/diff attribution without extra model calls (`plugin/src/tool-groups.mjs`).
+  - Long-conversation reading never force-scrolls to the bottom and shows unread count on the jump-to-latest button.
+- **Modular composer enhancements (`plugin/src/composer-ui.mjs`)**:
+  - `@` reference lookup via optional `/api/refs/search` (strict `alma://` URI validation without guessing from `id` or leaking `meta`, inserting `@[label](alma://kind/id)` on explicit selection, debounced, race-guarded, silent degradation).
+  - `/` slash menu combining existing skills and prompts with keyboard navigation, Chinese IME safety, and no accidental send while loading or empty.
+  - Clipboard image paste (chunked over Orca's 64 KiB frame lane via `alma.attachment.stage`/`unstage`, up to 4 MiB per image with MIME + magic-byte validation, rejecting with guidance instead of silently evicting other drafts' staged images at capacity, purging expired items before send while preserving staged images for retry on send failure) and local-only drag-and-drop (rejecting remote-host or credential `file://` URIs, with local path fallback).
+  - Client-side per-session input history (`Alt+↑/↓`) preserving unsent draft text; does not fabricate unverified thinking-effort or server-queue APIs.
+- **Worktree linkage, line ranges & read-only compatibility check**:
+  - Unique `realpath` and Git branch validation for current Orca worktree (`alma.trees.match`) that never suggests auto-association on invalid, truncated, ambiguous, or non-local trees, with one-click directory association (`#work-associate`) that re-checks `treeMatchSeq`, current draft edits, and target draft occupancy (`tree`/`text`/`attachments`/`model`) so existing sessions or drafts are never overwritten.
+  - Extended file reference parsing for line ranges (`path:10-20`, `path#L10-L20`) with an explicit notice when native Orca jump targets the start line.
+  - Strictly read-only API compatibility self-check (`alma.compat.check` / `plugin/src/compat-check.mjs`).
+- **Unchanged boundaries**: Plugin `id`, `name`, `engines.orca`, capabilities, runtime dependencies, and the optional `bridge/` MCP server (0.70.0) remain unchanged.
+
+## 0.72.0 · Historical development snapshot
+
+The experimental in-panel ACP mode described here was removed before release.
+
+- Added the [Alma ACP v1 agent](acp/README.md) and an opt-in text mode in the plugin. Both share a session handler for local project checks, history, streaming, tool status and cancellation. Tool approval stays with Alma.
+- Added branch, terminal, review and cumulative change controls above the draft. Recent writes to one file share a row. Project conversations can reuse a matching worktree without starting over.
+- Dock the review above the composer or next to the conversation. Switching layouts preserves in-progress notes. Approval and question cards share a scroll area to keep the transcript usable.
+- Plugin permissions are unchanged from 0.71.0. The optional MCP bridge is unchanged. No native provider registration is available in Orca 1.4.323.
+
+Verification on 2026-12-26 covered 232 plugin tests, 50 offline browser checks and 7 stdio tests. The live host loaded the development package and displayed the dock and mode switch. Model execution and cancellation used simulated services.
+
+## 0.71.0 · Development snapshot included in 0.80.1
 
 [English walkthrough](README.md#worktrees-and-code-review) · [中文使用说明](REVIEW.md)
 

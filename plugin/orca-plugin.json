@@ -2,7 +2,8 @@
   "manifestVersion": 2,
   "id": "alma-console",
   "name": "Alma Console",
-  "version": "0.71.0",
+  "version": "0.80.1",
+  "icon": "src/alma-brand.png",
   "description": "Chat with Alma in Orca, start tasks in Git worktrees, review changes and jump to source lines or native file diffs.",
   "engines": {
     "orca": ">=1.4.276"
@@ -25,6 +26,7 @@
         "id": "alma-chat",
         "title": "Alma 会话工作台",
         "extensions": [".alma-chat"],
+        "icon": "src/alma-brand.png",
         "entry": "src/chat.html",
         "priority": "default"
       }
@@ -33,7 +35,8 @@
       {
         "id": "alma-chat",
         "title": "Alma 会话工作台",
-        "extension": ".alma-chat"
+        "extension": ".alma-chat",
+        "icon": "src/alma-brand.png"
       }
     ],
     "commands": [

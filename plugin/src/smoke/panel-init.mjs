@@ -27,13 +27,18 @@ const srcDir = fileURLToPath(new URL('..', import.meta.url))
 const require = createRequire(import.meta.url)
 const { chromium } = require(join(deps, 'playwright'))
 
-const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8' }
+const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.png': 'image/png' }
 const assets = new Map([
   ['/chat.css', 'chat.css'],
   ['/chat.mjs', 'chat.mjs'],
   ['/json.mjs', 'json.mjs'],
   ['/stream.mjs', 'stream.mjs'],
   ['/review-ui.mjs', 'review-ui.mjs'],
+  ['/composer-ui.mjs', 'composer-ui.mjs'],
+  ['/model-picker.mjs', 'model-picker.mjs'],
+  ['/tool-groups.mjs', 'tool-groups.mjs'],
+  ['/compat-check.mjs', 'compat-check.mjs'],
+  ['/alma-brand.png', 'alma-brand.png'],
   ['/vendor/marked.esm.js', 'vendor/marked.esm.js']
 ])
 
@@ -133,10 +138,12 @@ const shim = (mode, config = {}) => `(() => {
       // hangs, which keeps the test independent of the worker and of Alma.
       request: async (name, input) => {
         calls.push(['request', name, input])
-        if (name === 'alma.trees.list') return { current: 'wt', trees: [{ name: 'Demo', id: 'wt', projectId: 'repo', path: '/fixture/tree', branch: 'main' }] }
+        if (name === 'alma.trees.list') return ${JSON.stringify(mode)} === 'messages'
+          ? { current: 'w1', trees: [{ name: 'Smoke project', id: 'w1', projectId: 'repo', path: '/tmp/smoke', branch: 'main' }] }
+          : { current: 'wt', trees: [{ name: 'Demo', id: 'wt', projectId: 'repo', path: '/fixture/tree', branch: 'main' }] }
         if (name === 'alma.trees.terminals') return { terminals: [{ id: 'term', title: 'Shell' }] }
         if (name === 'alma.trees.focus') return { focused: input.terminalId === 'term' }
-        if (name === 'alma.trees.use') return { id: 'w-demo', name: 'Demo', path: '/fixture/tree', tree: input }
+        if (name === 'alma.trees.use' && ${JSON.stringify(mode)} !== 'composer080') return { id: 'w-demo', name: 'Demo', path: '/fixture/tree', tree: input }
         if (name === 'alma.review.open') return { opened: true }
         if (name === 'alma.review.get') {
           if (window.__smoke.reviewError) throw new Error('review offline')
@@ -251,6 +258,57 @@ const shim = (mode, config = {}) => `(() => {
           if (/missing/.test(path)) return { attachments: [], problems: [{ path, error: '文件不存在或无法读取' }] }
           const image = /\\.(png|jpe?g|gif|webp|svg)$/i.test(path)
           return { attachments: [{ path, name: path.split('/').pop(), mediaType: image ? 'image/png' : 'application/pdf', kind: image ? 'image' : 'file', size: 2048 }], problems: [] }
+        }
+        ` : ''}
+        ${mode === 'composer080' ? `
+        if (name === 'alma.models') return [{ key: 'anthropic:claude-sonnet', name: 'Claude Sonnet', provider: 'Anthropic' }]
+        if (name === 'alma.status') return { busy: false, state: 'idle' }
+        if (name === 'alma.history') {
+          const isB = input?.threadId === 't-080-b'
+          return {
+            thread: { id: isB ? 't-080-b' : 't-080', title: isB ? 'Second 0.80' : 'Composer 0.80', workspaceId: 'w1', busy: false, updatedAt: isB ? 4 : 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null },
+            before: null,
+            messages: isB
+              ? [{ id: 't-080-b--a1', role: 'assistant', at: 1, parts: [{ kind: 'text', text: '第二个会话' }] }]
+              : [
+                  { id: 't-080--a1', role: 'assistant', at: 2, parts: [
+                    { kind: 'text', text: '正在检查变更' },
+                    { kind: 'tool', text: 'read_file', state: 'output-available' },
+                    { kind: 'tool', text: 'run_cmd', state: 'approval-requested' },
+                    { kind: 'text', text: '请查看结果\\n\\n' + '\x60\x60\x60ts\\nconst answer = 42\\n\x60\x60\x60' }
+                  ] }
+                ]
+          }
+        }
+        if (name === 'alma.refs.search') return {
+          available: true,
+          items: [{ uri: 'alma://file/src/app.ts', kind: 'file', id: 'src/app.ts', label: 'app.ts', detail: 'src/app.ts' }]
+        }
+        if (name === 'alma.skills') return { skills: [{ id: 's1', name: 'review', description: '代码审查技能', enabled: true, source: 'local' }] }
+        if (name === 'alma.prompts') return { prompts: [{ id: 'p1', name: '总结变更', content: '请总结本次变更要点' }] }
+        if (name === 'alma.trees.match') return {
+          currentTree: { id: 'wt-unmatched', projectId: 'repo', name: 'Demo', branch: 'feat/ui', path: '/tmp/demo-unmatched' },
+          matchedProject: null,
+          ambiguous: false,
+          reason: '当前 Orca 目录尚未关联 Alma 项目'
+        }
+        if (name === 'alma.trees.use') return {
+          id: 'w-associated', name: 'Demo · feat/ui', path: '/tmp/demo-unmatched', default: false, extra: false,
+          tree: { id: 'wt-unmatched', path: '/tmp/demo-unmatched', branch: 'feat/ui' }
+        }
+        if (name === 'alma.attachment.stage') {
+          if (window.__smoke.stageHold) await new Promise(resolve => { window.__smoke.releaseStage = resolve })
+          return { token: 'staged-smoke-1', name: input?.name || 'clip.png', mediaType: input?.mediaType || 'image/png', size: 68, kind: 'image' }
+        }
+        if (name === 'alma.attachment.unstage') return { removed: true }
+        if (name === 'alma.send') {
+          if (window.__smoke.sendHold) await new Promise(resolve => { window.__smoke.releaseSend = resolve })
+          if (window.__smoke.sendFail) throw new Error('烟雾测试：发送失败')
+          return { model: input?.model || null, steered: false }
+        }
+        if (name === 'alma.message.branch') {
+          if (window.__smoke.branchHold) await new Promise(resolve => { window.__smoke.releaseBranch = resolve })
+          return { id: 't-080-branch', title: 'Late Branch 0.80', workspaceId: 'w1', busy: false, updatedAt: 6, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: input?.threadId || 't-080-b' }
         }
         ` : ''}
         ${mode === 'project' ? `
@@ -1595,7 +1653,7 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://127.0.0.1')
   try {
     if (url.pathname === '/' || url.pathname === '/chat.html') {
-      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'extensions', 'vitals', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
+      const mode = ['panel', 'editor', 'none', 'messages', 'catalog', 'attachments', 'composer080', 'remember', 'project', 'plan', 'skills', 'context', 'usage', 'activity', 'prompts', 'orchestration', 'routines', 'swarms', 'boards', 'memories', 'herdr', 'trash', 'loops', 'mcp', 'providers', 'connections', 'extensions', 'vitals', 'rearview', 'gallery', 'traces', 'pending-error'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'panel'
       const html = await readFile(join(srcDir, 'chat.html'), 'utf8')
       // `restore=1` seeds the stored view and draft that a restarted frame would load, without
       // hard-coding the storage keys here: they are read from the panel source like Chat itself does.
@@ -1742,7 +1800,16 @@ async function checkWorktrees() {
     if (selections.length !== 1 || selections[0][2].createName || selections[0][2].id !== 'wt' ||
         !calls.some(c => c[1] === 'alma.trees.focus') || calls.some(c => c[1] === 'alma.send' || c[1] === 'alma.thread.create')) throw Error('unexpected tree request')
     if (errors.length) throw Error(errors.join(' | '))
+    assert.equal(await page.locator('#work-acp').count(), 0)
+    await page.fill('#draft', '未发送的内容')
+    assert.equal(await page.textContent('#work-branch span'), 'main')
+    await page.click('#work-terminal')
+    await page.waitForSelector('#trees-apply:enabled')
+    assert.equal(await page.inputValue('#trees-mode'), 'terminal')
+    await page.click('#trees-cancel')
+    assert.equal(await page.inputValue('#draft'), '未发送的内容')
     console.log('ok    worktree selector, terminal focus and empty draft isolation')
+    console.log('ok    internal ACP button removed and direct terminal preserves draft')
   } catch (err) { failed = true; console.error('FAIL  worktrees', err.message) }
   finally { await page.close() }
 }
@@ -2352,6 +2419,35 @@ import assert from 'node:assert/strict'
 
 async function checkReview(page, asked) {
   assert.equal((await asked('alma.review.get')).length, 0)
+  assert.equal(await page.locator('#work-acp').count(), 0)
+  await page.evaluate(() => window.__smoke.pushCatalog(
+    [{ id: 't-msg', title: 'Message actions', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }],
+    [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke', default: true, extra: false }]
+  ))
+  assert.equal((await asked('alma.thread.create')).length, 0)
+  assert.equal((await asked('alma.trees.use')).length, 0)
+  console.log('PASS  console is decoupled from internal ACP and preserves native review')
+  await page.click('#work-review')
+  await page.waitForSelector('main > #review-dialog.docked[open]')
+  assert.deepEqual((await asked('alma.review.get')).at(-1)[1], { threadId: 't-msg' })
+  await page.fill('#draft', '同步编辑')
+  await page.locator('#review-files summary').first().click()
+  await page.getByLabel('批注第 7 行', { exact: true }).click()
+  await page.fill('.review-editor textarea', '切换布局仍保留')
+  await page.setViewportSize({ width: 1120, height: 760 })
+  await page.waitForSelector('.workspace > #review-dialog.docked[open]')
+  assert.equal(await page.inputValue('.review-editor textarea'), '切换布局仍保留')
+  assert.equal(await page.inputValue('#draft'), '同步编辑')
+  if (process.env.ALMA_DOCK_SCREENSHOT) await page.screenshot({ path: process.env.ALMA_DOCK_SCREENSHOT })
+  assert.ok(await page.locator('main').evaluate(el => el.getBoundingClientRect().right <= document.getElementById('review-dialog').getBoundingClientRect().left))
+  await page.click('#review-dock')
+  assert.ok(await page.locator('#review-dialog').evaluate(el => el.matches(':modal')))
+  await page.getByText('丢弃', { exact: true }).click()
+  await page.click('#review-close')
+  await page.fill('#draft', '')
+  await page.setViewportSize({ width: 420, height: 760 })
+  assert.equal((await asked('alma.send')).length, 0)
+  console.log('PASS  docked review, resize, modal and draft isolation')
   assert.equal(await page.locator('.message .review-link').count(), 1)
   await page.locator('.message .review-link').press('Enter')
   assert.match(await page.textContent('#review-meta'), /main.*\/tmp\/smoke/)
@@ -3415,8 +3511,9 @@ async function checkActivity() {
         && (button.textContent || '').includes('改动 3')
     }, null, { timeout: 5000 }).then(() => true, () => false)
     if (!chip) return fail('the activity chip did not draw its running label and diff count')
+    assert.equal((await page.textContent('#work-stats')).trim(), '会话 3 +5 −2')
     const before = await page.evaluate(() => (window.__smoke.requests() || []).length)
-    await page.click('#activity-usage')
+    await page.click('#work-stats')
     const panel = await page.waitForFunction(() => {
       const node = document.querySelector('#activity-panel')
       const text = node?.textContent || ''
@@ -5945,6 +6042,7 @@ async function checkTrash() {
     // The dialog draws its loading state, then the rows with the tools each one offers.
     await page.evaluate(() => { window.__smoke.trash.listDelay = 250 })
     await page.click('#show-explorer')
+    await page.click('#more-tools > summary')
     await page.click('#open-trash')
     const loadingSeen = await page.waitForFunction(() => (document.querySelector('#trash-list')?.textContent || '').includes('正在读取回收站'), null, { timeout: 2000 }).then(() => true, () => false)
     if (!loadingSeen) return fail('the loading state was not drawn')
@@ -6028,6 +6126,7 @@ async function checkLoops() {
   try {
     await page.goto(`${origin}/chat.html?mode=loops`, { waitUntil: 'load' })
     await page.click('#show-explorer')
+    await page.click('#more-tools > summary')
     await page.click('#open-loops')
     const opened = await page.waitForFunction(() => document.querySelector('#loops-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the footer button did not open the dialog')
@@ -6099,6 +6198,7 @@ async function checkMcp() {
   try {
     await page.goto(`${origin}/chat.html?mode=mcp`, { waitUntil: 'load' })
     await page.click('#show-explorer')
+    await page.click('#more-tools > summary')
     await page.click('#open-mcp')
     const opened = await page.waitForFunction(() => document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 }).then(() => true, () => false)
     if (!opened) return fail('the footer button did not open the dialog')
@@ -6176,7 +6276,7 @@ async function checkMcp() {
     await page.waitForFunction(() => !document.querySelector('#mcp-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.mcp.servers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(mcp\.servers|mcp\.resource|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(mcp\.servers|mcp\.resource|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens the dialog, both rows carry badges, transport and counters, 工具 and 资源 expand and collapse with no second read, 读取 draws text and a binary size, and a failed read retries`)
   } finally {
@@ -6197,7 +6297,8 @@ async function checkProviders() {
   try {
     await page.goto(`${origin}/chat.html?mode=providers`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The seventh footer button must stay clickable at the narrowest panel width.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-providers').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-providers').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6244,7 +6345,7 @@ async function checkProviders() {
     await page.waitForFunction(() => !document.querySelector('#providers-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.providers').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(providers|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(providers|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the seventh footer button opens the dialog, both rows carry badges, counts and key state, 模型 expands the cached models with their facts and badges, and a failed read retries`)
   } finally {
@@ -6265,7 +6366,8 @@ async function checkConnections() {
   try {
     await page.goto(`${origin}/chat.html?mode=connections`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The eighth footer button must stay clickable at the narrowest panel width.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-connections').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-connections').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6303,7 +6405,7 @@ async function checkConnections() {
     await page.waitForFunction(() => !document.querySelector('#connections-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.connections').length !== 3) return fail('the read was not sent on open, a failed refresh and retry')
-    const writes = requests.filter(name => !/^alma\.(connections|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(connections|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the eighth footer button opens the dialog, all nine rows draw in order with badges, details and counts, and a failed read retries`)
   } finally {
@@ -6326,7 +6428,8 @@ async function checkExtensions() {
   try {
     await page.goto(`${origin}/chat.html?mode=extensions`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The ninth footer button must stay clickable at the narrowest panel width.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-extensions').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-extensions').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6399,7 +6502,7 @@ async function checkExtensions() {
     const reads = await page.evaluate(() => window.__smoke.extensions.reads)
     if (reads !== 5) return fail(`the request was not sent once per open, refresh and retry (${reads})`)
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const unexpected = requests.filter(name => !/^alma\.(extensions|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const unexpected = requests.filter(name => !/^alma\.(extensions|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (unexpected.length) return fail(`unexpected requests were sent: ${JSON.stringify(unexpected)}`)
     console.log(`ok    ${label}: the footer opens two named sections, each row draws name, description, version and badge, one failing source keeps the other usable, empty and unavailable states are explained, and retry recovers`)
   } finally {
@@ -6420,7 +6523,8 @@ async function checkVitals() {
   try {
     await page.goto(`${origin}/chat.html?mode=vitals`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The footer button must stay clickable at the narrowest panel width.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-vitals').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-vitals').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6479,6 +6583,7 @@ async function checkVitals() {
     await page.evaluate(() => {
       window.__smoke.vitals.data = { available: true, fatigue: 55, level: 'tired', isNight: false, mood: 'calm', energy: 5, updated: null }
     })
+    await page.click('#more-tools > summary')
     await page.click('#open-vitals')
     const fresh = await page.waitForFunction(() => (document.querySelector('#vitals-list')?.textContent || '').includes('55 / 100'), null, { timeout: 5000 }).then(() => true, () => false)
     if (!fresh) return fail('the reopened dialog did not draw its own read')
@@ -6491,7 +6596,7 @@ async function checkVitals() {
     await page.waitForFunction(() => !document.querySelector('#vitals-dialog')?.open, null, { timeout: 5000 })
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.vitals').length !== 7) return fail('the read was not sent on open, the unavailable refresh, the failed refresh, the retry, the single loading refresh, the stale read and its reopen')
-    const writes = requests.filter(name => !/^alma\.(vitals|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(vitals|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the rail opens a read-only state dialog, a valid answer draws four text rows and the mood stamp, an unavailable answer is one empty state, a failed read retries, a load ignores a second refresh click, and a closed dialog keeps a slow answer from landing`)
   } finally {
@@ -6513,7 +6618,8 @@ async function checkRearview() {
   try {
     await page.goto(`${origin}/chat.html?mode=rearview`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The sixth footer button must stay clickable at the narrowest panel width.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-rearview').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-rearview').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6565,11 +6671,17 @@ async function checkRearview() {
     if (!retried) return fail('the retry did not load the rows')
     await page.click('#rearview-close')
     await page.waitForFunction(() => !document.querySelector('#rearview-dialog')?.open, null, { timeout: 5000 })
-    if ((await page.evaluate(() => document.activeElement?.id)) !== 'open-rearview') return fail('closing did not return focus to the footer button')
+    const focusReturned = await page.evaluate(() => {
+      const summary = document.querySelector('#more-tools > summary')
+      if (!summary || document.activeElement !== summary) return false
+      const rect = summary.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(summary).visibility !== 'hidden'
+    })
+    if (!focusReturned) return fail('closing did not return visible focus to the 更多 summary button')
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
     if (requests.filter(name => name === 'alma.rearview').length !== 3) return fail('the ledger was not read on open, a failed refresh and retry')
     if (requests.filter(name => name === 'alma.thread.open').length !== 1) return fail('alma.thread.open was not sent exactly once')
-    const writes = requests.filter(name => !/^alma\.(rearview|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(rearview|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens at the narrow width, the summary and stats lines map, all three rows carry badges, chips and titles, 打开 focuses once and a failed read retries`)
   } finally {
@@ -6591,7 +6703,8 @@ async function checkGallery() {
   try {
     await page.goto(`${origin}/chat.html?mode=gallery`, { waitUntil: 'load' })
     await page.click('#show-explorer')
-    // The new footer button must stay clickable at the narrowest panel width, beside 回顾.
+    await page.click('#more-tools > summary')
+    // The folded footer button must stay clickable at the narrowest panel width.
     if (!(await page.locator('#open-gallery').isVisible())) return fail('the footer button is not visible at the narrow width')
     const box = await page.locator('#open-gallery').boundingBox()
     if (!box || box.x < 0 || box.x + box.width > 421) return fail(`the footer button sits outside the panel: ${JSON.stringify(box)}`)
@@ -6655,9 +6768,15 @@ async function checkGallery() {
     if (!retried) return fail('the retry did not load the first page again')
     await page.click('#gallery-close')
     await page.waitForFunction(() => !document.querySelector('#gallery-dialog')?.open, null, { timeout: 5000 })
-    if ((await page.evaluate(() => document.activeElement?.id)) !== 'open-gallery') return fail('closing did not return focus to the footer button')
+    const focusReturned = await page.evaluate(() => {
+      const summary = document.querySelector('#more-tools > summary')
+      if (!summary || document.activeElement !== summary) return false
+      const rect = summary.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(summary).visibility !== 'hidden'
+    })
+    if (!focusReturned) return fail('closing did not return visible focus to the 更多 summary button')
     const requests = await page.evaluate(() => window.__smoke.requests().map(([name]) => name))
-    const writes = requests.filter(name => !/^alma\.(gallery|attachment\.image|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = requests.filter(name => !/^alma\.(gallery|attachment\.image|thread\.open|catalog|history|status|models|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: the footer opens at the narrow width, two tiles draw data-URL thumbnails with names and sizes, 打开会话 focuses once, 加载更多 appends to the end, and a failed page retries`)
   } finally {
@@ -6749,7 +6868,7 @@ async function checkTraces() {
     // Closing the dialog works and sends no writes.
     await page.click('#traces-close')
     await page.waitForFunction(() => !document.querySelector('#traces-dialog')?.open, null, { timeout: 5000 })
-    const writes = (await page.evaluate(() => window.__smoke.requests().map(([name]) => name))).filter(name => !/^alma\.(thread\.traces|trace\.steps|catalog|history|status|models|thread\.context|thread\.activity|loops|approvals|questions|dispatch\.results)$/.test(name))
+    const writes = (await page.evaluate(() => window.__smoke.requests().map(([name]) => name))).filter(name => !/^alma\.(thread\.traces|trace\.steps|catalog|history|status|models|thread\.context|thread\.activity|loops|approvals|questions|dispatch\.results|trees\.match)$/.test(name))
     if (writes.length) return fail(`unexpected requests were sent: ${JSON.stringify(writes)}`)
     console.log(`ok    ${label}: both turns draw newest first, 步骤 expands and collapses without a second read, a failed list read retries and a failed step read retries in its row`)
   } finally {
@@ -6804,8 +6923,222 @@ try {
   await checkRearview()
   await checkGallery()
   await checkTraces()
+  await checkComposer080()
 } finally {
   await browser.close()
   await new Promise(resolve => server.close(resolve))
 }
 process.exit(failed ? 1 : 0)
+
+async function checkComposer080() {
+  const label = '0.80.0 composer, tool groups, @/, attachment & worktree associate'
+  const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const fail = message => { failed = true; console.error(`FAIL  ${label}: ${message}`) }
+  try {
+    await page.goto(`${origin}/chat.html?mode=composer080`, { waitUntil: 'load' })
+    await page.evaluate(() => window.__smoke.pushCatalog(
+      [
+        { id: 't-080', title: 'Composer 0.80', workspaceId: 'w1', busy: false, updatedAt: 5, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null },
+        { id: 't-080-b', title: 'Second 0.80', workspaceId: 'w1', busy: false, updatedAt: 4, model: null, favorite: false, favoritePinned: false, favoriteOrder: null, pinSlot: null, parentId: null }
+      ],
+      [{ id: 'w1', name: 'Smoke project', path: '/tmp/smoke', default: true, extra: false }]
+    ))
+    await page.click('#show-explorer')
+    const threadItem = page.locator('#threads .nav-item', { hasText: 'Composer 0.80' })
+    if (!(await threadItem.isVisible())) {
+      await page.click('.project-row')
+    }
+    await threadItem.click()
+    await page.waitForSelector('.tool-group', { timeout: 5000 })
+    // 1. Consecutive tools collapse into a tool-group with prominent approval badge and .tool-step rows,
+    // while surrounding message body text remains clearly visible in order.
+    if ((await page.locator('.tool-group.has-approval .tool-step').count()) !== 2) return fail('tool group steps did not render')
+    if (!(await page.textContent('.tool-group .tool-badge-approval'))?.includes('待审批')) return fail('approval badge missing')
+    const bodyBeforeVisible = await page.locator('.message', { hasText: '正在检查变更' }).isVisible()
+    const bodyAfterVisible = await page.locator('.message', { hasText: '请查看结果' }).isVisible()
+    if (!bodyBeforeVisible || !bodyAfterVisible) return fail('message body text around tool group is not visible')
+    // 2. @ reference menu inserts @[label](alma://kind/id) on explicit selection.
+    await page.fill('#draft', 'check @app')
+    await page.waitForSelector('#composer-menu:not([hidden]) .composer-menu-item', { timeout: 3000 })
+    await page.press('#draft', 'Enter')
+    const afterAt = await page.inputValue('#draft')
+    if (!afterAt.includes('@[app.ts](alma://file/src/app.ts)')) return fail(`unexpected @ insert: ${afterAt}`)
+    // 3. / slash menu inserts skill without accidentally sending.
+    await page.fill('#draft', '/rev')
+    await page.waitForSelector('#composer-menu:not([hidden]) .composer-menu-item', { timeout: 3000 })
+    await page.press('#draft', 'Enter')
+    if ((await page.inputValue('#draft')).trim() !== '/review') return fail('slash skill did not insert')
+    // 4. Unmatched currentTree shows #work-associate and clicking it reuses alma.trees.use without losing draft.
+    await page.fill('#draft', '保留草稿')
+    await page.waitForSelector('#work-associate:not([hidden])', { timeout: 3000 })
+    await page.click('#work-associate')
+    await page.locator('#work-associate').waitFor({ state: 'hidden', timeout: 3000 })
+    if ((await page.inputValue('#draft')) !== '保留草稿') return fail('draft lost after work-associate')
+    const usedTree = await page.evaluate(() => window.__smoke.requests().some(([name, input]) => name === 'alma.trees.use' && input?.id === 'wt-unmatched'))
+    if (!usedTree) return fail('#work-associate did not call alma.trees.use with the unmatched tree')
+    // 5. At 320px width with a selected thread, other-session approvals/questions collapse into expandable count buttons
+    // while current-session alerts stay fully expanded, and light mode without Orca vars uses light fallback colors.
+    await page.setViewportSize({ width: 320, height: 640 })
+    await page.evaluate(() => {
+      document.documentElement.classList.remove('dark')
+      document.documentElement.classList.add('light')
+      window.__smoke.pushEvent('alma.approval.list', [
+        { requestId: 'appr-cur', threadId: 't-080', source: 'bash', title: 'Current Approval', message: 'echo cur', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning' },
+        { requestId: 'appr-other-1', threadId: 't-other', source: 'bash', title: 'Other Approval 1', message: 'echo other1', confirmLabel: 'Allow', cancelLabel: 'Deny', type: 'warning' }
+      ])
+      window.__smoke.pushEvent('alma.question.list', [
+        { requestId: 'q-cur', threadId: 't-080', source: 'tool', title: 'Current Q', questions: [{ header: 'Cur', question: 'Cur question?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'Yes' }] }] },
+        { requestId: 'q-other-1', threadId: 't-other', source: 'tool', title: 'Other Q 1', questions: [{ header: 'Other', question: 'Other question?', multiSelect: false, allowCustom: true, secret: false, options: [{ label: 'No' }] }] }
+      ])
+    })
+    const bgLight = await page.evaluate(() => {
+      const m = getComputedStyle(document.body).backgroundColor.match(/\d+/g)?.map(Number) || [0, 0, 0]
+      return m[0] > 200 && m[1] > 200 && m[2] > 200
+    })
+    if (!bgLight) return fail(':root.light without Orca theme vars did not fall back to a light background')
+    if ((await page.locator('#approvals .approval').count()) !== 1) return fail('other-session approvals did not collapse when a thread is selected')
+    if ((await page.locator('#questions .question').count()) !== 1) return fail('other-session questions did not collapse when a thread is selected')
+    const apprToggle = page.locator('#approvals .pending-other-toggle[data-kind="approvals"]')
+    const qToggle = page.locator('#questions .pending-other-toggle[data-kind="questions"]')
+    if (!(await apprToggle.isVisible()) || !(await apprToggle.textContent())?.includes('(1)')) return fail('other-session approval toggle button missing count')
+    if (!(await qToggle.isVisible()) || !(await qToggle.textContent())?.includes('(1)')) return fail('other-session question toggle button missing count')
+    await apprToggle.click()
+    if ((await page.locator('#approvals .approval').count()) !== 2) return fail('clicking other-session approval toggle did not expand cards')
+    await qToggle.click()
+    if ((await page.locator('#questions .question').count()) !== 2) return fail('clicking other-session question toggle did not expand cards')
+    // 6. Official brand icon loads cleanly with transparent bg and degrades cleanly to A fallback on error.
+    const brandLoaded = await page.evaluate(() => {
+      const imgs = [...document.querySelectorAll('.brand-mark .brand-img')]
+      if (!imgs.length) return false
+      return imgs.every(img => {
+        const mark = img.closest('.brand-mark')
+        return img.complete && img.naturalWidth > 0 && !mark?.classList.contains('is-fallback') && getComputedStyle(mark).backgroundColor === 'rgba(0, 0, 0, 0)'
+      })
+    })
+    if (!brandLoaded) return fail('official brand icon did not load cleanly with transparent background')
+    const brandFallbackOk = await page.evaluate(() => {
+      const img = document.querySelector('.brand-mark-narrow .brand-img') || document.querySelector('.brand-img')
+      const mark = img?.closest('.brand-mark')
+      const letter = mark?.querySelector('.brand-letter')
+      if (!img || !mark || !letter) return false
+      img.dispatchEvent(new Event('error'))
+      const ok = img.hidden === true && mark.classList.contains('is-fallback') && letter.hidden === false
+      img.hidden = false
+      letter.hidden = true
+      mark.classList.remove('is-fallback')
+      return ok
+    })
+    if (!brandFallbackOk) return fail('brand icon did not degrade cleanly to fallback letter on error')
+    // 7. Code block copy copies exact text (including trailing newline from marked.parse) and falls back to selection when clipboard permission is denied.
+    await page.evaluate(() => {
+      window.__copied = []
+      window.__denyClipboard = false
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async text => {
+            if (window.__denyClipboard) throw new Error('NotAllowedError')
+            window.__copied.push(text)
+          }
+        }
+      })
+    })
+    const rawCode = await page.evaluate(() => document.querySelector('.code-block pre code')?.textContent ?? '')
+    if (rawCode !== 'const answer = 42\n') return fail(`unexpected rendered code text: ${JSON.stringify(rawCode)}`)
+    await page.click('.code-block .code-copy')
+    await page.waitForFunction(() => (window.__copied || []).length === 1, null, { timeout: 3000 })
+    const copiedText = await page.evaluate(() => window.__copied[0])
+    if (copiedText !== rawCode) return fail(`unexpected copied code text: ${JSON.stringify(copiedText)} vs ${JSON.stringify(rawCode)}`)
+    await page.evaluate(() => { window.__denyClipboard = true })
+    await page.click('.code-block .code-copy')
+    const fallbackSelected = await page.waitForFunction(() => {
+      const sel = window.getSelection()?.toString()?.trim() || ''
+      const fb = document.querySelector('#feedback')?.textContent || ''
+      return sel.includes('const answer = 42') && fb.includes('已选中代码块')
+    }, null, { timeout: 3000 }).then(() => true, () => false)
+    if (!fallbackSelected) return fail('code copy permission-denied fallback did not select code with feedback')
+    // 8. Wide viewport (910px): sidebar footer links stay on one line and composer Send button has >=60px right clearance.
+    await page.setViewportSize({ width: 910, height: 760 })
+    const wideLayoutOk = await page.evaluate(() => {
+      const box = document.querySelector('.connection-links')
+      const items = box ? [...box.querySelectorAll(':scope > button, :scope > details > summary')] : []
+      if (items.length !== 3) return false
+      const rects = items.map(el => el.getBoundingClientRect())
+      if (rects.some(r => r.width <= 0 || r.height <= 0)) return false
+      const centerYs = rects.map(r => r.top + r.height / 2)
+      const sameLine = centerYs.every(y => Math.abs(y - centerYs[0]) <= 2)
+      const ordered = rects[0].right <= rects[1].left + 1 && rects[1].right <= rects[2].left + 1
+      const region = document.querySelector('.composer-region')
+      const padRight = parseFloat(getComputedStyle(region).paddingRight || '0')
+      const sendRect = document.querySelector('#send')?.getBoundingClientRect()
+      const rightClearance = sendRect ? window.innerWidth - sendRect.right : 0
+      return sameLine && ordered && padRight >= 70 && rightClearance >= 60
+    })
+    if (!wideLayoutOk) return fail('wide layout (910px) footer links wrapped or composer Send button lacked >=60px right clearance')
+    // 9. Delayed image staging disables #send on current draft, does not block another session, and unstages on switch.
+    await page.fill('#draft', 'draft A')
+    await page.evaluate(() => {
+      window.__smoke.releaseStage = null
+      window.__smoke.stageHold = true
+      const file = new File([new Uint8Array([137, 80, 78, 71])], 'clip.png', { type: 'image/png' })
+      const dt = new DataTransfer()
+      dt.items.add(file)
+      const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })
+      document.querySelector('#draft').dispatchEvent(ev)
+    })
+    await page.waitForFunction(() => document.querySelector('#send')?.disabled === true && typeof window.__smoke.releaseStage === 'function', null, { timeout: 3000 })
+    await page.locator('#threads .nav-item', { hasText: 'Second 0.80' }).click()
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'Second 0.80', null, { timeout: 3000 })
+    await page.fill('#draft', 'draft B')
+    if (await page.isDisabled('#send')) return fail('pending attachment on thread A blocked sending on thread B')
+    await page.evaluate(() => { window.__smoke.stageHold = false; window.__smoke.releaseStage?.() })
+    const unstaged = await page.waitForFunction(() => window.__smoke.requests().some(([name, input]) => name === 'alma.attachment.unstage' && input?.token === 'staged-smoke-1'), null, { timeout: 3000 }).then(() => true, () => false)
+    if (!unstaged) return fail('stale staged image was not unstaged after session switch')
+    if ((await page.locator('.attachment-chip').count()) !== 0) return fail('stale image leaked onto thread B')
+    // 10. Rapid double-send sends only once; send failure preserves draft and shows real error.
+    await page.evaluate(() => { window.__smoke.releaseSend = null; window.__smoke.sendHold = true; window.__smoke.sendFail = true })
+    await page.evaluate(() => {
+      const form = document.querySelector('#composer')
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForFunction(() => typeof window.__smoke.releaseSend === 'function', null, { timeout: 3000 })
+    await page.evaluate(() => { window.__smoke.sendHold = false; window.__smoke.releaseSend?.() })
+    const failFeedback = await page.waitForFunction(() => (document.querySelector('#feedback')?.textContent || '').includes('烟雾测试：发送失败'), null, { timeout: 3000 }).then(() => true, () => false)
+    if (!failFeedback) return fail('send failure did not show real error in #feedback')
+    if ((await page.inputValue('#draft')) !== 'draft B') return fail('send failure did not preserve draft text')
+    const sendCount = await page.evaluate(() => window.__smoke.requests().filter(([name]) => name === 'alma.send').length)
+    if (sendCount !== 1) return fail(`rapid double-send triggered alma.send ${sendCount} times`)
+    // 11. Switching out and back to the same thread while alma.send is in flight must NOT wipe newer draft text.
+    await page.evaluate(() => { window.__smoke.sendFail = false; window.__smoke.sendHold = true; window.__smoke.releaseSend = null })
+    await page.evaluate(() => { document.querySelector('#composer').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    await page.waitForFunction(() => typeof window.__smoke.releaseSend === 'function', null, { timeout: 3000 })
+    await page.locator('#threads .nav-item', { hasText: 'Composer 0.80' }).click()
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'Composer 0.80', null, { timeout: 3000 })
+    await page.locator('#threads .nav-item', { hasText: 'Second 0.80' }).click()
+    await page.waitForFunction(() => document.querySelector('#title')?.textContent === 'Second 0.80', null, { timeout: 3000 })
+    await page.fill('#draft', 'newer draft B')
+    await page.evaluate(() => { window.__smoke.sendHold = false; window.__smoke.releaseSend?.() })
+    await page.waitForTimeout(100)
+    if ((await page.inputValue('#draft')) !== 'newer draft B') return fail('late alma.send completion wiped newer draft after switching out and back to same thread')
+    // 12. Late branchFrom after clicking #new-chat-quick and typing a draft must NOT steal focus or destroy draft.
+    await page.evaluate(() => { window.__smoke.branchHold = true; window.__smoke.releaseBranch = null })
+    await page.locator('.message[data-message-id="t-080-b--a1"] .message-action').last().click()
+    await page.waitForFunction(() => typeof window.__smoke.releaseBranch === 'function', null, { timeout: 3000 })
+    await page.locator('#new-chat-quick').click()
+    await page.fill('#draft', 'fresh new-chat draft')
+    await page.evaluate(() => { window.__smoke.branchHold = false; window.__smoke.releaseBranch?.() })
+    const branchAdded = await page.waitForFunction(() => [...document.querySelectorAll('#threads .nav-item')].some(el => el.textContent?.includes('Late Branch 0.80')), null, { timeout: 3000 }).then(() => true, () => false)
+    if (!branchAdded) return fail('late branchFrom did not add new branch to sidebar catalog')
+    if ((await page.inputValue('#draft')) !== 'fresh new-chat draft') return fail('late branchFrom stole focus or wiped new-chat draft')
+    if ((await page.textContent('#title')) === 'Late Branch 0.80') return fail('late branchFrom switched active thread away from new chat')
+    if (errors.length) return fail(errors.join(' | '))
+    console.log(`ok    ${label}`)
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error))
+  } finally {
+    await page.close()
+  }
+}

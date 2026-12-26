@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { listTrees, useTree, requireLocalAlma, type Tree } from './worktrees'
+import { listTrees, useTree, matchCurrentTree, requireLocalAlma, type Tree } from './worktrees'
 
 async function setup(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'alma-trees-')))
@@ -60,4 +60,56 @@ test('a registration failure preserves the created tree and identifies the recov
   assert.equal(calls.length, 1)
   requireLocalAlma('http://127.0.0.1:23001')
   for (const url of ['https://other.invalid', 'http://localhost@other.invalid', 'https://localhost/proxy']) assert.throws(() => requireLocalAlma(url))
+})
+
+test('matchCurrentTree handles unique match, unmatched, ambiguous, truncated, invalid and non-local safely', async t => {
+  const { original, workspaces, project } = await setup(t)
+  let focusedId: string | null = original.id
+  let truncated = false
+  const host = {
+    call: async (method: string) => {
+      if (method === 'workspace.readContext') return focusedId ? { workspaceId: focusedId } : null
+      if (method === 'workspace.list') return { workspaces, truncated }
+      throw new Error(`unexpected ${method}`)
+    }
+  } as any
+  const matched = await matchCurrentTree(host, async () => [project])
+  assert.equal(matched.ambiguous, false)
+  assert.equal(matched.matchedProject?.id, project.id)
+  assert.equal(matched.currentTree?.id, original.id)
+  const unmatched = await matchCurrentTree(host, async () => [])
+  assert.equal(unmatched.ambiguous, false)
+  assert.equal(unmatched.matchedProject, null)
+  assert.equal(unmatched.currentTree?.path, original.path)
+  // Ambiguous duplicate Alma projects must never suggest auto-association.
+  const ambiguous = await matchCurrentTree(host, async () => [project, { ...project, id: 'dup' }])
+  assert.equal(ambiguous.ambiguous, true)
+  assert.equal(ambiguous.currentTree, null)
+  assert.equal(ambiguous.matchedProject, null)
+  // Truncated workspace list must never suggest auto-association.
+  truncated = true
+  const trunc = await matchCurrentTree(host, async () => [project])
+  assert.equal(trunc.ambiguous, true)
+  assert.equal(trunc.currentTree, null)
+  assert.equal(trunc.matchedProject, null)
+  truncated = false
+  // Non-local worktree or non-existent workspace must never suggest auto-association.
+  focusedId = 'ssh'
+  const remoteTree = await matchCurrentTree(host, async () => [project])
+  assert.equal(remoteTree.currentTree, null)
+  assert.equal(remoteTree.matchedProject, null)
+  focusedId = 'non-existent'
+  const switched = await matchCurrentTree(host, async () => [project])
+  assert.equal(switched.currentTree, null)
+  assert.equal(switched.matchedProject, null)
+  // Non-local Alma project is ignored even if its path matches.
+  focusedId = original.id
+  const remoteProj = await matchCurrentTree(host, async () => [{ ...project, isRemote: true } as any])
+  assert.equal(remoteProj.matchedProject, null)
+  assert.equal(remoteProj.currentTree?.id, original.id)
+  // Invalid Git branch state must never suggest auto-association.
+  execFileSync('git', ['-C', original.path, 'symbolic-ref', 'HEAD', 'refs/heads/other'])
+  const invalidBranch = await matchCurrentTree(host, async () => [project])
+  assert.equal(invalidBranch.currentTree, null)
+  assert.equal(invalidBranch.matchedProject, null)
 })

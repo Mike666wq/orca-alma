@@ -1,6 +1,6 @@
 # Bridge review — tool metadata, risk and coverage
 
-**Scope for Alma Console 0.71.0.** This historical review covers the optional MCP server. The bridge remains at 0.70.0. The new workspace permissions belong to the plugin worker. See [plugin permissions](../README.md#approval-flow-exact), [review data and privacy](../README.md#privacy) and [the Chinese guide](../REVIEW.md) for that workflow.
+**Scope for Alma Console 0.80.1.** This historical review covers the optional MCP server, whose functionality remains unchanged at 0.70.0. The standalone [ACP agent](../acp/README.md) (`acp/`) is self-contained and outside this review; Alma Console (`plugin/`) no longer embeds internal ACP and uses Alma's native HTTP + WebSocket API. The workspace permissions belong to the plugin worker (unchanged since 0.71.0). See [plugin permissions](../README.md#approval-flow-exact), [review data and privacy](../README.md#privacy) and [the Chinese guide](../REVIEW.md) for that workflow.
 
 A read-only review of `bridge/server.mjs` (one file, 75 tools) done for the 0.3 packaging
 pass on 2026-12-01: Orca 1.4.284, Node 26.13.1, `alma` at `~/.local/bin/alma`. **Nothing in

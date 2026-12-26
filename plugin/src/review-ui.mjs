@@ -1,22 +1,47 @@
+// Parse common file line and line-range reference formats:
+// path:10, path:10-20, path:10:5, path:10:5-20:10, path#L10, path#L10-L20, path(10), path(10,5)
+const FILE_REF_RE = /(?<=^|[\s(（【「，。：、\["'`])(\/?[\p{L}\p{N}_.@+-]+(?:\/[\p{L}\p{N}_.@+-]+)*)(?::([1-9]\d{0,7})(?::[1-9]\d{0,5})?(?:-([1-9]\d{0,7})(?::[1-9]\d{0,5})?)?|#L([1-9]\d{0,7})(?:-L?([1-9]\d{0,7}))?|\(([1-9]\d{0,7})(?:,\s*[1-9]\d{0,5})?\))(?=$|[\s)）】」，。、；,;.!?\]"'`])/gu
+
+export function parseFileReference(text) {
+  if (typeof text !== 'string') return []
+  const results = []
+  for (const match of text.matchAll(FILE_REF_RE)) {
+    const [label, path, colonStart, colonEnd, hashStart, hashEnd, parenStart] = match
+    if ((!path.includes('/') && !/\.\w+$/.test(path)) || path.split('/').includes('..')) continue
+    const line = Number(colonStart || hashStart || parenStart)
+    const endLine = Number(colonEnd || hashEnd || 0) || undefined
+    if (!Number.isSafeInteger(line) || line < 1 || line > 10000000) continue
+    results.push({
+      label,
+      path,
+      line,
+      ...(endLine && endLine >= line && endLine <= 10000000 ? { endLine } : {}),
+      index: match.index
+    })
+  }
+  return results
+}
+
 // Only decorate literal file references in sanitized prose and inline code.
 export function linkReferences(root, button, jump) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   const nodes = []
   while (walker.nextNode()) {
     const node = walker.currentNode
-    if (node.data.includes(':') && !node.parentElement.closest('a,pre')) nodes.push(node)
+    if ((node.data.includes(':') || node.data.includes('#L') || node.data.includes('(')) && !node.parentElement.closest('a,pre')) nodes.push(node)
   }
-  const reference = /(?<=^|[\s(（【「，。：、\["'])(\/?[\p{L}\p{N}_.@+-]+(?:\/[\p{L}\p{N}_.@+-]+)*):([1-9]\d{0,7})(?=$|[\s)）】」，。、；,;.!?\]"'])/gu
   for (const node of nodes) {
+    const refs = parseFileReference(node.data)
+    if (!refs.length) continue
     const parts = []
     let start = 0
-    for (const match of node.data.matchAll(reference)) {
-      const [label, path, number] = match
-      if ((!path.includes('/') && !/\.\w+$/.test(path)) || path.split('/').includes('..') || +number > 10000000) continue
-      const link = button(label, 'review-link', () => jump(path, +number))
-      link.title = `打开源码 ${label}`
-      parts.push(node.data.slice(start, match.index), link)
-      start = match.index + label.length
+    for (const ref of refs) {
+      const link = button(ref.label, 'review-link', () => jump(ref.path, ref.line, ref.endLine))
+      link.title = ref.endLine
+        ? `打开源码 ${ref.path} 第 ${ref.line} 行（原范围 ${ref.line}–${ref.endLine}，原生打开仅定位起始行）`
+        : `打开源码 ${ref.label}`
+      parts.push(node.data.slice(start, ref.index), link)
+      start = ref.index + ref.label.length
     }
     if (start) node.replaceWith(...parts, node.data.slice(start))
   }
@@ -55,14 +80,51 @@ export function createReview({ $, make, button, call, state, draft, errorText, b
   const refresh = $('review-refresh')
   const pending = new Map()
   let generation = 0
+  const dock = $('review-dock'), entry = $('work-review')
+  const wide = matchMedia('(min-width: 1060px)')
+  let docked = false
+  function place() {
+    const scroll = list.scrollTop
+    const focused = dialog.contains(document.activeElement) ? document.activeElement : null
+    if (dialog.open) dialog.close()
+    dialog.classList.toggle('docked', docked)
+    dock.textContent = docked ? '弹出' : '停靠'
+    dock.setAttribute('aria-pressed', String(docked))
+    if (!docked) {
+      document.body.append(dialog)
+      dialog.showModal()
+    } else {
+      if (wide.matches) document.querySelector('.workspace').append(dialog)
+      else document.querySelector('.composer-region').before(dialog)
+      dialog.show()
+    }
+    entry.setAttribute('aria-expanded', 'true')
+    list.scrollTop = scroll
+    focused?.focus({ preventScroll: true })
+  }
+  dock.onclick = () => { docked = !docked; place() }
+  wide.addEventListener('change', () => { if (dialog.open && docked) place() })
   function close() {
     generation++
     dialog.close()
+    entry.setAttribute('aria-expanded', 'false')
+  }
+  entry.onclick = () => {
+    if (dialog.open) { close(); return }
+    docked = true
+    void show({})
   }
   $('review-close').onclick = close
   dialog.oncancel = close
+  dialog.onkeydown = event => {
+    if (docked && event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
+      event.preventDefault()
+      close()
+      entry.focus()
+    }
+  }
 
-  async function show({ messageId, path, line }) {
+  async function show({ messageId, path, line, endLine }) {
     const { selected: threadId, selectionVersion } = state
     if (!threadId) return
     const ticket = ++generation
@@ -71,7 +133,7 @@ export function createReview({ $, make, button, call, state, draft, errorText, b
     meta.replaceChildren()
     status.textContent = '正在读取改动…'
     refresh.onclick = () => show({ messageId, path, line })
-    if (!dialog.open) dialog.showModal()
+    if (!dialog.open) place()
     let data
     let opening = false
     let activeEditor
@@ -220,14 +282,18 @@ export function createReview({ $, make, button, call, state, draft, errorText, b
       }
       if (line && files.length) {
         const file = files.find(item => item.canOpen && !item.staged) || files.find(item => item.canOpen)
+        const rangeLabel = endLine && endLine > line ? `${line}-${endLine}` : `${line}`
+        const rangeNote = endLine && endLine > line ? `（原生跳转定位到起始行 L${line}，引用范围 L${line}-L${endLine}）` : ''
         const verified = turn && file?.hunks.some(hunk => {
           for (const row of patchRows(hunk)) if (row.added && row.line === line) return true
           return false
         })
-        if (verified) await open('source', file, line)
-        else if (file) {
-          status.textContent = '无法核实该行属于本轮，请确认上方分支和工作树。'
-          meta.append(button(`确认打开 ${file.path}:${line}`, '', () => open('source', file, line)))
+        if (verified) {
+          if (rangeNote) status.textContent = `已打开 ${file.path}:${rangeLabel}${rangeNote}`
+          await open('source', file, line)
+        } else if (file) {
+          status.textContent = `无法核实该行属于本轮，请确认上方分支和工作树。${rangeNote}`
+          meta.append(button(`确认打开 ${file.path}:${rangeLabel}`, '', () => open('source', file, line)))
         } else status.textContent = '当前文件无法打开源码'
       }
     } catch (error) {

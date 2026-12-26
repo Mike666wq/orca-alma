@@ -381,6 +381,43 @@ test('alma.thread.create sends only the given scope and model, and verifies the 
   assert.deepEqual(stray.calls.filter(call => call.method === 'PUT').map(call => [call.path, call.body]), [['/api/threads/t2', { workspaceId: 'w1' }]])
 })
 
+test('alma.send with a bound tree validates the worktree and sends over native HTTP/WS without internal ACP', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'alma-http-tree-'))
+  try {
+    const { realpath } = await import('node:fs/promises')
+    const { execFileSync } = await import('node:child_process')
+    const path = await realpath(root)
+    execFileSync('git', ['init', '-q', '-b', 'main', path])
+    const tree = { id: 'wt', branch: 'main', path }
+    const project = { id: 'w1', name: 'LocalTree', path }
+    const { host, worker, calls } = await mount([
+      [/^GET \/api\/workspaces$/, () => ok([project])],
+      [/^GET \/api\/workspaces\/w1$/, () => ok(project)],
+      [/^GET \/api\/threads\/t1$/, () => ok({ id: 't1', workspaceId: 'w1', messages: [] })],
+      [/^POST \/api\/threads\/t1\/send$/, () => ok({ ok: true, model: 'p:actual', steered: false }, 202)],
+      ...catalogRoutes()
+    ], { baseUrl: 'http://127.0.0.1:23001' })
+    host.respond('workspace.list', { workspaces: [{ ...tree, name: 'LocalTree', projectId: 'repo', hostId: 'local', kind: 'worktree' }], truncated: false })
+    await assert.rejects(worker.request('alma.send', { threadId: 't1', prompt: 'hello', model: 'p:m1', tree: { ...tree, branch: 'gone' } }))
+    assert.deepEqual(
+      await worker.request('alma.send', { threadId: 't1', prompt: 'hello', model: 'p:m1', tree }),
+      { model: 'p:actual', steered: false }
+    )
+    assert.ok(calls.some(c => {
+      const u = new URL(c.url)
+      return c.method === 'GET' && u.pathname === '/api/threads/t1' && u.searchParams.get('tail') === '1'
+    }))
+    assert.deepEqual(calls.filter(c => c.method === 'POST').map(c => [c.path, c.body]), [
+      ['/api/threads/t1/send', { text: 'hello', model: 'p:m1' }]
+    ])
+    await worker.request('alma.stop', { threadId: 't1' })
+    assert.deepEqual(
+      FakeSocket.instances.flatMap(s => s.sent.map(x => JSON.parse(x))).filter(event => event.type === 'stop_generation'),
+      [{ type: 'stop_generation', data: { threadId: 't1' } }]
+    )
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('alma.send posts exactly {text[, model]} and reports the model Alma will really use', async () => {
   // `fallback`: what Alma answers when a project's model restrictions make it substitute; otherwise it echoes the request.
   let answer: { status: number; fallback?: string | null; steered?: boolean; ok?: boolean; error?: string } = { status: 202, ok: true }
@@ -7064,4 +7101,126 @@ test('alma.vitals marks a reply that is not a readable object unavailable', asyn
   ])
   assert.equal(await failed.worker.request('alma.vitals', {}).catch((error: Error) => error.message), 'vitals unavailable')
   assert.deepEqual(failed.worker.refusals, [])
+})
+
+test('alma.refs.search validates alma:// URIs, drops meta and degrades cleanly when absent', async () => {
+  const okMount = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/refs\/search$/, () => ok({
+      query: 'app',
+      results: [
+        { uri: 'alma://file/src/app.ts', kind: 'file', id: 'src/app.ts', title: 'app.ts', subtitle: 'src/app.ts', score: 1, meta: { secret: 'never-leak' } },
+        { uri: 'https://bad.invalid/file', kind: 'file', id: 'bad1', title: 'bad1' },
+        { uri: 'alma://file/bad(paren)', kind: 'file', id: 'bad2', title: 'bad2' },
+        { uri: 'alma://file/bad space', kind: 'file', id: 'bad3', title: 'bad3' },
+        { kind: 'file', id: 'missing-uri', title: 'missing' }
+      ]
+    })]
+  ])
+  const found = await okMount.worker.request('alma.refs.search', { query: 'app', workspaceId: 'w1' })
+  assert.ok(okMount.calls.some(c => {
+    const u = new URL(c.url)
+    return c.method === 'GET' && u.pathname === '/api/refs/search' && u.searchParams.get('q') === 'app' && u.searchParams.get('workspaceId') === 'w1'
+  }))
+  assert.equal(found.available, true)
+  assert.equal(found.items.length, 1)
+  assert.deepEqual(found.items[0], {
+    uri: 'alma://file/src/app.ts',
+    kind: 'file',
+    id: 'src/app.ts',
+    label: 'app.ts',
+    detail: 'src/app.ts'
+  })
+  assert.equal('meta' in found.items[0], false)
+
+  const missingMount = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/refs\/search$/, () => ok({ error: 'Not Found' }, 404)]
+  ])
+  const missing = await missingMount.worker.request('alma.refs.search', { query: 'app' })
+  assert.equal(missing.available, false)
+  assert.deepEqual(missing.items, [])
+})
+
+test('alma.attachment.stage supports chunked uploads, validates magic bytes and preserves on send failure', async () => {
+  const mounted = await mount([
+    ...catalogRoutes(),
+    [/^POST \/api\/attachments\/image$/, () => ok({ error: 'upload failed' }, 500)]
+  ])
+  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const half = Math.ceil(tinyPngBase64.length / 2)
+  const part1 = await mounted.worker.request('alma.attachment.stage', {
+    name: 'clip.png',
+    mediaType: 'image/png',
+    base64: tinyPngBase64.slice(0, half),
+    chunkIndex: 0,
+    chunkCount: 2
+  })
+  assert.equal('partial' in part1 && part1.partial, true)
+  const staged = await mounted.worker.request('alma.attachment.stage', {
+    name: 'clip.png',
+    mediaType: 'image/png',
+    base64: tinyPngBase64.slice(half),
+    token: part1.token,
+    chunkIndex: 1,
+    chunkCount: 2
+  })
+  assert.equal('partial' in staged, false)
+  if (!('partial' in staged)) {
+    assert.ok(staged.token)
+    assert.equal(staged.name, 'clip.png')
+    assert.equal(staged.mediaType, 'image/png')
+    // A failed send must NOT discard the staged image so the user can retry or remove it.
+    await assert.rejects(mounted.worker.request('alma.send', { threadId: 't1', prompt: '', stagedAttachments: [staged.token] }))
+    const removed = await mounted.worker.request('alma.attachment.unstage', { token: staged.token })
+    assert.equal(removed.removed, true)
+  }
+  // Spoofed MIME (plain text claiming to be image/png) must be rejected by magic-byte check.
+  await assert.rejects(mounted.worker.request('alma.attachment.stage', {
+    name: 'fake.png',
+    mediaType: 'image/png',
+    base64: Buffer.from('not a png').toString('base64')
+  }), /不匹配/)
+  // Reaching the staged image cap must reject with guidance rather than silently evicting earlier drafts' images.
+  const tokens: string[] = []
+  for (let i = 0; i < 5; i++) {
+    const res = await mounted.worker.request('alma.attachment.stage', {
+      name: `img-${i}.png`,
+      mediaType: 'image/png',
+      base64: tinyPngBase64
+    })
+    assert.equal('partial' in res, false)
+    if (!('partial' in res)) tokens.push(res.token)
+  }
+  await assert.rejects(mounted.worker.request('alma.attachment.stage', {
+    name: 'img-overflow.png',
+    mediaType: 'image/png',
+    base64: tinyPngBase64
+  }), /上限/)
+  // The oldest staged image must still exist (not silently evicted).
+  const oldestRemoved = await mounted.worker.request('alma.attachment.unstage', { token: tokens[0] })
+  assert.equal(oldestRemoved.removed, true)
+  for (const tok of tokens.slice(1)) {
+    await mounted.worker.request('alma.attachment.unstage', { token: tok })
+  }
+})
+
+test('alma.compat.check is strictly read-only and reports per-endpoint availability', async () => {
+  const mounted = await mount([
+    ...catalogRoutes(),
+    [/^GET \/api\/refs\/search$/, () => ok({ query: '', results: [] })],
+    [/^GET \/api\/skills$/, () => ok([])],
+    [/^GET \/api\/prompts$/, () => ok([])],
+    [/^GET \/api\/search\/threads$/, () => ok({ results: [] })],
+    [/^GET \/api\/todos$/, () => ok([])],
+    [/^GET \/api\/usage\/stats$/, () => ok({ error: 'Not Found' }, 404)]
+  ])
+  const beforeCount = mounted.calls.length
+  const report = await mounted.worker.request('alma.compat.check', {})
+  const probeCalls = mounted.calls.slice(beforeCount)
+  assert.ok(probeCalls.length >= 6)
+  assert.ok(probeCalls.every(c => c.method === 'GET'))
+  assert.ok(Array.isArray(report.items) && report.items.length >= 6)
+  assert.ok(report.items.some((item: { key: string; status: string }) => item.key === 'usage' && item.status === 'degraded'))
+  assert.ok(report.items.some((item: { key: string; status: string }) => item.key === 'workspaces' && item.status === 'ok'))
 })
